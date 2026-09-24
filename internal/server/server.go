@@ -129,14 +129,19 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 			Certificates: []tls.Certificate{bundle.Certificate},
 		}
 		ln = tls.NewListener(ln, tlsCfg)
-		joinURL := ""
-		if !isWildcardHost(a.cfg.Server.Host) {
-			card, err := servercard.New(a.cfg.Server.Host, a.cfg.Server.HTTPPort, bundle.Fingerprint, "", true)
+		joinHosts := serverCardHosts(a.cfg.Server.Host)
+		joinURLs := make([]string, 0, len(joinHosts))
+		for _, host := range joinHosts {
+			if bundle.Leaf.VerifyHostname(host) != nil {
+				// Do not advertise a host that clients will reject during TLS.
+				continue
+			}
+			card, err := servercard.New(host, a.cfg.Server.HTTPPort, bundle.Fingerprint, "", true)
 			if err != nil {
 				ln.Close()
 				return fmt.Errorf("server: build join url: %w", err)
 			}
-			joinURL = card.String()
+			joinURLs = append(joinURLs, card.String())
 		}
 		tlsInfo = func() {
 			tlsLog := a.logger.With("module", "tls")
@@ -160,10 +165,12 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 				}
 			}
 			tlsLog.Info("tls fingerprint: " + bundle.Fingerprint)
-			if joinURL != "" {
-				tlsLog.Info("join url: " + joinURL)
+			if len(joinURLs) > 0 {
+				for _, joinURL := range joinURLs {
+					tlsLog.Info("join url: " + joinURL)
+				}
 			} else {
-				tlsLog.Warn("join url unavailable: server.host is a wildcard listen address; configure a reachable address")
+				tlsLog.Warn("join url unavailable: no join host is covered by the TLS certificate; configure a reachable server.host or matching certificate SAN")
 			}
 		}
 	default:
@@ -195,6 +202,19 @@ func isWildcardHost(host string) bool {
 	// A wildcard bind (0.0.0.0 or ::) is a listen address, not something a
 	// client can connect to, so it must never be embedded in a join URL.
 	return host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+// serverCardHosts returns simple local aliases for wildcard binds and the
+// configured host for a specific bind address. Wildcard addresses themselves
+// are listen targets and must not be advertised to clients.
+func serverCardHosts(listenHost string) []string {
+	if !isWildcardHost(listenHost) {
+		return []string{listenHost}
+	}
+	if listenHost == "0.0.0.0" {
+		return []string{"localhost", "127.0.0.1"}
+	}
+	return []string{"localhost", "::1"}
 }
 
 // serve publishes readiness only after every core listener is bound, starts the

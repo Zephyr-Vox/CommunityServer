@@ -384,7 +384,7 @@ func TestRunOffRejectsForceRegenerate(t *testing.T) {
 	}
 }
 
-func TestRunRequiredWildcardHostSkipsJoinURL(t *testing.T) {
+func TestRunRequiredWildcardHostLogsLocalJoinURL(t *testing.T) {
 	dir := t.TempDir()
 	port := freePort(t)
 	cfg := testConfig(dir, port)
@@ -416,11 +416,17 @@ func TestRunRequiredWildcardHostSkipsJoinURL(t *testing.T) {
 	if !strings.Contains(logs, "cert="+filepath.Join(cfg.Server.TLSCertPath, "server.crt")) {
 		t.Fatalf("generated log must carry the certificate path: %q", logs)
 	}
-	if strings.Contains(logs, "zephyrvoxs://0.0.0.0") {
-		t.Fatalf("join url must not contain the wildcard listen address: %q", logs)
+	if !strings.Contains(logs, "zephyrvoxs://") {
+		t.Fatalf("wildcard listener must log at least one usable local join URL: %q", logs)
 	}
-	if !strings.Contains(logs, "join url unavailable") {
-		t.Fatalf("logs must explain why join url was skipped: %q", logs)
+	if !strings.Contains(logs, "zephyrvoxs://localhost:"+strconv.Itoa(port)) || !strings.Contains(logs, "zephyrvoxs://127.0.0.1:"+strconv.Itoa(port)) {
+		t.Fatalf("wildcard listener must log localhost and IPv4 loopback join URLs: %q", logs)
+	}
+	if strings.Contains(logs, "zephyrvoxs://0.0.0.0") || strings.Contains(logs, "zephyrvoxs://[::]") {
+		t.Fatalf("join URL must not contain the wildcard listen address: %q", logs)
+	}
+	if strings.Contains(logs, "join url unavailable") {
+		t.Fatalf("join URL must be available for the local TLS certificate: %q", logs)
 	}
 }
 
