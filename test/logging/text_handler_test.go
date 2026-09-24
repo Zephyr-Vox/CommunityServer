@@ -29,7 +29,7 @@ func TestTextHandlerFormat(t *testing.T) {
 	if err := h.Handle(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	want := "[INFO][2026-08-13 14:30:05.123][router] hello k=v\n"
+	want := "[INFO][2026-08-13 14:30:05][router] hello k=v\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("rendered = %q, want %q", got, want)
 	}
@@ -41,7 +41,7 @@ func TestTextHandlerOmitsModuleWhenAbsent(t *testing.T) {
 	if err := h.Handle(context.Background(), fixedRecord(slog.LevelInfo, "plain")); err != nil {
 		t.Fatal(err)
 	}
-	want := "[INFO][2026-08-13 14:30:05.123] plain\n"
+	want := "[INFO][2026-08-13 14:30:05] plain\n"
 	if got := buf.String(); got != want {
 		t.Fatalf("rendered = %q, want %q", got, want)
 	}

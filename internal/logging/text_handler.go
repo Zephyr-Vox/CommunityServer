@@ -4,7 +4,7 @@
 // natively) while replacing the default output with:
 //
 //   - TextHandler: one line per record, for example
-//     [INFO][2026-08-13 14:30:05.123][router] 23 routes registered
+//     [INFO][2026-08-13 14:30:05][router] 23 routes registered
 //   - Fanout: sends every record to several handlers, so the terminal can
 //     render colors while files stay plain text.
 //   - RotatingWriter: merges the live log into a dated zip archive every few
@@ -25,10 +25,9 @@ import (
 )
 
 // timeFormat is the human-readable timestamp segment used by TextHandler.
-// Milliseconds are included so lines from concurrent requests can be ordered;
-// the timezone is the process-local one because archives are grouped by
-// local calendar day.
-const timeFormat = "2006-01-02 15:04:05.000"
+// The timezone is process-local because archives are grouped by local
+// calendar day.
+const timeFormat = "2006-01-02 15:04:05"
 
 // ANSI escape sequences for the [LEVEL] tag. They are constants so the
 // handler never builds colors at runtime, and they are only emitted when
@@ -132,7 +131,7 @@ func (h *TextHandler) Handle(ctx context.Context, r slog.Record) error {
 	buf.WriteString(levelTag(r.Level, h.colors))
 	buf.WriteByte(']')
 
-	// [TIME]: local time with milliseconds.
+	// [TIME]: local time to the nearest second.
 	fmt.Fprintf(&buf, "[%s]", r.Time.Format(timeFormat))
 
 	// Merge handler-level attrs (from WithAttrs) with record attrs; the
