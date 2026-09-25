@@ -139,7 +139,7 @@ func NewRotatingWriter(dir string, cfg RotatingWriterConfig) (*RotatingWriter, e
 		}
 		// MCDR unlinks and reopens here; we truncate the open fd instead so
 		// the inode and its permissions stay stable (single-instance server).
-		if err := f.Truncate(0); err != nil {
+		if err := truncateLive(live); err != nil {
 			f.Close()
 			return nil, fmt.Errorf("logging: truncate live log: %w", err)
 		}
@@ -221,7 +221,7 @@ func (w *RotatingWriter) rotateIfDue() error {
 // compression and pruning to the single background worker.
 func (w *RotatingWriter) rotate() error {
 	if w.keep == 0 {
-		if err := w.file.Truncate(0); err != nil {
+		if err := truncateLive(w.livePath()); err != nil {
 			return fmt.Errorf("logging: truncate live log: %w", err)
 		}
 		w.pruneRequested = true
@@ -768,6 +768,15 @@ func openPrivateAppend(path string) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// truncateLive resets the live log without using its append-only handle.
+// On Windows, O_APPEND maps to FILE_APPEND_DATA and that access right cannot
+// be used with SetEndOfFile, so File.Truncate on the writer handle fails with
+// ERROR_ACCESS_DENIED. os.Truncate opens a separate ordinary write handle and
+// keeps the live file's inode and permissions unchanged.
+func truncateLive(path string) error {
+	return os.Truncate(path, 0)
 }
 
 // report forwards a runtime failure to the constructor-supplied callback
