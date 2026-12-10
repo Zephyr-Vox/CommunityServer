@@ -242,7 +242,12 @@ func (a *App) startRealtime(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("server: build state publication: %w", err)
 	}
-	signer, err := realtime.NewCursorSigner(state.Current().Checkpoint().StreamEpoch)
+	var signer *realtime.CursorSigner
+	if a.cfg != nil && a.cfg.JWTSecret != "" {
+		signer, err = realtime.NewCursorSignerFromSecret(state.Current().Checkpoint().StreamEpoch, []byte(a.cfg.JWTSecret))
+	} else {
+		signer, err = realtime.NewCursorSigner(state.Current().Checkpoint().StreamEpoch)
+	}
 	if err != nil {
 		return fmt.Errorf("server: create state cursor signer: %w", err)
 	}

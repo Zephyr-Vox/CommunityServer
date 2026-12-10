@@ -438,15 +438,15 @@ func (p *ConnectionStatePublisher) Activate(ctx context.Context, reservation *Co
 				return CommandOutput{}, err
 			}
 			firstActive := p.coordinator.UserActiveCount(ref.UserID) == 0
-			changed := false
+			previous := candidate.Version().Presence(ref.UserID)
+			next := previous
 			if firstActive {
-				next := Presence{Status: "online"}
-				changed = !samePresence(candidate.Version().Presence(ref.UserID), next)
+				next = Presence{Status: "online"}
 				if err := candidate.SetPresence(ref.UserID, next); err != nil {
 					return CommandOutput{}, err
 				}
 			}
-			events, err := presenceEventTemplates(ref.UserID, candidate.Version(), changed)
+			events, err := presenceEventTemplates(ref.UserID, previous, next)
 			if err != nil {
 				return CommandOutput{}, err
 			}
@@ -573,12 +573,13 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 			if err != nil {
 				return CommandOutput{}, err
 			}
+			previous := candidate.Version().Presence(ref.UserID)
 			next := Presence{Status: status, Activity: clonePresenceActivity(activity)}
-			changed := !samePresence(candidate.Version().Presence(ref.UserID), next)
+			changed := !samePresence(previous, next)
 			if err := candidate.SetPresence(ref.UserID, next); err != nil {
 				return CommandOutput{}, err
 			}
-			events, err := presenceEventTemplates(ref.UserID, candidate.Version(), changed)
+			events, err := presenceEventTemplates(ref.UserID, previous, next)
 			if err != nil {
 				return CommandOutput{}, err
 			}
@@ -767,15 +768,15 @@ func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitComman
 				return CommandOutput{}, err
 			}
 			if _, exists := candidate.Version().User(userID); exists {
-				changed := false
+				previous := candidate.Version().Presence(userID)
+				next := previous
 				if p.coordinator.UserActiveCount(userID) == 0 {
-					next := Presence{Status: "offline"}
-					changed = !samePresence(candidate.Version().Presence(userID), next)
+					next = Presence{Status: "offline"}
 					if err := candidate.SetPresence(userID, next); err != nil {
 						return CommandOutput{}, err
 					}
 				}
-				events, err := presenceEventTemplates(userID, candidate.Version(), changed)
+				events, err := presenceEventTemplates(userID, previous, next)
 				if err != nil {
 					return CommandOutput{}, err
 				}
@@ -792,12 +793,13 @@ func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitComman
 	}
 }
 
-// presenceEventTemplates creates one recipient-independent state event. Ring
-// data contains only the subject ID; EventBus materializes the full privacy-safe
-// UserPresenceState at delivery time so private activity never becomes a shared
-// retained payload.
-func presenceEventTemplates(userID int64, version *StateVersion, changed bool) ([]StateEventTemplate, error) {
-	if !changed {
+// presenceEventTemplates creates one presence.updated event when presence
+// changed. When the public projection seen by other users is unchanged (for
+// example updating a private activity, changing activity while invisible, or
+// going offline from invisible), delivery is restricted to the subject's own
+// connections so other users cannot observe a timing side-channel.
+func presenceEventTemplates(userID int64, previous, next Presence) ([]StateEventTemplate, error) {
+	if samePresence(previous, next) {
 		return nil, nil
 	}
 	data, err := json.Marshal(struct {
@@ -806,7 +808,31 @@ func presenceEventTemplates(userID int64, version *StateVersion, changed bool) (
 	if err != nil {
 		return nil, err
 	}
-	return []StateEventTemplate{{EventType: "presence.updated", Scope: Scope{Type: "server"}, Data: data, SubjectUserID: userID}}, nil
+	template := StateEventTemplate{
+		EventType:     "presence.updated",
+		Scope:         Scope{Type: "server"},
+		Data:          data,
+		SubjectUserID: userID,
+	}
+	if publicPresenceEqual(previous, next) {
+		template.DeliveryPolicy = StateDeliveryUserTargeted
+		template.RecipientUserID = userID
+	}
+	return []StateEventTemplate{template}, nil
+}
+
+// publicPresenceEqual reports whether two presence values project identically
+// for recipients other than the subject user.
+func publicPresenceEqual(before, after Presence) bool {
+	pubBefore := snapshotPresenceValue(0, 1, before)
+	pubAfter := snapshotPresenceValue(0, 1, after)
+	if pubBefore.Status != pubAfter.Status {
+		return false
+	}
+	if pubBefore.Activity == nil || pubAfter.Activity == nil {
+		return pubBefore.Activity == pubAfter.Activity
+	}
+	return *pubBefore.Activity == *pubAfter.Activity
 }
 
 // validClientPresence accepts user-settable states while reserving offline for

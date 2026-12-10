@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
+
+	"golang.org/x/crypto/hkdf"
 )
 
 var (
@@ -31,6 +34,7 @@ const (
 	// DTO changes force a full resynchronization.
 	SnapshotSchemaVersion uint16 = 1
 	cursorKeyBytes        int    = 32
+	cursorHKDFInfo               = "zephyrvox-state-cursor-v1"
 )
 
 // Cursor contains the authenticated state checkpoint and visibility epoch
@@ -62,6 +66,22 @@ func NewCursorSigner(streamEpoch string) (*CursorSigner, error) {
 	key := make([]byte, cursorKeyBytes)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("realtime: generate cursor key: %w", err)
+	}
+	return NewCursorSignerWithKey(streamEpoch, key)
+}
+
+// NewCursorSignerFromSecret derives a deterministic 256-bit cursor signing key
+// from an installation secret via HKDF-SHA256 with domain separation. Using a
+// stable key across restarts lets Parse authenticate cursors from prior process
+// epochs and report epoch_changed / schema_changed instead of invalid_cursor.
+func NewCursorSignerFromSecret(streamEpoch string, secret []byte) (*CursorSigner, error) {
+	if len(secret) == 0 {
+		return nil, errors.New("realtime: cursor secret must not be empty")
+	}
+	reader := hkdf.New(sha256.New, secret, nil, []byte(cursorHKDFInfo))
+	key := make([]byte, cursorKeyBytes)
+	if _, err := io.ReadFull(reader, key); err != nil {
+		return nil, fmt.Errorf("realtime: derive cursor key: %w", err)
 	}
 	return NewCursorSignerWithKey(streamEpoch, key)
 }
