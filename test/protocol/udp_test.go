@@ -136,6 +136,9 @@ func newUDPEnvWithHandler(t *testing.T, encrypted bool, onFrame protocol.FrameHa
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}
@@ -567,6 +570,9 @@ func TestUDPForgedCiphertextCannotExhaustTinySessionBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}
@@ -643,6 +649,9 @@ func TestUDPIngressBoundsForgedCiphertextAuthenticationWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}
@@ -892,6 +901,9 @@ func TestUDPStartSynchronouslySealsRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}
@@ -999,6 +1011,9 @@ func TestUDPStatsHandlerReceivesLifecycleSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}
@@ -1068,6 +1083,9 @@ func TestUDPServerHonorsCustomManagerLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Size the loopback receive buffer above the 600-packet burst test so
+	// parallel -race runs do not lose datagrams in the kernel queue.
+	_ = pc.SetReadBuffer(1 << 20)
 	if _, err := srv.Start(pc); err != nil {
 		t.Fatal(err)
 	}

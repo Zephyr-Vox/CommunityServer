@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"zephyr.vox/server/ce/internal/protocol"
 	"zephyr.vox/server/ce/internal/rbac"
@@ -1820,12 +1821,19 @@ func (s *Service) RestoreTemporarySchedules(ctx context.Context) error {
 	return nil
 }
 
+// temporaryExpiryReschedule carries a still-pending schedule and remaining
+// store-clock delay when a monotonic timer fires before wall-clock deadline.
+type temporaryExpiryReschedule struct {
+	schedule realtime.ExpirySchedule
+	delay    time.Duration
+}
+
 // ExpireTemporary deletes an initial-empty temporary channel only when its
 // expected runtime generation/deadline still matches and no voice authority has
 // joined it. Timer callers use the control reserve so normal command load cannot
 // strand temporary resources past their grace period.
 func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generation uint64, deadline int64) error {
-	_, err := s.sequencer.SubmitControl(ctx, realtime.PostCommitCommand{
+	completion, err := s.sequencer.SubmitControl(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
 			release, err := s.gate.Acquire(commandCtx)
@@ -1853,8 +1861,14 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 			if !scheduled || !exists || !channel.Temporary || schedule.Generation != generation || schedule.Deadline != deadline || activeChannelMembers(channelID, version) != 0 {
 				return realtime.CommandOutput{}, execution.MarkNoop()
 			}
-			if s.stores.Channels.Now() < deadline {
-				return realtime.CommandOutput{}, execution.MarkNoop()
+			if now := s.stores.Channels.Now(); now < deadline {
+				if err := execution.MarkNoop(); err != nil {
+					return realtime.CommandOutput{}, err
+				}
+				return realtime.CommandOutput{Value: temporaryExpiryReschedule{
+					schedule: schedule,
+					delay:    time.Duration(deadline-now) * time.Millisecond,
+				}}, nil
 			}
 			tx, err := s.stores.BeginTx(commandCtx)
 			if err != nil {
@@ -1887,7 +1901,18 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 			return realtime.CommandOutput{}, nil
 		},
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if reschedule, ok := completion.Value.(temporaryExpiryReschedule); ok && s.scheduler != nil {
+		s.scheduler.ScheduleAfter(realtime.DeadlineTask{
+			Kind:       "temporary",
+			ID:         channelID,
+			Generation: reschedule.schedule.Generation,
+			Deadline:   reschedule.schedule.Deadline,
+		}, reschedule.delay)
+	}
+	return nil
 }
 
 // executionReserveAllUsers reserves the candidate, canonical mutation events,

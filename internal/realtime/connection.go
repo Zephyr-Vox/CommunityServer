@@ -251,9 +251,18 @@ type connectionUser struct {
 	nextGen        uint64
 	admitted       int
 	live           atomic.Int64
+	voicePinned    atomic.Bool
 	voice          *VoiceAuthority
 	voiceTombstone *voiceAuthorityTombstone
 	nextVoice      uint64
+}
+
+// updateVoicePinLocked keeps connectionUser pinned in the coordinator index
+// while either a live voice authority or an unpublished teardown tombstone is
+// retained, preventing rapid disconnect/reconnect from losing tombstone state.
+// Caller must hold u.mu.
+func (u *connectionUser) updateVoicePinLocked() {
+	u.voicePinned.Store(u.voice != nil || u.voiceTombstone != nil)
 }
 
 // voiceAuthorityTombstone records a coordinator teardown that has not yet
@@ -591,6 +600,13 @@ func (c *ConnectionCoordinator) PendingVoiceAuthorityTombstone(userID int64) (Vo
 	return user.voiceTombstone.authority, user.voiceTombstone.reason, true
 }
 
+// ClearPendingVoiceAuthorityTombstone removes only the matching teardown
+// marker after a sequenced runtime command folds that pending teardown into
+// its own StatePublication.
+func (c *ConnectionCoordinator) ClearPendingVoiceAuthorityTombstone(authority VoiceAuthority) {
+	c.clearPendingVoiceAuthorityTombstone(&authority)
+}
+
 // clearPendingVoiceAuthorityTombstone removes only the matching teardown
 // marker, so a stale observer cannot erase a later teardown for the same user.
 func (c *ConnectionCoordinator) clearPendingVoiceAuthorityTombstone(authority *VoiceAuthority) {
@@ -603,6 +619,7 @@ func (c *ConnectionCoordinator) clearPendingVoiceAuthorityTombstone(authority *V
 	defer user.mu.Unlock()
 	if user.voiceTombstone != nil && user.voiceTombstone.authority == *authority {
 		user.voiceTombstone = nil
+		user.updateVoicePinLocked()
 	}
 }
 
@@ -820,6 +837,7 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 	}
 	user.voice = &current
 	user.voiceTombstone = nil
+	user.updateVoicePinLocked()
 	releaseOnError = false
 	var release func()
 	if acquireRelay {
@@ -896,6 +914,7 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectForPublication(expected Voic
 	}
 	removed := *user.voice
 	user.voice = nil
+	user.updateVoicePinLocked()
 	returnDrain := func() {
 		if drain != nil {
 			drain()
@@ -954,7 +973,31 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	user.mu.Lock()
 	defer user.mu.Unlock()
 	if !sameVoiceAuthority(user.voice, &expected) {
-		return VoiceAuthority{}, false, nil, nil, nil
+		// A concurrent BeginDisconnect may have already moved user.voice into
+		// user.voiceTombstone before runClosePlan deactivated the UDP session.
+		// Revoke and drain the matching tombstone session here so access-loss
+		// publication cannot overtake an active UDP session.
+		if user.voiceTombstone == nil || user.voiceTombstone.authority != expected {
+			return VoiceAuthority{}, false, nil, nil, nil
+		}
+		drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
+		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
+			return VoiceAuthority{}, false, nil, nil, err
+		}
+		removed := user.voiceTombstone.authority
+		user.voiceTombstone = nil
+		user.updateVoicePinLocked()
+		returnDrain := func() {
+			if drain != nil {
+				drain()
+			}
+			if acquireRelay {
+				releaseRelay()
+			}
+			releaseOnReturn = false
+		}
+		releaseOnReturn = false
+		return removed, true, returnDrain, cleanup, nil
 	}
 	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
 	if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
@@ -962,6 +1005,7 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	}
 	removed := *user.voice
 	user.voice = nil
+	user.updateVoicePinLocked()
 	returnDrain := func() {
 		if drain != nil {
 			drain()
@@ -1004,6 +1048,7 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectReason(expected VoiceAuthori
 	removed := *user.voice
 	user.voice = nil
 	user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: reason}
+	user.updateVoicePinLocked()
 	user.mu.Unlock()
 	c.releaseUser(expected.UserID, user)
 	if drain != nil {
@@ -1030,7 +1075,7 @@ func (c *ConnectionCoordinator) ExpireAuthLease(ref ControlConnectionRef, expect
 		user.mu.Unlock()
 		return false
 	}
-	plan, ok := c.beginDisconnectLocked(user, ref, 4001, "token expired")
+	plan, ok := c.beginDisconnectLocked(user, ref, 4001, "token expired", false)
 	user.mu.Unlock()
 	c.runClosePlan(plan)
 	if ok {
@@ -1049,7 +1094,7 @@ func (c *ConnectionCoordinator) BeginDisconnect(ref ControlConnectionRef, status
 	user := c.acquireUser(ref.UserID)
 	defer c.releaseUser(ref.UserID, user)
 	user.mu.Lock()
-	plan, ok := c.beginDisconnectLocked(user, ref, statusCode, reason)
+	plan, ok := c.beginDisconnectLocked(user, ref, statusCode, reason, false)
 	user.mu.Unlock()
 	c.runClosePlan(plan)
 	if ok {
@@ -1091,13 +1136,14 @@ func (c *ConnectionCoordinator) DisconnectUser(userID int64, reason string) {
 
 // DisconnectUserForPublication marks every opening or active control
 // connection of userID closing while assuming that the caller already holds
-// userID's relay gate. It is used by account mutations whose StatePublication
-// reservation must not reacquire a gate beneath the publication lock.
+// userID's relay gate. It suppresses the asynchronous voice observer because
+// PrepareAccountTeardown publishes the authority removal in the same
+// StatePublication.
 func (c *ConnectionCoordinator) DisconnectUserForPublication(userID int64, reason string) {
 	if c == nil || userID <= 0 {
 		return
 	}
-	c.disconnectMatchingWithGate(userID, reason, func(ControlConnectionRef) bool { return true }, true)
+	c.disconnectMatchingWithGate(userID, reason, func(ControlConnectionRef) bool { return true }, true, true)
 }
 
 // PrepareAccountTeardown removes the target user's runtime presence and voice
@@ -1164,7 +1210,7 @@ func (c *ConnectionCoordinator) DisconnectAll(statusCode int, reason string) {
 		refs := make([]ControlConnectionRef, 0)
 		user.mu.Lock()
 		for _, record := range user.connections {
-			plan, ok := c.beginDisconnectLocked(user, record.ref, statusCode, reason)
+			plan, ok := c.beginDisconnectLocked(user, record.ref, statusCode, reason, false)
 			if ok {
 				plans = append(plans, plan)
 				refs = append(refs, record.ref)
@@ -1245,8 +1291,10 @@ func (c *ConnectionCoordinator) SourceCount(sourceIP netip.Addr) int {
 
 // beginDisconnectLocked claims one connection's teardown. Caller must hold
 // user.mu. Socket close is returned as work so it always happens after this
-// coordinator lock has been released.
-func (c *ConnectionCoordinator) beginDisconnectLocked(user *connectionUser, ref ControlConnectionRef, statusCode int, reason string) (connectionClosePlan, bool) {
+// coordinator lock has been released. When suppressVoiceObserver is true,
+// UDP deactivation still runs while async StateStore projection and tombstone
+// creation are omitted because the enclosing publication owns them.
+func (c *ConnectionCoordinator) beginDisconnectLocked(user *connectionUser, ref ControlConnectionRef, statusCode int, reason string, suppressVoiceObserver bool) (connectionClosePlan, bool) {
 	record := user.connections[ref.ControlConnectionID]
 	if record == nil || record.ref != ref || record.state == ConnectionClosing {
 		return connectionClosePlan{}, false
@@ -1256,14 +1304,17 @@ func (c *ConnectionCoordinator) beginDisconnectLocked(user *connectionUser, ref 
 	if user.voice != nil && user.voice.ControlConnectionID == ref.ControlConnectionID && user.voice.ConnectionGeneration == ref.Generation {
 		plan.voiceAuthority = cloneVoiceAuthority(user.voice)
 		plan.voiceReason = reason
-		user.voiceTombstone = &voiceAuthorityTombstone{authority: *user.voice, reason: reason}
 		if stop := c.voiceAuthorityStop.Load(); stop != nil {
 			plan.voiceAuthorityStop = stop.stop
 		}
-		if observer := c.voiceObserver.Load(); observer != nil {
-			plan.voiceObserver = observer.observe
+		if !suppressVoiceObserver {
+			user.voiceTombstone = &voiceAuthorityTombstone{authority: *user.voice, reason: reason}
+			if observer := c.voiceObserver.Load(); observer != nil {
+				plan.voiceObserver = observer.observe
+			}
 		}
 		user.voice = nil
+		user.updateVoicePinLocked()
 	}
 	return plan, true
 }
@@ -1328,12 +1379,13 @@ func (c *ConnectionCoordinator) notifyClosed(ref ControlConnectionRef) {
 // matching records, then submits all terminal close requests without holding
 // the coordinator's user lock.
 func (c *ConnectionCoordinator) disconnectMatching(userID int64, reason string, match func(ControlConnectionRef) bool) {
-	c.disconnectMatchingWithGate(userID, reason, match, false)
+	c.disconnectMatchingWithGate(userID, reason, match, false, false)
 }
 
 // disconnectMatchingWithGate applies one user's conditional close transition
-// and selects whether its voice side effect may reuse an enclosing relay gate.
-func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason string, match func(ControlConnectionRef) bool, relayGateHeld bool) {
+// and selects whether its voice side effect may reuse an enclosing relay gate
+// or suppress the async voice observer.
+func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason string, match func(ControlConnectionRef) bool, relayGateHeld, suppressVoiceObserver bool) {
 	user := c.acquireUser(userID)
 	defer c.releaseUser(userID, user)
 	plans := make([]connectionClosePlan, 0)
@@ -1341,7 +1393,7 @@ func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason 
 	user.mu.Lock()
 	for _, record := range user.connections {
 		if match(record.ref) {
-			plan, ok := c.beginDisconnectLocked(user, record.ref, 4002, reason)
+			plan, ok := c.beginDisconnectLocked(user, record.ref, 4002, reason, suppressVoiceObserver)
 			if ok {
 				plan.authRevoked = true
 				plans = append(plans, plan)
@@ -1464,11 +1516,13 @@ func (c *ConnectionCoordinator) acquireAllUsers() []*connectionUser {
 }
 
 // releaseUser drops a retained registry reference and prunes an empty entry.
+// Entries with active voice state or an unpublished voice tombstone stay
+// pinned until the tombstone is cleared.
 func (c *ConnectionCoordinator) releaseUser(userID int64, user *connectionUser) {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
 	user.refs--
-	if user.refs == 0 && user.live.Load() == 0 && c.users[userID] == user {
+	if user.refs == 0 && user.live.Load() == 0 && !user.voicePinned.Load() && c.users[userID] == user {
 		delete(c.users, userID)
 	}
 }

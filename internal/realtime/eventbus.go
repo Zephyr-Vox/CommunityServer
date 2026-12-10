@@ -106,7 +106,6 @@ type eventSubscription struct {
 	pending         []StateQueueItem
 	pendingBytes    int
 	visibilityEpoch uint64
-	visibleScopes   map[Scope]struct{}
 }
 
 type eventSyncAttempt struct {
@@ -162,7 +161,6 @@ func (b *EventBus) beginSync(connection StateSyncConnection, version *StateVersi
 		active:          true,
 		phase:           eventSubscriptionSyncing,
 		visibilityEpoch: version.VisibilityEpoch(ref.UserID),
-		visibleScopes:   scopesToSet(b.visibility.VisibleScopeIDs(ref.UserID, version)),
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -271,7 +269,6 @@ func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibility
 		revoked := visibilityChange.Revoked
 		if visibilityChange.Changed() {
 			subscription.visibilityEpoch = version.VisibilityEpoch(subscription.ref.UserID)
-			subscription.visibleScopes = scopesToSet(b.visibility.VisibleScopeIDs(subscription.ref.UserID, version))
 		}
 		if oversized {
 			if len(revoked) != 0 {

@@ -272,8 +272,18 @@ func (r *StateRing) appendLocked(events []StateEvent) error {
 		r.highWater = event.GEID
 		for len(r.events) > r.maxEvents || r.bytes > r.maxBytes {
 			r.bytes -= r.events[0].retainedSize()
+			// Zero the evicted slot so its encoded/data/subject slices become
+			// eligible for GC before the backing array is eventually replaced.
+			r.events[0] = StateEvent{}
 			r.events = r.events[1:]
 		}
+	}
+	if len(r.events) == 0 {
+		r.events = nil
+	} else if cap(r.events) > r.maxEvents && cap(r.events)-len(r.events) >= r.maxEvents {
+		// Compact when reslicing has abandoned a full ring's worth of prefix
+		// capacity so retained backing memory stays bounded near maxEvents.
+		r.events = append([]StateEvent(nil), r.events...)
 	}
 	return nil
 }

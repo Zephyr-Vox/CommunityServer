@@ -27,7 +27,16 @@ var (
 	ErrInvalidProjection = errors.New("realtime: invalid state projection")
 )
 
-const streamEpochBytes = 16
+const (
+	streamEpochBytes = 16
+	// MaxPresenceActivityTypeBytes bounds presence activity type text so a
+	// client-supplied status cannot expand beyond MaxStateEventBytes during
+	// recipient JSON marshaling.
+	MaxPresenceActivityTypeBytes = 64
+	// MaxPresenceActivityNameBytes bounds presence activity name text for the
+	// same worst-case JSON HTML-escaping wire limit.
+	MaxPresenceActivityNameBytes = 256
+)
 
 // Scope identifies one visibility or configuration target. Server scope uses
 // ID zero; group and channel scopes require a positive ID.
@@ -564,6 +573,16 @@ func (s *StateStore) BuildPersistentCandidateFrom(ctx context.Context, loader Pr
 			delete(runtime.muteExpiry, muteID)
 		}
 	}
+	for userID := range runtime.visibilityEpochs {
+		if _, exists := persistent.users[userID]; !exists {
+			delete(runtime.visibilityEpochs, userID)
+		}
+	}
+	for userID := range runtime.presences {
+		if _, exists := persistent.users[userID]; !exists {
+			delete(runtime.presences, userID)
+		}
+	}
 	return &StateCandidate{
 		base: base,
 		version: &StateVersion{
@@ -681,8 +700,17 @@ func (c *StateCandidate) ScheduleMuteExpiry(muteID, deadline int64) (ExpirySched
 	return schedule, nil
 }
 
-// ClearMuteExpiry invalidates an active mute cleanup timer.
+// ClearMuteExpiry invalidates an active mute cleanup timer. When muteID no
+// longer exists in the persistent projection, its runtime schedule entry is
+// removed rather than reinserting a generation-1 placeholder.
 func (c *StateCandidate) ClearMuteExpiry(muteID int64) {
+	if c == nil || c.version == nil {
+		return
+	}
+	if _, exists := c.version.persistent.mutes[muteID]; !exists {
+		delete(c.version.runtime.muteExpiry, muteID)
+		return
+	}
 	previous := c.version.runtime.muteExpiry[muteID]
 	c.version.runtime.muteExpiry[muteID] = ExpirySchedule{Generation: previous.Generation + 1}
 }
@@ -1091,7 +1119,11 @@ func validPresence(presence Presence) bool {
 	if presence.Activity == nil {
 		return true
 	}
-	return presence.Activity.Type != "" && presence.Activity.Name != "" && (presence.Activity.Privacy == "public" || presence.Activity.Privacy == "private")
+	return presence.Activity.Type != "" &&
+		len(presence.Activity.Type) <= MaxPresenceActivityTypeBytes &&
+		presence.Activity.Name != "" &&
+		len(presence.Activity.Name) <= MaxPresenceActivityNameBytes &&
+		(presence.Activity.Privacy == "public" || presence.Activity.Privacy == "private")
 }
 
 // clonePresence gives immutable state versions independent activity storage.

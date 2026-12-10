@@ -50,7 +50,9 @@ func (v *voiceRuntime) Start(ctx context.Context, host string, port int, supervi
 	errCh, err := v.server.Start(packetConn)
 	if err != nil {
 		if v.relay != nil {
-			_ = v.relay.Close(context.Background())
+			relayCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			_ = v.relay.Close(relayCtx)
+			cancel()
 		}
 		v.closeMu.Unlock()
 		return fmt.Errorf("server: start voice: %w", err)
@@ -147,7 +149,9 @@ func (v *voiceRuntime) Close() error {
 			stopPurge()
 		}
 		serverErr := v.server.Close()
-		relayErr := v.stopRelay(context.Background())
+		relayCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		relayErr := v.stopRelay(relayCtx)
 		v.closeErr = errors.Join(serverErr, relayErr)
 	})
 	return v.closeErr

@@ -326,6 +326,7 @@ func TestRunRequiredServesHTTP2(t *testing.T) {
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 	}}
+	waitReady(t, client, "https://"+addr)
 	resp, err := client.Get("https://" + addr + "/api/v0/auth/status")
 	if err != nil {
 		t.Fatal(err)

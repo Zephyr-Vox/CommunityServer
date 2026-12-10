@@ -35,11 +35,17 @@ type TokenBucket struct {
 // NewTokenBucket returns a full token bucket with the given refill rate and
 // burst capacity.
 func NewTokenBucket(rate float64, burst int, now func() time.Time) *TokenBucket {
+	return NewTokenBucketAt(rate, burst, now, now())
+}
+
+// NewTokenBucketAt returns a full token bucket anchored at start so callers
+// that already sampled the clock avoid an extra syscall and clock skew.
+func NewTokenBucketAt(rate float64, burst int, now func() time.Time, start time.Time) *TokenBucket {
 	return &TokenBucket{
 		rate:   rate,
 		burst:  float64(burst),
 		tokens: float64(burst),
-		last:   now(),
+		last:   start,
 		now:    now,
 	}
 }
@@ -72,6 +78,17 @@ func (b *TokenBucket) SetRate(rate float64, burst int) {
 	}
 }
 
+// CanTakeAt reports whether at least one token is available at now without
+// consuming it. Callers holding an enclosing admission mutex use this to avoid
+// draining a shared global bucket for a source or session that is already over
+// its local budget.
+func (b *TokenBucket) CanTakeAt(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refillLocked(now)
+	return b.tokens >= 1
+}
+
 // TakeAt consumes one token using an explicit clock sample. The UDP read loop
 // samples the manager clock once per datagram so budget, TTL and replay all
 // observe the same instant.
@@ -86,9 +103,15 @@ func (b *TokenBucket) TakeAt(now time.Time) bool {
 	return true
 }
 
-// refillLocked adds elapsed tokens up to burst. Callers must hold b.mu.
+// refillLocked adds elapsed tokens up to burst. Callers must hold b.mu. A
+// backward clock sample resets the anchor so non-monotonic wall-clock steps
+// never freeze refills for the duration of the skew.
 func (b *TokenBucket) refillLocked(now time.Time) {
-	if now.Before(b.last) || now.Equal(b.last) {
+	if now.Before(b.last) {
+		b.last = now
+		return
+	}
+	if now.Equal(b.last) {
 		return
 	}
 	b.tokens += now.Sub(b.last).Seconds() * b.rate

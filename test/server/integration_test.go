@@ -263,10 +263,15 @@ func TestRoleBindingsAndOwnerTransfer(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("new owner binding status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	bindingID, ok := dataOf(t, rec)["id"].(float64)
-	if !ok {
-		t.Fatalf("moderator binding ID = %v", dataOf(t, rec)["id"])
+	var bindingResp struct {
+		Data struct {
+			ID int64 `json:"id"`
+		} `json:"data"`
 	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bindingResp); err != nil || bindingResp.Data.ID <= 0 {
+		t.Fatalf("moderator binding ID decode failed: err=%v, body=%s", err, rec.Body.String())
+	}
+	bindingID := bindingResp.Data.ID
 	rec = postJSONToken(t, app, "/api/v0/admin/invites", bobToken, `{}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("custom role permission status = %d, body = %s", rec.Code, rec.Body.String())

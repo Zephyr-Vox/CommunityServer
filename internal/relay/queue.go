@@ -60,8 +60,10 @@ type queueShard struct {
 	mu     sync.Mutex
 	items  int
 	bytes  int
-	queue  []Frame
+	ring   [MaxShardItems]Frame
+	head   int
 	ready  chan struct{}
+	done   chan struct{}
 	closed bool
 }
 
@@ -69,7 +71,10 @@ type queueShard struct {
 func NewQueue() *Queue {
 	q := &Queue{}
 	for index := range q.shards {
-		q.shards[index] = &queueShard{ready: make(chan struct{}, 1), queue: make([]Frame, 0, MaxShardItems)}
+		q.shards[index] = &queueShard{
+			ready: make(chan struct{}, 1),
+			done:  make(chan struct{}),
+		}
 	}
 	return q
 }
@@ -88,32 +93,36 @@ func ShardFor(userID int64, channelType uint8) int {
 }
 
 // Enqueue admits one frame if every fixed item and byte budget remains. It
-// returns false for overload or closure; the caller owns the corresponding
-// drop accounting and must not retry synchronously.
+// checks closure and capacity before copying Payload so rejected frames under
+// overload do not allocate. It returns false for overload or closure; the
+// caller owns the corresponding drop accounting and must not retry
+// synchronously.
 func (q *Queue) Enqueue(shard int, frame Frame) bool {
 	if q == nil || shard < 0 || shard >= ShardCount || frame.Source.UserID <= 0 || len(frame.Payload) == 0 {
 		return false
 	}
-	if len(frame.Payload) > MaxShardBytes || len(frame.Payload) > MaxQueueBytes {
+	payloadLen := len(frame.Payload)
+	if payloadLen > MaxShardBytes || payloadLen > MaxQueueBytes {
 		return false
 	}
-	owned := cloneFrame(frame)
 	q.admissionMu.Lock()
 	defer q.admissionMu.Unlock()
-	if q.closed || q.items >= MaxQueueItems || q.bytes+len(owned.Payload) > MaxQueueBytes {
+	if q.closed || q.items >= MaxQueueItems || q.bytes+payloadLen > MaxQueueBytes {
 		return false
 	}
 	item := q.shards[shard]
 	item.mu.Lock()
 	defer item.mu.Unlock()
-	if item.closed || item.items >= MaxShardItems || item.bytes+len(owned.Payload) > MaxShardBytes {
+	if item.closed || item.items >= MaxShardItems || item.bytes+payloadLen > MaxShardBytes {
 		return false
 	}
-	item.queue = append(item.queue, owned)
+	owned := cloneFrame(frame)
+	tail := (item.head + item.items) % MaxShardItems
+	item.ring[tail] = owned
 	item.items++
-	item.bytes += len(owned.Payload)
+	item.bytes += payloadLen
 	q.items++
-	q.bytes += len(owned.Payload)
+	q.bytes += payloadLen
 	item.signalLocked()
 	return true
 }
@@ -128,23 +137,24 @@ func (q *Queue) Pop(ctx context.Context, shard int) (Frame, bool) {
 	for {
 		q.admissionMu.Lock()
 		item.mu.Lock()
-		if len(item.queue) != 0 {
-			frame := item.queue[0]
-			item.queue[0] = Frame{}
-			item.queue = item.queue[1:]
+		if item.items != 0 {
+			frame := item.ring[item.head]
+			item.ring[item.head] = Frame{}
+			item.head = (item.head + 1) % MaxShardItems
 			item.items--
 			item.bytes -= len(frame.Payload)
-			if len(item.queue) != 0 {
+			if item.items != 0 {
 				item.signalLocked()
 			}
 			q.items--
 			q.bytes -= len(frame.Payload)
-			q.admissionMu.Unlock()
 			item.mu.Unlock()
+			q.admissionMu.Unlock()
 			return frame, true
 		}
 		closed := item.closed
 		ready := item.ready
+		done := item.done
 		item.mu.Unlock()
 		q.admissionMu.Unlock()
 		if closed {
@@ -152,14 +162,17 @@ func (q *Queue) Pop(ctx context.Context, shard int) (Frame, bool) {
 		}
 		select {
 		case <-ready:
+		case <-done:
+			return Frame{}, false
 		case <-ctx.Done():
 			return Frame{}, false
 		}
 	}
 }
 
-// Close rejects new frames and discards every frame still waiting in every
-// shard. It is idempotent and never waits for workers.
+// Close rejects new frames, discards every frame still waiting in every shard,
+// and broadcasts closure to all blocked Pop callers. It is idempotent and
+// never waits for workers.
 func (q *Queue) Close() {
 	if q == nil {
 		return
@@ -175,10 +188,13 @@ func (q *Queue) Close() {
 	for _, item := range q.shards {
 		item.mu.Lock()
 		item.closed = true
+		for offset := 0; offset < item.items; offset++ {
+			item.ring[(item.head+offset)%MaxShardItems] = Frame{}
+		}
+		item.head = 0
 		item.items = 0
 		item.bytes = 0
-		clear(item.queue)
-		item.queue = nil
+		close(item.done)
 		item.signalLocked()
 		item.mu.Unlock()
 	}

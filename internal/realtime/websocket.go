@@ -151,9 +151,20 @@ func WebSocketHandler(authenticator WebSocketAuthenticator, coordinator *Connect
 		pump := newWebSocketWritePump(conn)
 		ref, lease, err := lifecycle.Activate(c.Request().Context(), reservation, pump, identity.AccessExpiresAt)
 		if err != nil {
+			resRef := reservation.Ref()
 			pump.RequestClose(websocketCloseRevoked, "connection revoked")
 			<-pump.Done()
 			reservation.Abort()
+			// If Activate failed after reservation.Activate already bound
+			// transport (e.g. a post-CommitRuntime publication failure), Abort
+			// leaves the record intact; converge through Begin/FinishDisconnect
+			// so admission counts and WaitGroup slots are never leaked.
+			if state, ok := coordinator.State(resRef); ok {
+				if state == ConnectionActive {
+					coordinator.BeginDisconnect(resRef, websocketCloseRevoked, "connection revoked")
+				}
+				coordinator.FinishDisconnect(resRef)
+			}
 			return nil
 		}
 		syncConnection := &webSocketSyncConnection{ref: ref, pump: pump, coordinator: coordinator}
@@ -306,6 +317,7 @@ func WebSocketHandler(authenticator WebSocketAuthenticator, coordinator *Connect
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
 						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
 					}
 					continue
 				}
@@ -590,12 +602,15 @@ func newAuthLeaseTimer(coordinator *ConnectionCoordinator, ref ControlConnection
 	return &authLeaseTimer{coordinator: coordinator, ref: ref}
 }
 
-// Schedule replaces the current expiry timer with a callback for lease.
+// Schedule replaces the current expiry timer with a callback for lease. If the
+// monotonic timer fires slightly ahead of the wall-clock UnixMilli deadline,
+// the callback reschedules for the remaining delay instead of dropping expiry.
 func (t *authLeaseTimer) Schedule(lease AuthLease) {
 	if t == nil || lease.Revision == 0 || lease.ExpiresAt <= 0 {
 		return
 	}
-	delay := time.Until(time.UnixMilli(lease.ExpiresAt))
+	nowMS := time.Now().UnixMilli()
+	delay := time.Duration(lease.ExpiresAt-nowMS) * time.Millisecond
 	if delay < 0 {
 		delay = 0
 	}
@@ -608,7 +623,35 @@ func (t *authLeaseTimer) Schedule(lease AuthLease) {
 		t.timer.Stop()
 	}
 	t.timer = time.AfterFunc(delay, func() {
-		t.coordinator.ExpireAuthLease(t.ref, lease, time.Now().UnixMilli())
+		now := time.Now().UnixMilli()
+		if now < lease.ExpiresAt {
+			// Guard against sub-millisecond early wakeups or backward wall-clock
+			// adjustments so an expired lease never remains alive indefinitely.
+			t.rescheduleAfter(lease, max(time.Duration(lease.ExpiresAt-now)*time.Millisecond, time.Millisecond))
+			return
+		}
+		t.coordinator.ExpireAuthLease(t.ref, lease, now)
+	})
+	t.mu.Unlock()
+}
+
+// rescheduleAfter re-arms an early-fired lease timer without racing Stop.
+func (t *authLeaseTimer) rescheduleAfter(lease AuthLease, delay time.Duration) {
+	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.timer = time.AfterFunc(delay, func() {
+		now := time.Now().UnixMilli()
+		if now < lease.ExpiresAt {
+			t.rescheduleAfter(lease, max(time.Duration(lease.ExpiresAt-now)*time.Millisecond, time.Millisecond))
+			return
+		}
+		t.coordinator.ExpireAuthLease(t.ref, lease, now)
 	})
 	t.mu.Unlock()
 }
@@ -933,6 +976,7 @@ type webSocketStateLane struct {
 	items  int
 	bytes  int
 	queue  []webSocketStateFrame
+	head   int
 	ready  chan struct{}
 	closed bool
 }
@@ -1042,15 +1086,16 @@ func (l *webSocketStateLane) applyBatch(revoked []Scope, items []StateQueueItem)
 	return true
 }
 
-// pruneLocked removes unclaimed visible-after items for revoked scopes. Caller
-// holds mu, which is also the writer's claim gate.
+// pruneLocked removes unclaimed visible-after items for revoked scopes and
+// compacts the remaining queue back to index zero. Caller holds mu, which is
+// also the writer's claim gate.
 func (l *webSocketStateLane) pruneLocked(revoked []Scope) {
-	if len(revoked) == 0 || len(l.queue) == 0 {
+	if len(revoked) == 0 || l.head >= len(l.queue) {
 		return
 	}
 	revokedSet := scopesToSet(revoked)
 	kept := l.queue[:0]
-	for _, frame := range l.queue {
+	for _, frame := range l.queue[l.head:] {
 		if frame.item.Policy == StateDeliveryVisibleAfter {
 			if _, remove := revokedSet[frame.item.Scope]; remove {
 				l.items--
@@ -1062,23 +1107,34 @@ func (l *webSocketStateLane) pruneLocked(revoked []Scope) {
 	}
 	clear(l.queue[len(kept):])
 	l.queue = kept
+	l.head = 0
 }
 
 // claim removes the oldest queued frame while retaining its capacity until the
-// writer finishes or abandons the socket write.
+// writer finishes or abandons the socket write. Advancing head and resetting to
+// index zero when drained preserves backing-slice capacity across frames.
 func (l *webSocketStateLane) claim() (webSocketStateFrame, bool) {
 	if l == nil {
 		return webSocketStateFrame{}, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed || len(l.queue) == 0 {
+	if l.closed || l.head >= len(l.queue) {
 		return webSocketStateFrame{}, false
 	}
-	frame := l.queue[0]
-	l.queue[0] = webSocketStateFrame{}
-	l.queue = l.queue[1:]
-	if len(l.queue) != 0 {
+	frame := l.queue[l.head]
+	l.queue[l.head] = webSocketStateFrame{}
+	l.head++
+	if l.head == len(l.queue) {
+		l.queue = l.queue[:0]
+		l.head = 0
+	} else if l.head >= MaxWebSocketStateItems/2 {
+		remaining := copy(l.queue, l.queue[l.head:])
+		clear(l.queue[remaining:])
+		l.queue = l.queue[:remaining]
+		l.head = 0
+	}
+	if l.head < len(l.queue) {
 		l.signalLocked()
 	}
 	return frame, true
@@ -1118,12 +1174,13 @@ func (l *webSocketStateLane) stop() {
 	l.mu.Lock()
 	if !l.closed {
 		l.closed = true
-		for _, frame := range l.queue {
+		for _, frame := range l.queue[l.head:] {
 			l.items--
 			l.bytes -= frame.bytes
 		}
-		clear(l.queue)
+		clear(l.queue[l.head:])
 		l.queue = nil
+		l.head = 0
 	}
 	l.mu.Unlock()
 }

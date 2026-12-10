@@ -311,23 +311,21 @@ func (a *App) stopRealtime(ctx context.Context) error {
 		a.connections.SetCloseObserver(nil)
 		a.connections.SetVoiceAuthorityObserver(nil)
 	}
+	var closeErr error
 	if connectionState != nil {
-		if err := connectionState.Close(ctx); err != nil {
-			return err
-		}
+		closeErr = errors.Join(closeErr, connectionState.Close(ctx))
 	}
 	if deadlines != nil {
-		if err := deadlines.Close(ctx); err != nil {
-			return err
-		}
+		closeErr = errors.Join(closeErr, deadlines.Close(ctx))
 	}
 	if sequencer != nil {
-		if err := sequencer.Close(ctx); err != nil {
-			return err
-		}
+		closeErr = errors.Join(closeErr, sequencer.Close(ctx))
 	}
 	if eventBus != nil {
 		eventBus.Close()
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	a.runtimeMu.Lock()
 	if a.sequencer == sequencer {
@@ -508,12 +506,13 @@ func (v *voiceRuntime) fail(err error) {
 }
 
 // newVoiceRuntime builds the protocol dependencies without binding UDP. Run
-// owns listener startup once channel authority has been assembled.
-func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoordinator, now func() int64) (*voiceRuntime, error) {
-	if connections == nil || now == nil {
+// owns listener startup once channel authority has been assembled. clock must
+// preserve Go's monotonic reading (typically time.Now) so session TTLs and
+// token buckets remain immune to wall-clock jumps.
+func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoordinator, clock func() time.Time) (*voiceRuntime, error) {
+	if connections == nil || clock == nil {
 		return nil, errors.New("nil voice runtime dependency")
 	}
-	clock := func() time.Time { return time.UnixMilli(now()) }
 	limits := cfg.Limits
 	if limits.SessionPacketsPerSec == 0 && limits.SessionBurst == 0 && limits.GlobalIngressPacketsPerSec == 0 && limits.GlobalIngressBurst == 0 && limits.SourcePacketsPerSec == 0 && limits.SourceBurst == 0 && limits.SourceEntryLimit == 0 && limits.SourceEntryTTL == 0 {
 		ingressDefaults := protocol.DefaultIngressLimits()
@@ -579,7 +578,9 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		select {
 		case runtime.revocations <- cleanup:
 		default:
-			runtime.fail(errors.New("voice revoke cleanup reserve exhausted"))
+			// RevokeStagedForPublication and drain already severed UDP traffic
+			// synchronously above; cleanup only sends a best-effort UX notice,
+			// so a full notification queue must never crash the server.
 		}
 	})
 	manager.SetExpiryBarrierHandler(func(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain) {

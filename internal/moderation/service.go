@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
 	"zephyr.vox/server/ce/internal/rbac"
 	rbacscope "zephyr.vox/server/ce/internal/rbac/scope"
@@ -272,7 +273,13 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 	}
 	targetID, err := s.muteTargetID(muteID)
 	if err != nil {
-		return muteResponse{}, StateCommand{}, err
+		if !errors.Is(err, ErrTargetNotFound) {
+			return muteResponse{}, StateCommand{}, err
+		}
+		if _, durable := realtime.HTTPMutationCommandFromContext(ctx); !durable {
+			return muteResponse{}, StateCommand{}, err
+		}
+		targetID = 0
 	}
 	result, err := s.runMutation(ctx, actorID, targetID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusOK, value.mute, store.IdempotencyHeaders{}
@@ -329,9 +336,14 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 			}
 			schedule = &next
 		} else {
+			prevSchedule, hadSchedule := version.MuteExpiry(muteID)
 			candidate.ClearMuteExpiry(muteID)
-			cleared, _ := candidate.Version().MuteExpiry(muteID)
-			cancelGeneration = cleared.Generation
+			cleared, hasCleared := candidate.Version().MuteExpiry(muteID)
+			if hasCleared {
+				cancelGeneration = cleared.Generation
+			} else if hadSchedule {
+				cancelGeneration = prevSchedule.Generation
+			}
 		}
 		updated, exists := candidate.Version().Mute(updatedRow.ID)
 		if !exists {
@@ -366,7 +378,13 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETag string) (StateCommand, error) {
 	targetID, err := s.muteTargetID(muteID)
 	if err != nil {
-		return StateCommand{}, err
+		if !errors.Is(err, ErrTargetNotFound) {
+			return StateCommand{}, err
+		}
+		if _, durable := realtime.HTTPMutationCommandFromContext(ctx); !durable {
+			return StateCommand{}, err
+		}
+		targetID = 0
 	}
 	result, err := s.runMutation(ctx, actorID, targetID, func(mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{}
@@ -389,6 +407,7 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 		if err := s.protectTarget(actorID, mute.UserID, mute.Scope, decision.Authority, version); err != nil {
 			return mutationValue{}, err
 		}
+		prevSchedule, hadSchedule := version.MuteExpiry(muteID)
 		if err := txStores.Mutes.Delete(commandCtx, muteID); err != nil {
 			return mutationValue{}, err
 		}
@@ -400,7 +419,6 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 			return mutationValue{}, err
 		}
 		candidate.ClearMuteExpiry(muteID)
-		cleared, _ := candidate.Version().MuteExpiry(muteID)
 		events, err := muteRemovedEvents(mute.Scope, candidate.Version())
 		if err != nil {
 			return mutationValue{}, err
@@ -408,7 +426,7 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 		if _, err := reserveAllUsers(execution, candidate, events); err != nil {
 			return mutationValue{}, err
 		}
-		return mutationValue{cancelSchedule: true, cancelGeneration: cleared.Generation}, nil
+		return mutationValue{cancelSchedule: hadSchedule, cancelGeneration: prevSchedule.Generation}, nil
 	})
 	if err != nil {
 		return StateCommand{}, err
@@ -455,14 +473,19 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
-			unlock := s.principals.LockMutation(actorID, targetID)
+			var unlock func()
+			if targetID > 0 {
+				unlock = s.principals.LockMutation(actorID, targetID)
+			} else {
+				unlock = s.principals.LockMutation(actorID)
+			}
 			release, err := s.gate.Acquire(commandCtx)
 			if err != nil {
 				unlock()
 				return nil, err
 			}
 			var releaseRelay func()
-			if s.voiceRelay != nil {
+			if s.voiceRelay != nil && targetID > 0 {
 				releaseRelay = s.voiceRelay.AcquireVoiceRelayGate(targetID)
 			} else {
 				releaseRelay = func() {}
@@ -700,9 +723,25 @@ func (s *Service) RestoreExpiries(ctx context.Context) error {
 		if !ok {
 			return ErrRealtimeUnavailable
 		}
+		if *mute.ExpiresAt <= s.stores.Mutes.Now() {
+			// Expire already-past mutes sequentially during startup so a large
+			// backlog of overdue timers cannot burst into the fixed control
+			// reserve and crash the sequencer immediately on boot.
+			if err := s.Expire(ctx, mute.ID, schedule.Generation, schedule.Deadline); err != nil {
+				return err
+			}
+			continue
+		}
 		s.scheduleResult(mute.ID, &schedule)
 	}
 	return nil
+}
+
+// muteExpiryReschedule carries a still-pending schedule and remaining
+// store-clock delay when a monotonic timer fires before wall-clock deadline.
+type muteExpiryReschedule struct {
+	schedule realtime.ExpirySchedule
+	delay    time.Duration
 }
 
 // Expire removes one timed mute only when its expected generation, deadline,
@@ -716,7 +755,7 @@ func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, d
 		}
 		return err
 	}
-	_, err = s.sequencer.SubmitControl(ctx, realtime.PostCommitCommand{
+	completion, err := s.sequencer.SubmitControl(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
 			unlock := s.principals.LockMutation(targetID)
@@ -744,7 +783,13 @@ func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, d
 				return realtime.CommandOutput{}, execution.MarkNoop()
 			}
 			if txNow := s.stores.Mutes.Now(); txNow < deadline {
-				return realtime.CommandOutput{}, ErrStaleExpiry
+				if err := execution.MarkNoop(); err != nil {
+					return realtime.CommandOutput{}, err
+				}
+				return realtime.CommandOutput{Value: muteExpiryReschedule{
+					schedule: schedule,
+					delay:    time.Duration(deadline-txNow) * time.Millisecond,
+				}}, nil
 			}
 			tx, err := s.stores.BeginTx(commandCtx)
 			if err != nil {
@@ -779,7 +824,18 @@ func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, d
 	if errors.Is(err, ErrStaleExpiry) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if reschedule, ok := completion.Value.(muteExpiryReschedule); ok && s.scheduler != nil {
+		s.scheduler.ScheduleAfter(realtime.DeadlineTask{
+			Kind:       "mute",
+			ID:         muteID,
+			Generation: reschedule.schedule.Generation,
+			Deadline:   reschedule.schedule.Deadline,
+		}, reschedule.delay)
+	}
+	return nil
 }
 
 // authorize checks member.mute at target while converting missing or private

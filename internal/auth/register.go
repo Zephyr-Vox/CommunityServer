@@ -58,6 +58,7 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 	//    registration always grants member; invite registration adopts a live,
 	//    non-owner role that still exists in the database.
 	var invite *db.Invite
+	var inviteErr error
 	roleKey := memberRole
 	if s.mode == RegistrationInvite {
 		code := normalizeCode(inviteCode)
@@ -66,24 +67,38 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 		}
 		got, err := s.stores.Invites.GetByCodeHash(ctx, sha256Hex(code))
 		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrInvalidInvite
-		}
-		if err != nil {
-			return nil, err
-		}
-		if got.UsesLeft <= 0 {
-			return nil, ErrInvalidInvite
-		}
-		if got.RoleKey == ownerRole {
-			return nil, ErrInvalidInvite
-		}
-		if _, err := s.stores.Roles.Get(ctx, got.RoleKey); errors.Is(err, store.ErrNotFound) {
-			return nil, ErrInvalidInvite
+			inviteErr = ErrInvalidInvite
 		} else if err != nil {
 			return nil, err
+		} else if got.UsesLeft <= 0 || got.RoleKey == ownerRole {
+			inviteErr = ErrInvalidInvite
+		} else if _, err := s.stores.Roles.Get(ctx, got.RoleKey); errors.Is(err, store.ErrNotFound) {
+			inviteErr = ErrInvalidInvite
+		} else if err != nil {
+			return nil, err
+		} else {
+			invite = got
+			roleKey = got.RoleKey
 		}
-		invite = got
-		roleKey = got.RoleKey
+	}
+	if inviteErr != nil {
+		if s.runtime != nil {
+			if _, durable := realtime.RegistrationHTTPMutationCommandFromContext(ctx); durable {
+				// Let a concurrent retry with the same Idempotency-Key hit
+				// registrationDurable.Lookup inside runtime.Run so a spent
+				// single-use invite still replays the completed registration.
+				_, runErr := s.runtime.Run(ctx, nil, func(context.Context, *store.Stores) (AccountMutationResult, error) {
+					return AccountMutationResult{}, inviteErr
+				})
+				if runErr != nil {
+					return nil, runErr
+				}
+				if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
+					return nil, nil
+				}
+			}
+		}
+		return nil, inviteErr
 	}
 
 	// 2) Derive the derived account fields. Argon2id is deliberately slow, so
@@ -104,6 +119,13 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 			}
 			if err != nil {
 				return AccountMutationResult{}, err
+			}
+			if invite != nil {
+				if _, err := txStores.Roles.Get(commandCtx, roleKey); errors.Is(err, store.ErrNotFound) {
+					return AccountMutationResult{}, ErrInvalidInvite
+				} else if err != nil {
+					return AccountMutationResult{}, err
+				}
 			}
 			if _, err := txStores.Roles.InsertBinding(commandCtx, user.ID, roleKey, "server", nil, nil); err != nil {
 				return AccountMutationResult{}, err
@@ -156,6 +178,13 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 	}
 	if err != nil {
 		return nil, err
+	}
+	if invite != nil {
+		if _, err := txStores.Roles.Get(ctx, roleKey); errors.Is(err, store.ErrNotFound) {
+			return nil, ErrInvalidInvite
+		} else if err != nil {
+			return nil, err
+		}
 	}
 	if _, err := txStores.Roles.InsertBinding(ctx, user.ID, roleKey, "server", nil, nil); err != nil {
 		return nil, err

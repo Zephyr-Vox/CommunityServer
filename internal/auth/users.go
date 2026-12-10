@@ -390,6 +390,15 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 			if err := txStores.Users.Ban(commandCtx, userID); err != nil {
 				return AccountMutationResult{}, err
 			}
+			// Revoke every active login session and bump auth_version atomically
+			// with the ban so pre-ban refresh and access tokens cannot resurrect
+			// if the account is later unbanned.
+			if err := txStores.Users.BumpAuthVersion(commandCtx, userID); err != nil {
+				return AccountMutationResult{}, err
+			}
+			if err := txStores.Sessions.DeleteUserSessions(commandCtx, userID); err != nil {
+				return AccountMutationResult{}, err
+			}
 			return AccountMutationResult{
 				Change:             StateChange{EventType: "user.updated", UserID: userID},
 				PreparePublication: accountTeardownPreparation(s.connections, userID, "banned"),
@@ -425,7 +434,13 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 		if owner {
 			return ErrOwnerProtected
 		}
-		return tx.Users.Ban(ctx, userID)
+		if err := tx.Users.Ban(ctx, userID); err != nil {
+			return err
+		}
+		if err := tx.Users.BumpAuthVersion(ctx, userID); err != nil {
+			return err
+		}
+		return tx.Sessions.DeleteUserSessions(ctx, userID)
 	}); err != nil {
 		return err
 	}

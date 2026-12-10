@@ -220,8 +220,17 @@ func newApp(cfg appConfig) (*App, error) {
 	}, nil
 }
 
+const (
+	maxVoicePacketsPerSec    = 1_000_000
+	maxVoiceBurst            = 2_000_000
+	maxVoiceSourceEntryLimit = 1_048_576
+	maxVoiceSourceEntryTTL   = 24 * time.Hour
+)
+
 // validateVoice applies hard transport defaults and rejects any explicit
-// non-positive limit. It remains transport-agnostic by using config DTOs.
+// non-positive or out-of-range limit so misconfiguration cannot overflow
+// admission bursts or cause unbounded table memory. It remains
+// transport-agnostic by using config DTOs.
 func validateVoice(cfg appConfig) (VoiceConfig, error) {
 	limits := VoiceLimitsConfig{
 		GlobalIngressPacketsPerSec: 20_000,
@@ -233,12 +242,15 @@ func validateVoice(cfg appConfig) (VoiceConfig, error) {
 		SessionPacketsPerSec:       300,
 		SessionBurst:               600,
 	}
-	assign := func(name string, source *int, target *int) error {
+	assign := func(name string, source *int, target *int, maxVal int) error {
 		if source == nil {
 			return nil
 		}
 		if *source <= 0 {
 			return fmt.Errorf("config: voice.limits.%s must be positive", name)
+		}
+		if *source > maxVal {
+			return fmt.Errorf("config: voice.limits.%s exceeds maximum %d", name, maxVal)
 		}
 		*target = *source
 		return nil
@@ -248,16 +260,17 @@ func validateVoice(cfg appConfig) (VoiceConfig, error) {
 		name   string
 		source *int
 		target *int
+		maxVal int
 	}{
-		{"global_ingress_packets_per_sec", raw.GlobalIngressPacketsPerSec, &limits.GlobalIngressPacketsPerSec},
-		{"global_ingress_burst", raw.GlobalIngressBurst, &limits.GlobalIngressBurst},
-		{"source_packets_per_sec", raw.SourcePacketsPerSec, &limits.SourcePacketsPerSec},
-		{"source_burst", raw.SourceBurst, &limits.SourceBurst},
-		{"source_entry_limit", raw.SourceEntryLimit, &limits.SourceEntryLimit},
-		{"session_packets_per_sec", raw.SessionPacketsPerSec, &limits.SessionPacketsPerSec},
-		{"session_burst", raw.SessionBurst, &limits.SessionBurst},
+		{"global_ingress_packets_per_sec", raw.GlobalIngressPacketsPerSec, &limits.GlobalIngressPacketsPerSec, maxVoicePacketsPerSec},
+		{"global_ingress_burst", raw.GlobalIngressBurst, &limits.GlobalIngressBurst, maxVoiceBurst},
+		{"source_packets_per_sec", raw.SourcePacketsPerSec, &limits.SourcePacketsPerSec, maxVoicePacketsPerSec},
+		{"source_burst", raw.SourceBurst, &limits.SourceBurst, maxVoiceBurst},
+		{"source_entry_limit", raw.SourceEntryLimit, &limits.SourceEntryLimit, maxVoiceSourceEntryLimit},
+		{"session_packets_per_sec", raw.SessionPacketsPerSec, &limits.SessionPacketsPerSec, maxVoicePacketsPerSec},
+		{"session_burst", raw.SessionBurst, &limits.SessionBurst, maxVoiceBurst},
 	} {
-		if err := assign(field.name, field.source, field.target); err != nil {
+		if err := assign(field.name, field.source, field.target, field.maxVal); err != nil {
 			return VoiceConfig{}, err
 		}
 	}
@@ -265,6 +278,9 @@ func validateVoice(cfg appConfig) (VoiceConfig, error) {
 		ttl, err := time.ParseDuration(*raw.SourceEntryTTL)
 		if err != nil || ttl <= 0 {
 			return VoiceConfig{}, fmt.Errorf("config: voice.limits.source_entry_ttl must be a positive duration")
+		}
+		if ttl > maxVoiceSourceEntryTTL {
+			return VoiceConfig{}, fmt.Errorf("config: voice.limits.source_entry_ttl exceeds maximum %s", maxVoiceSourceEntryTTL)
 		}
 		limits.SourceEntryTTL = ttl
 	}

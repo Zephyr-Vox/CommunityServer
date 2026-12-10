@@ -125,10 +125,11 @@ type StatePublication struct {
 	eventBus   *EventBus
 	now        func() int64
 
-	mu          sync.RWMutex
-	hook        PublicationHook
-	captureHook atomic.Pointer[publicationCaptureHookValue]
-	lastLatency atomic.Int64
+	mu                 sync.RWMutex
+	hook               PublicationHook
+	captureHook        atomic.Pointer[publicationCaptureHookValue]
+	lastLatency        atomic.Int64
+	intervalMaxLatency atomic.Int64
 }
 
 // BindEventBus attaches the process-local live delivery registry to p. It must
@@ -234,7 +235,8 @@ func (r *PublicationReservation) Abort() {
 // visible as one atomic publication. It must run only after the enclosing
 // persistent transaction commits; callers treat an error as process-fatal.
 func (r *PublicationReservation) Publish() (PublicationResult, error) {
-	return r.publish(context.TODO())
+	result, _, err := r.publish(context.TODO(), false)
+	return result, err
 }
 
 // PublishRuntime publishes a runtime-only reservation unless ctx was canceled
@@ -245,16 +247,24 @@ func (r *PublicationReservation) PublishRuntime(ctx context.Context) (Publicatio
 	if ctx == nil {
 		return PublicationResult{}, ErrInvalidPublication
 	}
-	return r.publish(ctx)
+	result, _, err := r.publish(ctx, false)
+	return result, err
+}
+
+// publishForSequencer completes r while returning any slow-consumer disconnect
+// callbacks for the sequencer to invoke after its command-scoped Acquire locks
+// (including voiceRelayGates) have been released.
+func (r *PublicationReservation) publishForSequencer(runtimeCtx context.Context) (PublicationResult, func(), error) {
+	return r.publish(runtimeCtx, true)
 }
 
 // publish completes one reservation. The context is checked after the
 // before-append test hook and immediately before any externally observable
 // mutation; persistent publications use a non-cancelable TODO context because
 // their database commit is already final.
-func (r *PublicationReservation) publish(runtimeCtx context.Context) (result PublicationResult, err error) {
+func (r *PublicationReservation) publish(runtimeCtx context.Context, deferSlow bool) (result PublicationResult, slowDisconnect func(), err error) {
 	if !r.claimCompletion() {
-		return PublicationResult{}, ErrInvalidPublication
+		return PublicationResult{}, nil, ErrInvalidPublication
 	}
 
 	p := r.publication
@@ -262,10 +272,21 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context) (result Pub
 	var slow []StateSyncConnection
 	var cleanup func()
 	defer func() {
-		p.lastLatency.Store(time.Since(started).Nanoseconds())
+		elapsed := time.Since(started).Nanoseconds()
+		p.lastLatency.Store(elapsed)
+		p.recordIntervalLatency(elapsed)
 		p.mu.Unlock()
-		for _, connection := range slow {
-			connection.DisconnectSlowConsumer()
+		if len(slow) != 0 {
+			disconnect := func() {
+				for _, connection := range slow {
+					connection.DisconnectSlowConsumer()
+				}
+			}
+			if deferSlow {
+				slowDisconnect = disconnect
+			} else {
+				disconnect()
+			}
 		}
 		if cleanup != nil {
 			cleanup()
@@ -274,17 +295,17 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context) (result Pub
 	p.callHook(PublicationBeforeRingAppend)
 	if runtimeCtx != nil {
 		if err = runtimeCtx.Err(); err != nil {
-			return PublicationResult{}, err
+			return PublicationResult{}, nil, err
 		}
 	}
 	if r.runtimeCommit != nil {
 		cleanup, err = r.runtimeCommit()
 		if err != nil {
-			return PublicationResult{}, err
+			return PublicationResult{}, nil, err
 		}
 	}
 	if err = p.ring.Append(r.result.Events); err != nil {
-		return PublicationResult{}, err
+		return PublicationResult{}, nil, err
 	}
 	p.callHook(PublicationAfterRingAppend)
 	p.callHook(PublicationBeforeStateSwap)
@@ -293,19 +314,44 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context) (result Pub
 	if p.eventBus != nil {
 		slow, err = p.eventBus.fanout(r.result.Version, r.result.Events, r.result.VisibilityChanges)
 		if err != nil {
-			return PublicationResult{}, err
+			return PublicationResult{}, nil, err
 		}
 	}
-	return clonePublicationResult(r.result), nil
+	return clonePublicationResult(r.result), nil, nil
 }
 
 // LastPublishLatency returns the most recent StatePublication critical-section
-// duration. It is a load-control signal and is not part of the replay state.
+// duration for metrics reporting. It is not part of the replay state.
 func (p *StatePublication) LastPublishLatency() time.Duration {
 	if p == nil {
 		return 0
 	}
 	return time.Duration(p.lastLatency.Load())
+}
+
+// ConsumePublishLatency returns and resets the maximum StatePublication
+// critical-section duration observed since the previous call. LoadController
+// uses this interval signal so a single slow publication decays cleanly once
+// control-plane mutations become idle.
+func (p *StatePublication) ConsumePublishLatency() time.Duration {
+	if p == nil {
+		return 0
+	}
+	return time.Duration(p.intervalMaxLatency.Swap(0))
+}
+
+// recordIntervalLatency updates the per-interval maximum publish duration
+// lock-free so concurrent LoadController sampling cannot lose a peak sample.
+func (p *StatePublication) recordIntervalLatency(elapsed int64) {
+	for {
+		current := p.intervalMaxLatency.Load()
+		if elapsed <= current {
+			return
+		}
+		if p.intervalMaxLatency.CompareAndSwap(current, elapsed) {
+			return
+		}
+	}
 }
 
 // claimCompletion grants the one release operation for r. The corresponding
@@ -551,9 +597,9 @@ func visibilityFragmentPayloads(userID int64, scope Scope, version *StateVersion
 				childIDs = append(childIDs, channel.ID)
 			}
 		}
-		// Fragment replace semantics require the stable snapshot ordering: the
-		// display accessor sorts by position, so re-sort by numeric ID here.
-		sort.Slice(childIDs, func(i, j int) bool { return childIDs[i] < childIDs[j] })
+		// state.Channels is already sorted by numeric channel ID inside
+		// snapshotStateFor, so preserving its order keeps numeric snapshot
+		// ordering without lexicographic string sorting.
 		return splitGroupFragment(group, childIDs)
 	case "channel":
 		for _, channel := range state.Channels {
@@ -655,6 +701,25 @@ func (p *StatePublication) Capture() PublicationSnapshot {
 	return PublicationSnapshot{Version: p.state.Current(), Events: events, HighWater: highWater}
 }
 
+// CaptureVersion returns the current immutable StateVersion under the
+// publication read lock without deep-copying the StateRing. Snapshot handlers
+// that do not inspect ring entries use this path to avoid unnecessary copying.
+func (p *StatePublication) CaptureVersion() *StateVersion {
+	if p == nil {
+		return nil
+	}
+	hookValue := p.captureHook.Load()
+	if hookValue != nil {
+		hookValue.hook(PublicationBeforeCaptureLock)
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if hookValue != nil {
+		hookValue.hook(PublicationAfterCaptureLock)
+	}
+	return p.state.Current()
+}
+
 // visibilityChanges calculates the requested transitions and the next epochs
 // without mutating the unpublished candidate until every publication check has
 // succeeded.
@@ -676,6 +741,17 @@ func (p *StatePublication) visibilityChanges(before, after *StateVersion, userID
 	return changes, epochs, nil
 }
 
+// maxCursorPlaceholder is a valid maximum-length base64url cursor used during
+// Reserve to validate worst-case recipient-projected event wire sizes before
+// any transaction commits or enters the ring.
+var maxCursorPlaceholder = func() string {
+	buf := make([]byte, MaxStateEventCursorBytes)
+	for i := range buf {
+		buf[i] = 'a'
+	}
+	return string(buf)
+}()
+
 // materializeEvents assigns publication-owned GEIDs and one event timestamp to
 // each event in request. The all-or-nothing result is validated before ring
 // mutation, so invalid event data cannot consume a GEID.
@@ -690,6 +766,15 @@ func (p *StatePublication) materializeEvents(templates []StateEventTemplate, bas
 		if template.SubjectUserID > 0 {
 			if user, ok := version.User(template.SubjectUserID); ok {
 				event.subjectState = &eventSubjectState{user: user, presence: version.Presence(template.SubjectUserID)}
+			}
+			if event.EventType == "user.created" || event.EventType == "user.updated" || event.EventType == "presence.updated" {
+				// Validate the subject's own projected wire size (which includes
+				// private activity and JSON HTML-escaping expansion) alongside a
+				// max-length cursor so EventBus.fanout cannot fail post-commit
+				// with ErrStateEventTooLarge.
+				if _, err := encodeEventForRecipient(event, template.SubjectUserID, version, maxCursorPlaceholder); err != nil {
+					return nil, err
+				}
 			}
 		}
 		events[i] = event

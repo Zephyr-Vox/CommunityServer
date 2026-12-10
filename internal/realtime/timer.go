@@ -53,7 +53,16 @@ func (s *DeadlineScheduler) Schedule(task DeadlineTask) {
 	if s == nil || task.Kind == "" || task.ID <= 0 || task.Generation == 0 || task.Deadline <= 0 {
 		return
 	}
-	delay := time.Until(time.UnixMilli(task.Deadline))
+	s.ScheduleAfter(task, time.Until(time.UnixMilli(task.Deadline)))
+}
+
+// ScheduleAfter replaces the active timer for task's kind and ID using an
+// explicit relative delay. Expiry commands use it to re-arm a task when the
+// monotonic timer fires before the store's wall clock reaches task.Deadline.
+func (s *DeadlineScheduler) ScheduleAfter(task DeadlineTask, delay time.Duration) {
+	if s == nil || task.Kind == "" || task.ID <= 0 || task.Generation == 0 || task.Deadline <= 0 {
+		return
+	}
 	if delay < 0 {
 		delay = 0
 	}

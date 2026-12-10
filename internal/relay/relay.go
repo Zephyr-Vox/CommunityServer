@@ -120,6 +120,7 @@ type Relay struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	done     chan error
+	stopped  chan struct{}
 	errMu    sync.Mutex
 	err      error
 
@@ -144,8 +145,11 @@ type Relay struct {
 	sendErrors                    atomic.Uint64
 	intervalSendErrors            atomic.Uint64
 
-	latencyMu sync.Mutex
-	latencies []time.Duration
+	latencyMu    sync.Mutex
+	latencies    [MaxLatencySamples]time.Duration
+	latencyCount int
+	latencyHead  int
+	lastP95      time.Duration
 }
 
 // New creates a relay with fixed queue and hard rate limits. Soft limits start
@@ -158,12 +162,12 @@ func New(cfg Config) (*Relay, error) {
 		cfg.Now = time.Now
 	}
 	r := &Relay{
-		queue:     NewQueue(),
-		cfg:       cfg,
-		soft:      newSoftAdmission(cfg.GlobalPacketsPerSec, cfg.SessionPacketsPerSec, cfg.Now),
-		stop:      make(chan struct{}),
-		done:      make(chan error, 1),
-		latencies: make([]time.Duration, 0, MaxLatencySamples),
+		queue:   NewQueue(),
+		cfg:     cfg,
+		soft:    newSoftAdmission(cfg.GlobalPacketsPerSec, cfg.SessionPacketsPerSec, cfg.Now),
+		stop:    make(chan struct{}),
+		done:    make(chan error, 1),
+		stopped: make(chan struct{}),
 	}
 	return r, nil
 }
@@ -231,10 +235,10 @@ func (r *Relay) Close(ctx context.Context) error {
 		return ErrRelayNotStarted
 	}
 	r.stopOnce.Do(func() { close(r.stop) })
-	done := r.done
+	stopped := r.stopped
 	r.startMu.Unlock()
 	select {
-	case <-done:
+	case <-stopped:
 		return r.failure()
 	case <-ctx.Done():
 		return ctx.Err()
@@ -282,14 +286,21 @@ func (r *Relay) Snapshot() MetricsSnapshot {
 		Queue:                 r.queue.Stats(),
 	}
 	r.latencyMu.Lock()
-	stats.P95WorkLatency = percentile95(r.latencies)
+	if r.latencyCount > 0 {
+		stats.P95WorkLatency = percentile95(r.latencies[:r.latencyCount])
+	} else {
+		stats.P95WorkLatency = r.lastP95
+	}
 	stats.P95WorkLatencyMillis = stats.P95WorkLatency.Milliseconds()
 	r.latencyMu.Unlock()
 	return stats
 }
 
 // IntervalSample atomically consumes cumulative deltas and the rolling p95
-// work latency since the last sample. It is used by LoadController.
+// work latency since the last sample. It is used by LoadController; Dropped
+// intentionally reports only genuine queue-overload drops so policy drops
+// (muted/stale) and LoadController's own soft limits cannot cause a feedback
+// throttling loop.
 func (r *Relay) IntervalSample() IntervalSample {
 	if r == nil {
 		return IntervalSample{}
@@ -298,12 +309,17 @@ func (r *Relay) IntervalSample() IntervalSample {
 		Enqueued: r.intervalEnqueued.Swap(0), DroppedOverload: r.intervalDroppedOverload.Swap(0), DroppedSoftLimit: r.intervalDroppedSoftLimit.Swap(0), DroppedNoAuthority: r.intervalDroppedNoAuthority.Swap(0), DroppedStaleAuthority: r.intervalDroppedStaleAuthority.Swap(0), DroppedMuted: r.intervalDroppedMuted.Swap(0), DroppedNoMembership: r.intervalDroppedNoMembership.Swap(0), DroppedInvalidChannel: r.intervalDroppedInvalidChannel.Swap(0), Sent: r.intervalSent.Swap(0), SendErrors: r.intervalSendErrors.Swap(0), Queue: r.queue.Stats(),
 	}
 	r.latencyMu.Lock()
-	snapshot.P95WorkLatency = percentile95(r.latencies)
+	if r.latencyCount > 0 {
+		snapshot.P95WorkLatency = percentile95(r.latencies[:r.latencyCount])
+		r.lastP95 = snapshot.P95WorkLatency
+	} else {
+		r.lastP95 = 0
+	}
 	snapshot.P95WorkLatencyMillis = snapshot.P95WorkLatency.Milliseconds()
-	r.latencies = r.latencies[:0]
+	r.latencyCount = 0
+	r.latencyHead = 0
 	r.latencyMu.Unlock()
-	dropped := snapshot.TotalDropped()
-	return IntervalSample{Enqueued: snapshot.Enqueued, Dropped: dropped, SendErrors: snapshot.SendErrors, QueueUtilization: snapshot.Queue.Utilization, P95WorkLatency: snapshot.P95WorkLatency}
+	return IntervalSample{Enqueued: snapshot.Enqueued, Dropped: snapshot.DroppedOverload, SendErrors: snapshot.SendErrors, QueueUtilization: snapshot.Queue.Utilization, P95WorkLatency: snapshot.P95WorkLatency}
 }
 
 // run owns worker lifecycle and closes every queue shard when its context or
@@ -325,6 +341,7 @@ func (r *Relay) run(ctx context.Context) {
 	workers.Wait()
 	r.done <- r.failure()
 	close(r.done)
+	close(r.stopped)
 }
 
 // runShard consumes one queue shard and performs the second authority, mute,
@@ -395,14 +412,15 @@ func (r *Relay) process(frame Frame) {
 	}
 }
 
-// recordLatency stores a bounded rolling latency sample for p95 load signals.
+// recordLatency stores a bounded rolling latency sample in O(1) using a fixed
+// ring buffer so high frame rates never shift the slice under latencyMu.
 func (r *Relay) recordLatency(latency time.Duration) {
 	r.latencyMu.Lock()
-	if len(r.latencies) >= MaxLatencySamples {
-		copy(r.latencies, r.latencies[1:])
-		r.latencies = r.latencies[:MaxLatencySamples-1]
+	r.latencies[r.latencyHead] = latency
+	r.latencyHead = (r.latencyHead + 1) % MaxLatencySamples
+	if r.latencyCount < MaxLatencySamples {
+		r.latencyCount++
 	}
-	r.latencies = append(r.latencies, latency)
 	r.latencyMu.Unlock()
 }
 

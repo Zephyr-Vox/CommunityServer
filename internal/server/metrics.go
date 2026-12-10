@@ -162,10 +162,8 @@ func (m *serverMetrics) loadInput() relay.LoadInput {
 	}
 	m.sampleMu.Lock()
 	defer m.sampleMu.Unlock()
-	currentRelay := relay.MetricsSnapshot{}
 	intervalRelay := relay.IntervalSample{}
 	if m.relay != nil {
-		currentRelay = m.relay.Snapshot()
 		intervalRelay = m.relay.IntervalSample()
 	}
 	currentUDP := m.transport.snapshot()
@@ -185,7 +183,7 @@ func (m *serverMetrics) loadInput() relay.LoadInput {
 	}
 	m.lastSampleAt = now
 	input := relay.LoadInput{
-		QueueUtilization:    currentRelay.Queue.Utilization,
+		QueueUtilization:    intervalRelay.QueueUtilization,
 		RelayDropRatio:      m.relayDropRatio,
 		UDPDropRatio:        ratio(udpDropped, udpReceived),
 		UDPGlobalDropRatio:  ratio(udpGlobalDropped, udpReceived),
@@ -194,7 +192,7 @@ func (m *serverMetrics) loadInput() relay.LoadInput {
 		RelayP95Latency:     intervalRelay.P95WorkLatency,
 	}
 	if m.publication != nil {
-		input.StatePublicationLag = m.publication.LastPublishLatency()
+		input.StatePublicationLag = m.publication.ConsumePublishLatency()
 	}
 	return input
 }

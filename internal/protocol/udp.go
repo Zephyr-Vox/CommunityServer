@@ -335,17 +335,29 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 	if !ok {
 		return fail(ErrSessionNotFound)
 	}
+	failWithUser := func(err error) error {
+		s.reportStats(StatsSample{
+			Kind:        StatsSendError,
+			SessionID:   id,
+			UserID:      sess.UserID,
+			ChannelType: channelType,
+			Bytes:       len(payload),
+		})
+		return err
+	}
 	sess.sendMu.Lock()
-	defer sess.sendMu.Unlock()
 	seq, encrypted, aead, remote, err := sess.reserveSendSeq()
 	if err != nil {
-		return fail(err)
+		sess.sendMu.Unlock()
+		return failWithUser(err)
 	}
 	if remote == nil {
-		return fail(ErrNoPeer)
+		sess.sendMu.Unlock()
+		return failWithUser(ErrNoPeer)
 	}
 	if len(payload) > MaxPayload(encrypted) {
-		return fail(ErrPayloadTooLarge)
+		sess.sendMu.Unlock()
+		return failWithUser(ErrPayloadTooLarge)
 	}
 
 	packet, err := buildPacket(id, seq, encrypted, aead, ChannelHeader{
@@ -354,15 +366,19 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 		SpeakerID:   speakerID,
 	}, payload)
 	if err != nil {
-		return fail(err)
+		sess.sendMu.Unlock()
+		return failWithUser(err)
 	}
 	pc := s.packetConn()
 	if pc == nil {
-		return fail(net.ErrClosed)
+		sess.sendMu.Unlock()
+		return failWithUser(net.ErrClosed)
 	}
 	if _, err = pc.WriteTo(packet, remote); err != nil {
-		return fail(err)
+		sess.sendMu.Unlock()
+		return failWithUser(err)
 	}
+	sess.sendMu.Unlock()
 	s.reportStats(StatsSample{
 		Kind:        StatsSendSuccess,
 		SessionID:   id,
@@ -673,7 +689,7 @@ func (s *UDPServer) validInboundChannel(ch ChannelHeader, payload []byte, encryp
 	if !s.registry.Registered(ch.ChannelType) {
 		return false
 	}
-	return len(payload) <= MaxPayload(encrypted)
+	return len(payload) > 0 && len(payload) <= MaxPayload(encrypted)
 }
 
 // buildPacket assembles a full datagram: fixed outer header plus either

@@ -196,12 +196,23 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 
 	unlock := s.principals.LockMutation(sess.UserID)
 	defer unlock()
+	// Re-verify the exact token hash under the user's mutation barrier before
+	// deleting or tearing down live connections: a concurrent Refresh holds the
+	// same lock and may have rotated this session to a new refresh token, and
+	// DeleteByTokenHash succeeds with 0 rows affected on SQLite.
+	current, err := s.sessions.GetByTokenHash(ctx, tokenHash)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	err = s.sessions.DeleteByTokenHash(ctx, tokenHash)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil
 	}
 	if err == nil {
-		s.disconnectLoginSession(sess.UserID, sess.ID, "logged_out")
+		s.disconnectLoginSession(current.UserID, current.ID, "logged_out")
 	}
 	return err
 }
@@ -210,8 +221,27 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 // auth_version, and revokes all sessions before invalidating the principal
 // cache. Administrative resets use ResetPassword, which rechecks actor rights.
 func (s *AuthService) ChangePassword(ctx context.Context, userID int64, newPasswordHash string) error {
+	return s.changePasswordWithExpectedHash(ctx, userID, "", newPasswordHash)
+}
+
+// changePasswordWithExpectedHash applies ChangePassword while optionally
+// checking inside the write transaction that the user's password hash has not
+// changed since old-password verification.
+func (s *AuthService) changePasswordWithExpectedHash(ctx context.Context, userID int64, expectedHash, newPasswordHash string) error {
 	if s.runtime != nil {
 		_, err := s.runtime.Run(ctx, []int64{userID}, func(commandCtx context.Context, txStores *store.Stores) (AccountMutationResult, error) {
+			if expectedHash != "" {
+				current, err := txStores.Users.GetUserByID(commandCtx, userID)
+				if errors.Is(err, store.ErrNotFound) {
+					return AccountMutationResult{}, ErrInvalidCredentials
+				}
+				if err != nil {
+					return AccountMutationResult{}, err
+				}
+				if current.PasswordHash != expectedHash {
+					return AccountMutationResult{}, ErrWrongPassword
+				}
+			}
 			if err := txStores.Users.SetPasswordHash(commandCtx, userID, newPasswordHash); err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -239,6 +269,18 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID int64, newPassw
 	}
 	defer release()
 	if err := runTx(ctx, s.stores, func(tx *store.Stores) error {
+		if expectedHash != "" {
+			current, err := tx.Users.GetUserByID(ctx, userID)
+			if errors.Is(err, store.ErrNotFound) {
+				return ErrInvalidCredentials
+			}
+			if err != nil {
+				return err
+			}
+			if current.PasswordHash != expectedHash {
+				return ErrWrongPassword
+			}
+		}
 		if err := tx.Users.SetPasswordHash(ctx, userID, newPasswordHash); err != nil {
 			return err
 		}
@@ -322,27 +364,49 @@ func (s *AuthService) ResetPassword(ctx context.Context, actorID, userID int64, 
 }
 
 // ChangeOwnPassword verifies the current password before applying
-// ChangePassword, so a caller needs proof of the old secret.
+// ChangePassword, so a caller needs proof of the old secret. Under a durable
+// HTTP retry, a verification failure still passes through the sequencer so a
+// concurrent retry with the same Idempotency-Key can replay the completed
+// result instead of failing against the already-rotated hash.
 func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPassword, newPassword string) error {
 	user, err := s.users.GetUserByID(ctx, userID)
+	var verifyErr error
+	var observedHash string
 	if errors.Is(err, store.ErrNotFound) {
-		return ErrInvalidCredentials
-	}
-	if err != nil {
+		verifyErr = ErrInvalidCredentials
+	} else if err != nil {
 		return err
+	} else {
+		observedHash = user.PasswordHash
+		ok, err := VerifyPassword(oldPassword, user.PasswordHash)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			verifyErr = ErrWrongPassword
+		}
 	}
-	ok, err := VerifyPassword(oldPassword, user.PasswordHash)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ErrWrongPassword
+	if verifyErr != nil {
+		if s.runtime != nil {
+			if _, durable := realtime.HTTPMutationCommandFromContext(ctx); durable {
+				_, runErr := s.runtime.Run(ctx, []int64{userID}, func(context.Context, *store.Stores) (AccountMutationResult, error) {
+					return AccountMutationResult{}, verifyErr
+				})
+				if runErr != nil {
+					return runErr
+				}
+				if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
+					return nil
+				}
+			}
+		}
+		return verifyErr
 	}
 	hash, err := HashPassword(newPassword)
 	if err != nil {
 		return err
 	}
-	return s.ChangePassword(ctx, userID, hash)
+	return s.changePasswordWithExpectedHash(ctx, userID, observedHash, hash)
 }
 
 // runTx executes fn on stores bound to one transaction and commits it; the

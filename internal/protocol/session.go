@@ -547,7 +547,11 @@ func (m *Manager) GetStaged(id [16]byte) (SessionSnapshot, SessionSendDrain, boo
 	sess.mu.Lock()
 	if !sess.active {
 		sess.mu.Unlock()
-		return SessionSnapshot{}, nil, false
+		// A concurrent natural expiry may have removed sess between
+		// getSessionStaged releasing Manager.mu and this check; recover its
+		// retained send barrier so staged callers keep audio-before-authority
+		// ordering.
+		return SessionSnapshot{}, m.pendingExpiryDrain(id), false
 	}
 	snap := SessionSnapshot{ID: sess.ID, UserID: sess.UserID, DeviceID: sess.DeviceID, CreatedAt: sess.CreatedAt, ExpiresAt: sess.ExpiresAt, Encrypted: sess.encrypted, RemotePresent: sess.remote != nil}
 	sess.mu.Unlock()
@@ -989,13 +993,16 @@ func (s *Session) reserveSendSeq() (seq uint64, encrypted bool, s2cAEAD cipher.A
 	if !s.active {
 		return 0, false, nil, nil, ErrSessionNotFound
 	}
+	if s.remote == nil {
+		return 0, false, nil, nil, ErrNoPeer
+	}
 	if s.sendSeq == math.MaxUint64 {
 		return 0, false, nil, nil, ErrSequenceExhausted
 	}
-	s.sendSeq++
 	if s.encrypted && s.s2cAEAD == nil {
 		return 0, false, nil, nil, ErrNoKey
 	}
+	s.sendSeq++
 	return s.sendSeq, s.encrypted, s.s2cAEAD, cloneUDPAddr(s.remote), nil
 }
 

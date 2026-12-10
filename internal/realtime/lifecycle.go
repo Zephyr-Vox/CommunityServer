@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -203,11 +204,14 @@ func (p *ConnectionStatePublisher) voiceAuthorityChanged(previous, current *Voic
 	}
 }
 
-// voiceCommand builds one no-op-safe ordered voice projection command.
+// voiceCommand builds one no-op-safe ordered voice projection command. It
+// acquires runtime mutation admission inside Acquire (at sequencer dequeue) to
+// preserve the process-wide sequencer -> MutationGate lock order.
 func (p *ConnectionStatePublisher) voiceCommand(transition voiceAuthorityTransition) PostCommitCommand {
 	previous, current, reason := transition.previous, transition.current, transition.reason
 	return PostCommitCommand{
 		QueueBytes: 1,
+		Acquire:    p.acquireRuntimeMutation,
 		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
 			candidate, err := p.state.BuildRuntimeCandidate()
 			if err != nil {
@@ -388,15 +392,11 @@ func (p *ConnectionStatePublisher) Activate(ctx context.Context, reservation *Co
 	if !validConnectionRef(ref) {
 		return ControlConnectionRef{}, AuthLease{}, ErrInvalidConnection
 	}
-	release, err := p.acquireRuntimeMutation(ctx)
-	if err != nil {
-		return ControlConnectionRef{}, AuthLease{}, err
-	}
-	defer release()
 	var activatedRef ControlConnectionRef
 	var activatedLease AuthLease
-	_, err = p.sequencer.Submit(ctx, PostCommitCommand{
+	_, err := p.sequencer.Submit(ctx, PostCommitCommand{
 		QueueBytes: 1,
+		Acquire:    p.acquireRuntimeMutation,
 		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
 			candidate, err := p.state.BuildRuntimeCandidate()
 			if err != nil {
@@ -421,6 +421,12 @@ func (p *ConnectionStatePublisher) Activate(ctx context.Context, reservation *Co
 				CommitRuntime: func() (func(), error) {
 					var activateErr error
 					activatedRef, activatedLease, activateErr = reservation.Activate(transport, accessExpiresAt)
+					if errors.Is(activateErr, ErrConnectionNotOpening) {
+						// A concurrent logout/kick/ban revoked the opening
+						// reservation before publication; mark as a cancellable
+						// runtime race rather than failing the sequencer.
+						return nil, fmt.Errorf("%w: %w", context.Canceled, activateErr)
+					}
 					return nil, activateErr
 				},
 			}); err != nil {
@@ -506,28 +512,33 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 	if !p.allowPresence(ref.UserID, time.Now()) {
 		return PresenceSetResult{}, ErrPresenceRateLimited
 	}
-	leaseRelease := func() {}
-	if p.validateLease != nil {
-		var err error
-		leaseRelease, err = p.validateLease(ctx, ref)
-		if err != nil {
-			return PresenceSetResult{}, err
-		}
-	}
-	defer leaseRelease()
-	release, err := p.acquireRuntimeMutation(ctx)
-	if err != nil {
-		return PresenceSetResult{}, err
-	}
-	defer release()
-	expectedLease, ok := p.coordinator.AuthLease(ref)
-	if !ok {
-		return PresenceSetResult{}, ErrConnectionNotActive
-	}
 	completion, err := p.sequencer.Submit(ctx, PostCommitCommand{
 		QueueBytes: 1,
+		// Acquire principal read barrier and MutationGate at dequeue (never
+		// before Submit) to match persistent commands' lock order and prevent
+		// AB-BA deadlocks against the single sequencer worker.
+		Acquire: func(commandCtx context.Context) (func(), error) {
+			leaseRelease := func() {}
+			if p.validateLease != nil {
+				var err error
+				leaseRelease, err = p.validateLease(commandCtx, ref)
+				if err != nil {
+					return nil, err
+				}
+			}
+			mutationRelease, err := p.acquireRuntimeMutation(commandCtx)
+			if err != nil {
+				leaseRelease()
+				return nil, err
+			}
+			return func() {
+				mutationRelease()
+				leaseRelease()
+			}, nil
+		},
 		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
-			if !p.coordinator.LeaseMatches(ref, expectedLease, time.Now().UnixMilli()) {
+			expectedLease, ok := p.coordinator.AuthLease(ref)
+			if !ok || !p.coordinator.LeaseMatches(ref, expectedLease, time.Now().UnixMilli()) {
 				return CommandOutput{}, ErrConnectionNotActive
 			}
 			candidate, err := p.state.BuildRuntimeCandidate()
@@ -548,7 +559,9 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 				Events:    events,
 				CommitRuntime: func() (func(), error) {
 					if !p.coordinator.LeaseMatches(ref, expectedLease, time.Now().UnixMilli()) {
-						return nil, ErrConnectionNotActive
+						// Connection closed, expired, or renewed after dequeue;
+						// treat as a cancellable race instead of a fatal error.
+						return nil, fmt.Errorf("%w: %w", context.Canceled, ErrConnectionNotActive)
 					}
 					return nil, nil
 				},
@@ -600,18 +613,21 @@ func (p *ConnectionStatePublisher) runOfflineBatches() {
 			default:
 			}
 		}
-		release, err := p.acquireRuntimeMutation(p.workerCtx)
-		if err == nil {
-			commands := make([]PostCommitCommand, 0, len(batchIDs))
-			for _, userID := range batchIDs {
-				commands = append(commands, p.offlineCommand(userID))
-			}
-			_, err = p.sequencer.SubmitControlBatch(p.workerCtx, commands)
-			release()
+		cleared := make([]atomic.Bool, len(batchIDs))
+		commands := make([]PostCommitCommand, 0, len(batchIDs))
+		for index, userID := range batchIDs {
+			commands = append(commands, p.offlineCommand(userID, &cleared[index]))
 		}
+		_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
+		// Clear pending flags only for commands that never reached Execute (e.g.
+		// shutdown cancellation); executed commands already cleared their own
+		// pending entry before checking UserActiveCount so a subsequent
+		// reconnect+disconnect cannot lose its offline notification.
 		p.rateMu.Lock()
-		for _, userID := range batchIDs {
-			delete(p.offlinePending, userID)
+		for index, userID := range batchIDs {
+			if !cleared[index].Load() {
+				delete(p.offlinePending, userID)
+			}
 		}
 		p.rateMu.Unlock()
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrSequencerClosed) {
@@ -650,26 +666,31 @@ func (p *ConnectionStatePublisher) runVoiceBatches() {
 			default:
 			}
 		}
-		release, err := p.acquireRuntimeMutation(p.workerCtx)
-		if err == nil {
-			commands := make([]PostCommitCommand, 0, len(transitions))
-			for _, transition := range transitions {
-				commands = append(commands, p.voiceCommand(transition))
-			}
-			_, err = p.sequencer.SubmitControlBatch(p.workerCtx, commands)
-			release()
+		commands := make([]PostCommitCommand, 0, len(transitions))
+		for _, transition := range transitions {
+			commands = append(commands, p.voiceCommand(transition))
 		}
+		_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrSequencerClosed) {
 			p.sequencer.Fail(fmt.Errorf("voice authority projection: %w", err))
 		}
 	}
 }
 
-// offlineCommand builds one bounded no-op-safe offline projection command.
-func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitCommand {
+// offlineCommand builds one bounded no-op-safe offline projection command. It
+// clears userID from offlinePending immediately before observing
+// UserActiveCount so a concurrent reconnect-and-disconnect cannot be dropped.
+func (p *ConnectionStatePublisher) offlineCommand(userID int64, cleared *atomic.Bool) PostCommitCommand {
 	return PostCommitCommand{
 		QueueBytes: 1,
+		Acquire:    p.acquireRuntimeMutation,
 		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
+			p.rateMu.Lock()
+			delete(p.offlinePending, userID)
+			p.rateMu.Unlock()
+			if cleared != nil {
+				cleared.Store(true)
+			}
 			candidate, err := p.state.BuildRuntimeCandidate()
 			if err != nil {
 				return CommandOutput{}, err

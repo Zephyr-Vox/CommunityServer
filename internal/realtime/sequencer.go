@@ -528,6 +528,7 @@ func (s *PostCommitSequencer) run() {
 		var pending *queuedCommand
 		var fromControl bool
 		var batch *controlBatch
+		// Prioritize lifecycle control teardown over ordinary client commands.
 		select {
 		case <-ticker.C:
 			s.signalProgress()
@@ -536,11 +537,6 @@ func (s *PostCommitSequencer) run() {
 			fromControl = true
 			if batch == nil {
 				controls = nil
-				continue
-			}
-		case pending = <-commands:
-			if pending == nil {
-				commands = nil
 				continue
 			}
 		default:
@@ -611,6 +607,16 @@ func (s *PostCommitSequencer) execute(pending *queuedCommand) (completion Comman
 			s.fail(err)
 		}
 	}()
+	// Run slow-consumer disconnects only after command-scoped Acquire barriers
+	// (such as voiceRelayGates) have been released via LIFO defer order; calling
+	// BeginDisconnect while holding a non-reentrant voiceRelayGate would
+	// self-deadlock the single sequencer goroutine.
+	var slowDisconnect func()
+	defer func() {
+		if slowDisconnect != nil {
+			slowDisconnect()
+		}
+	}()
 	if err := pending.ctx.Err(); err != nil {
 		return CommandCompletion{}, err
 	}
@@ -640,6 +646,10 @@ func (s *PostCommitSequencer) execute(pending *queuedCommand) (completion Comman
 				execution.abort()
 				return CommandCompletion{}, err
 			}
+			// Release the unpublished reservation's StatePublication lock before
+			// reporting the fatal post-commit error so concurrent Capture readers
+			// and shutdown teardown cannot deadlock behind it.
+			execution.abort()
 			err = fmt.Errorf("%w: %v", ErrSequencerFailed, err)
 			s.fail(err)
 			return CommandCompletion{}, err
@@ -679,9 +689,9 @@ func (s *PostCommitSequencer) execute(pending *queuedCommand) (completion Comman
 	}
 	var publication PublicationResult
 	if runtimeReady && !persistent {
-		publication, err = reservation.PublishRuntime(pending.ctx)
+		publication, slowDisconnect, err = reservation.publishForSequencer(pending.ctx)
 	} else {
-		publication, err = reservation.Publish()
+		publication, slowDisconnect, err = reservation.publishForSequencer(context.TODO())
 	}
 	if err != nil {
 		if runtimeReady && !persistent && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {

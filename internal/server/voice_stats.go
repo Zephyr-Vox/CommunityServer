@@ -33,9 +33,14 @@ func (v *voiceRuntime) runVoiceStats(ctx context.Context) error {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lastEmit := make(map[[16]byte]time.Time, voiceStatsMaxSessions)
+	var lastPrune time.Time
 	for {
 		select {
 		case now := <-ticker.C:
+			if lastPrune.IsZero() || now.Sub(lastPrune) >= voiceStatsWindow {
+				v.diagnostics.prune(now)
+				lastPrune = now
+			}
 			interval := 5 * time.Second
 			congestion := "normal"
 			if v.load != nil {
@@ -86,12 +91,27 @@ func newVoiceDiagnostics() *voiceDiagnostics {
 	return &voiceDiagnostics{sessions: make(map[[16]byte]*voiceDiagnosticWindow, voiceStatsMaxSessions)}
 }
 
-// observe records one session-scoped protocol sample and returns immediately
-// for unauthenticated samples, lock contention, or a full diagnostics table.
-// Diagnostics are best-effort telemetry and must never make the UDP read loop
-// wait behind the slower snapshot emitter.
+// observe records one authenticated c2s session-scoped protocol sample and
+// returns immediately for unauthenticated samples, outbound send telemetry,
+// lock contention, or a full diagnostics table. Diagnostics are best-effort
+// telemetry and must never make the UDP read loop or fanout workers contend on
+// the diagnostics mutex.
 func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
-	if d == nil || sample.SessionID == [16]byte{} || sample.UserID <= 0 || sample.Kind == protocol.StatsDroppedUnknownSession {
+	if d == nil || sample.SessionID == [16]byte{} || sample.UserID <= 0 {
+		return
+	}
+	var delivered bool
+	switch sample.Kind {
+	case protocol.StatsFrameDelivered:
+		delivered = true
+	case protocol.StatsDroppedChannel,
+		protocol.StatsDroppedReplay,
+		protocol.StatsDroppedSessionRateLimit:
+	default:
+		// Filter out unauthenticated drops (AEAD/ingress/unknown) and outbound
+		// send/control samples before reading the clock or trying d.mu so
+		// spoofed packets cannot fabricate loss and fanout workers never
+		// contend on d.mu or pin idle listener windows.
 		return
 	}
 	now := time.Now()
@@ -119,20 +139,12 @@ func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
 	if bucket.start != bucketStart {
 		*bucket = voiceDiagnosticBucket{start: bucketStart}
 	}
-	switch sample.Kind {
-	case protocol.StatsFrameDelivered:
+	if delivered {
 		bucket.packetsReceived++
 		if sample.Bytes > 0 {
 			bucket.bytes += uint64(sample.Bytes)
 		}
-	case protocol.StatsDroppedMalformed,
-		protocol.StatsDroppedGlobalIngress,
-		protocol.StatsDroppedSourceIngress,
-		protocol.StatsDroppedSourceTableFull,
-		protocol.StatsDroppedAuthentication,
-		protocol.StatsDroppedChannel,
-		protocol.StatsDroppedReplay,
-		protocol.StatsDroppedSessionRateLimit:
+	} else {
 		bucket.packetsDropped++
 	}
 }
@@ -168,7 +180,17 @@ func (d *voiceDiagnostics) snapshot(sessionID [16]byte, now time.Time, congestio
 	return data
 }
 
-// prune removes expired session windows from the fixed table.
+// prune removes expired session windows from the diagnostics table.
+func (d *voiceDiagnostics) prune(now time.Time) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.pruneLocked(now)
+	d.mu.Unlock()
+}
+
+// pruneLocked removes expired session windows from the fixed table.
 func (d *voiceDiagnostics) pruneLocked(now time.Time) {
 	for id, window := range d.sessions {
 		if !window.hasRecent(now) {

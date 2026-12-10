@@ -128,7 +128,8 @@ func (c *LoadController) Tick(input LoadInput) SoftLimits {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastInput = input
-	current := c.Current()
+	previous := c.Current()
+	current := previous
 	if pressureHigh(input) {
 		c.overloaded = true
 		c.cleanTicks = 0
@@ -160,7 +161,7 @@ func (c *LoadController) Tick(input LoadInput) SoftLimits {
 	current.GlobalPacketsPerSec = minInt(c.hard.GlobalPacketsPerSec, maxInt(1, current.GlobalPacketsPerSec))
 	current.SessionPacketsPerSec = minInt(c.hard.SessionPacketsPerSec, maxInt(1, current.SessionPacketsPerSec))
 	c.current.Store(&current)
-	if c.onUpdate != nil {
+	if c.onUpdate != nil && current != previous {
 		c.onUpdate(current)
 	}
 	return current

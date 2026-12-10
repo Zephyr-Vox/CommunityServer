@@ -217,15 +217,15 @@ func (s *FullSnapshotSyncStrategy) CaptureSnapshot(userID int64) (StateSnapshot,
 	defer func() {
 		s.lastSnapshotLatency.Store(time.Since(started).Nanoseconds())
 	}()
-	capture := s.publication.Capture()
-	if capture.Version == nil {
+	version := s.publication.CaptureVersion()
+	if version == nil {
 		return StateSnapshot{}, ErrInvalidStateSync
 	}
-	if _, ok := capture.Version.User(userID); !ok {
+	if _, ok := version.User(userID); !ok {
 		return StateSnapshot{}, ErrInvalidStateSync
 	}
-	checkpoint := capture.Version.Checkpoint()
-	cursor, err := s.signer.Issue(userID, checkpoint, capture.Version.VisibilityEpoch(userID))
+	checkpoint := version.Checkpoint()
+	cursor, err := s.signer.Issue(userID, checkpoint, version.VisibilityEpoch(userID))
 	if err != nil {
 		return StateSnapshot{}, err
 	}
@@ -233,8 +233,8 @@ func (s *FullSnapshotSyncStrategy) CaptureSnapshot(userID int64) (StateSnapshot,
 		Cursor:       cursor,
 		StreamEpoch:  checkpoint.StreamEpoch,
 		GEID:         strconv.FormatUint(checkpoint.GEID, 10),
-		StateVersion: strconv.FormatUint(capture.Version.Number(), 10),
-		State:        snapshotStateFor(userID, capture.Version, s.visibility),
+		StateVersion: strconv.FormatUint(version.Number(), 10),
+		State:        snapshotStateFor(userID, version, s.visibility),
 	}, nil
 }
 

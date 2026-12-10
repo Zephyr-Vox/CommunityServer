@@ -212,6 +212,9 @@ func (s *Service) CreateRole(ctx context.Context, actorID int64, key, displayNam
 	if err != nil {
 		return nil, StateCommand{}, err
 	}
+	if completion.state.Replay != nil {
+		return nil, completion.state, nil
+	}
 	role, ok := completion.value.(*db.Role)
 	if !ok {
 		return nil, StateCommand{}, ErrRealtimeUnavailable
@@ -269,6 +272,9 @@ func (s *Service) UpdateRole(ctx context.Context, actorID int64, key string, dis
 	})
 	if err != nil {
 		return nil, StateCommand{}, err
+	}
+	if completion.state.Replay != nil {
+		return nil, completion.state, nil
 	}
 	role, ok := completion.value.(*db.Role)
 	if !ok {
@@ -328,15 +334,26 @@ func (s *Service) ListBindings(ctx context.Context, actorID, limit, offset int64
 	if actor.owner {
 		return bindings, nil
 	}
+	version, err := s.currentState()
+	if err != nil {
+		return nil, err
+	}
 	visible := make([]db.UserRoleBinding, 0, len(bindings))
 	for i := range bindings {
 		target, err := s.authority(ctx, s.stores, bindings[i].UserID)
 		if err != nil {
 			return nil, err
 		}
-		if actor.rank > target.rank {
-			visible = append(visible, bindings[i])
+		if actor.rank <= target.rank {
+			continue
 		}
+		if bindings[i].ScopeType == "group" && (!bindings[i].GroupID.Valid || !s.visibility.CanSeeGroup(actorID, bindings[i].GroupID.Int64, version)) {
+			continue
+		}
+		if bindings[i].ScopeType == "channel" && (!bindings[i].ChannelID.Valid || !s.visibility.CanAccessChannel(actorID, bindings[i].ChannelID.Int64, version)) {
+			continue
+		}
+		visible = append(visible, bindings[i])
 	}
 	return visible, nil
 }
@@ -359,6 +376,13 @@ func (s *Service) CreateBinding(ctx context.Context, actorID int64, input Bindin
 		}
 		return status, newBindingResponse(result.binding), store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
+		version, err := s.currentState()
+		if err != nil {
+			return mutationResult{}, err
+		}
+		if _, err := s.visibleConfigScope(actorID, store.ConfigScope{Type: input.ScopeType, ID: input.ScopeID}, version); err != nil {
+			return mutationResult{}, err
+		}
 		if err := requireRoleManage(commandCtx, txStores, actorID); err != nil {
 			return mutationResult{}, err
 		}
@@ -399,6 +423,9 @@ func (s *Service) CreateBinding(ctx context.Context, actorID int64, input Bindin
 	if err != nil {
 		return nil, false, StateCommand{}, err
 	}
+	if completion.state.Replay != nil {
+		return nil, false, completion.state, nil
+	}
 	result, ok := completion.value.(bindingMutation)
 	if !ok || result.binding == nil {
 		return nil, false, StateCommand{}, ErrRealtimeUnavailable
@@ -412,18 +439,35 @@ func (s *Service) DeleteBinding(ctx context.Context, actorID, bindingID int64) (
 	// Discover the target before acquiring locks so deletion serializes with
 	// mutations for both actor and target. The binding is read again inside the
 	// transaction because it may have changed or been deleted while waiting.
+	// If the row is already gone under a durable HTTP retry, still enter
+	// runMutation so durable.Lookup can replay the original 204 outcome.
+	userIDs := []int64{actorID}
 	binding, err := s.stores.Roles.GetBinding(ctx, bindingID)
 	if err != nil {
-		return StateCommand{}, err
+		if !errors.Is(err, store.ErrNotFound) {
+			return StateCommand{}, err
+		}
+		if _, durable := realtime.HTTPMutationCommandFromContext(ctx); !durable {
+			return StateCommand{}, err
+		}
+	} else {
+		userIDs = append(userIDs, binding.UserID)
 	}
-	completion, err := s.runMutation(ctx, []int64{actorID, binding.UserID}, func(any) (int, any, store.IdempotencyHeaders) {
+	completion, err := s.runMutation(ctx, userIDs, func(any) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
-		if err := requireRoleManage(commandCtx, txStores, actorID); err != nil {
+		version, err := s.currentState()
+		if err != nil {
 			return mutationResult{}, err
 		}
 		current, err := txStores.Roles.GetBinding(commandCtx, bindingID)
 		if err != nil {
+			return mutationResult{}, err
+		}
+		if _, err := s.visibleConfigScope(actorID, bindingConfigScope(current), version); err != nil {
+			return mutationResult{}, err
+		}
+		if err := requireRoleManage(commandCtx, txStores, actorID); err != nil {
 			return mutationResult{}, err
 		}
 		if current.RoleKey == "owner" {
@@ -605,6 +649,9 @@ func (s *Service) UpdateConfig(ctx context.Context, actorID int64, expectedETag 
 	if err != nil {
 		return nil, "", StateCommand{}, err
 	}
+	if completion.state.Replay != nil {
+		return nil, "", completion.state, nil
+	}
 	result, ok := completion.value.(configMutation)
 	if !ok || result.config == nil {
 		return nil, "", StateCommand{}, ErrRealtimeUnavailable
@@ -677,11 +724,37 @@ func (s *Service) ResetConfig(ctx context.Context, actorID int64, expectedETag s
 	if err != nil {
 		return nil, "", StateCommand{}, err
 	}
+	if completion.state.Replay != nil {
+		return nil, "", completion.state, nil
+	}
 	result, ok := completion.value.(configMutation)
 	if !ok || result.config == nil {
 		return nil, "", StateCommand{}, ErrRealtimeUnavailable
 	}
 	return result.config, result.etag, completion.state, nil
+}
+
+// bindingConfigScope converts a persisted role binding into the scope checked
+// against private group/channel visibility.
+func bindingConfigScope(binding *db.UserRoleBinding) store.ConfigScope {
+	if binding == nil {
+		return store.ConfigScope{}
+	}
+	switch binding.ScopeType {
+	case "group":
+		if binding.GroupID.Valid {
+			id := binding.GroupID.Int64
+			return store.ConfigScope{Type: "group", ID: &id}
+		}
+	case "channel":
+		if binding.ChannelID.Valid {
+			id := binding.ChannelID.Int64
+			return store.ConfigScope{Type: "channel", ID: &id}
+		}
+	case "server":
+		return store.ConfigScope{Type: "server"}
+	}
+	return store.ConfigScope{Type: binding.ScopeType}
 }
 
 // configMutation keeps one config response and its exact effective-config ETag

@@ -343,21 +343,31 @@ func (s *Service) JoinVoice(ctx context.Context, actorID, channelID int64, contr
 	if err != nil {
 		return voiceJoinResult{}, err
 	}
-	claim, err := s.voiceIdempotency.Claim(actorID, idempotencyKey, requestHMAC)
-	if err != nil {
-		return voiceJoinResult{}, err
-	}
-	if !claim.Owner() {
+	const maxClaimAttempts = 3
+	var claim *realtime.RuntimeIdempotencyClaim
+	for attempt := range maxClaimAttempts {
+		claim, err = s.voiceIdempotency.Claim(actorID, idempotencyKey, requestHMAC)
+		if err != nil {
+			return voiceJoinResult{}, err
+		}
+		if claim.Owner() {
+			break
+		}
 		cached, waitErr := claim.Wait(ctx)
-		if waitErr != nil {
+		if waitErr == nil {
+			result, ok := cached.Value.(voiceJoinResult)
+			if !ok {
+				return voiceJoinResult{}, realtime.ErrInvalidCommandResult
+			}
+			result.replay = &cached
+			return result, nil
+		}
+		// If the in-flight owner failed and aborted its reservation, retry Claim
+		// so this caller can take ownership and observe the actual outcome rather
+		// than failing with an internal abort sentinel.
+		if !errors.Is(waitErr, realtime.ErrRuntimeIdempotencyAborted) || attempt == maxClaimAttempts-1 {
 			return voiceJoinResult{}, waitErr
 		}
-		result, ok := cached.Value.(voiceJoinResult)
-		if !ok {
-			return voiceJoinResult{}, realtime.ErrInvalidCommandResult
-		}
-		result.replay = &cached
-		return result, nil
 	}
 	completed := false
 	defer func() {
@@ -791,21 +801,28 @@ func (s *Service) LeaveVoice(ctx context.Context, actorID int64, controlConnecti
 	if err != nil {
 		return voiceLeaveResult{}, err
 	}
-	claim, err := s.voiceIdempotency.Claim(actorID, idempotencyKey, requestHMAC)
-	if err != nil {
-		return voiceLeaveResult{}, err
-	}
-	if !claim.Owner() {
+	const maxClaimAttempts = 3
+	var claim *realtime.RuntimeIdempotencyClaim
+	for attempt := range maxClaimAttempts {
+		claim, err = s.voiceIdempotency.Claim(actorID, idempotencyKey, requestHMAC)
+		if err != nil {
+			return voiceLeaveResult{}, err
+		}
+		if claim.Owner() {
+			break
+		}
 		cached, waitErr := claim.Wait(ctx)
-		if waitErr != nil {
+		if waitErr == nil {
+			result, ok := cached.Value.(voiceLeaveResult)
+			if !ok {
+				return voiceLeaveResult{}, realtime.ErrInvalidCommandResult
+			}
+			result.replay = &cached
+			return result, nil
+		}
+		if !errors.Is(waitErr, realtime.ErrRuntimeIdempotencyAborted) || attempt == maxClaimAttempts-1 {
 			return voiceLeaveResult{}, waitErr
 		}
-		result, ok := cached.Value.(voiceLeaveResult)
-		if !ok {
-			return voiceLeaveResult{}, realtime.ErrInvalidCommandResult
-		}
-		result.replay = &cached
-		return result, nil
 	}
 	completed := false
 	defer func() {
@@ -842,6 +859,71 @@ func (s *Service) LeaveVoice(ctx context.Context, actorID int64, controlConnecti
 			}
 			current, hasCurrent := s.connections.VoiceAuthority(actorID)
 			if !hasCurrent {
+				if previousProjected, hasProjected := version.VoiceAuthority(actorID); hasProjected {
+					if tombstone, reason, ok := s.connections.PendingVoiceAuthorityTombstone(actorID); ok && tombstone == previousProjected {
+						// Coordinator already cleared voice (for example on UDP
+						// expiry) but its async observer has not published yet.
+						// Fold that teardown into this leave publication so the
+						// returned 204 StateCursor reflects the cleared authority.
+						if reason == "" {
+							reason = "owner_ws_closed"
+						}
+						candidate, err := s.state.BuildRuntimeCandidate()
+						if err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						if err := candidate.SetVoiceAuthority(actorID, nil); err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						events, err := realtime.VoiceAuthorityEventTemplates(&tombstone, nil, reason)
+						if err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						var schedule *realtime.ExpirySchedule
+						if channel, exists := version.Channel(tombstone.ChannelID); exists {
+							left, err := voiceMemberEvent(tombstone, false, version, s.visibility)
+							if err != nil {
+								return realtime.CommandOutput{}, err
+							}
+							events = append(events, left)
+							if channel.Temporary && activeChannelMembers(channel.ID, version) <= 1 {
+								value, scheduleErr := candidate.ScheduleTemporaryExpiry(channel.ID, nowMillis+30_000)
+								if scheduleErr != nil {
+									return realtime.CommandOutput{}, scheduleErr
+								}
+								schedule = &value
+							}
+						}
+						plan := voiceLeavePlan{version: version, channelID: tombstone.ChannelID, schedule: schedule}
+						if _, err := execution.Reserve(realtime.PublicationRequest{
+							Candidate: candidate,
+							Events:    events,
+							CommitRuntime: func() (func(), error) {
+								s.connections.ClearPendingVoiceAuthorityTombstone(tombstone)
+								return nil, nil
+							},
+						}); err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						reserved, err := execution.ReservedResult()
+						if err != nil || reserved.Version == nil {
+							if err != nil {
+								return realtime.CommandOutput{}, err
+							}
+							return realtime.CommandOutput{}, ErrRealtimeUnavailable
+						}
+						state := StateCommand{CommandID: commandID, Checkpoint: reserved.Checkpoint}
+						state.Cursor, err = s.cursors.IssueStateCursor(actorID, reserved.Version)
+						if err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						preparedResult := voiceLeaveResult{state: state}
+						if err := execution.MarkRuntimeReady(); err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						return realtime.CommandOutput{Value: voiceLeavePreparedResult{plan: plan, result: preparedResult}}, nil
+					}
+				}
 				if err := execution.MarkNoop(); err != nil {
 					return realtime.CommandOutput{}, err
 				}

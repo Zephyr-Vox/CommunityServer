@@ -124,7 +124,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	avatarSvc := image.NewAvatarService(stores.Users, objects, idGen, cfg.Avatar)
 	users := auth.NewUserService(stores, principals, avatarSvc)
 	connections := realtime.NewConnectionCoordinator()
-	voice, err := newVoiceRuntime(cfg.Voice, connections, now)
+	voice, err := newVoiceRuntime(cfg.Voice, connections, time.Now)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("server: voice runtime: %w", err)
