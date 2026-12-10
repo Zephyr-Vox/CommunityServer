@@ -447,7 +447,9 @@ type voiceRuntime struct {
 	globalPacketsPerSec  int
 	sessionPacketsPerSec int
 	revocations          chan protocol.RevocationCleanup
-	expiries             chan voiceExpiry
+	expiryMu             sync.Mutex
+	pendingExpiries      map[[16]byte]voiceExpiry
+	expirySignal         chan struct{}
 	connections          *realtime.ConnectionCoordinator
 	fatal                func(error)
 
@@ -558,7 +560,8 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		registry:             registry,
 		server:               server,
 		revocations:          make(chan protocol.RevocationCleanup, realtime.MaxControlTeardownQueueItems),
-		expiries:             make(chan voiceExpiry, realtime.MaxControlTeardownQueueItems),
+		pendingExpiries:      make(map[[16]byte]voiceExpiry),
+		expirySignal:         make(chan struct{}, 1),
 		connections:          connections,
 		globalPacketsPerSec:  limits.GlobalIngressPacketsPerSec,
 		sessionPacketsPerSec: limits.SessionPacketsPerSec,
@@ -584,10 +587,12 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		}
 	})
 	manager.SetExpiryBarrierHandler(func(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain) {
+		runtime.expiryMu.Lock()
+		runtime.pendingExpiries[sessionID] = voiceExpiry{userID: userID, sessionID: sessionID, drain: drain}
+		runtime.expiryMu.Unlock()
 		select {
-		case runtime.expiries <- voiceExpiry{userID: userID, sessionID: sessionID, drain: drain}:
+		case runtime.expirySignal <- struct{}{}:
 		default:
-			runtime.fail(errors.New("voice expiry cleanup reserve exhausted"))
 		}
 	})
 	return runtime, nil

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -71,17 +70,19 @@ type ConnectionStatePublisher struct {
 	mutationGate    RuntimeMutationAdmission
 	voiceProjection VoiceAuthorityProjection
 
-	rateMu         sync.Mutex
-	rates          map[int64]presenceRateState
-	offlinePending map[int64]struct{}
-	offlineQueue   chan int64
-	voiceQueue     chan voiceAuthorityTransition
-	offlineStop    chan struct{}
-	offlineDone    chan struct{}
-	voiceDone      chan struct{}
-	offlineOnce    sync.Once
-	workerCtx      context.Context
-	workerCancel   context.CancelFunc
+	rateMu        sync.Mutex
+	rates         map[int64]presenceRateState
+	offlineDirty  map[int64]struct{}
+	offlineSignal chan struct{}
+	voicePending  map[int64][]voiceAuthorityTransition
+	voiceOrder    []int64
+	voiceSignal   chan struct{}
+	offlineStop   chan struct{}
+	offlineDone   chan struct{}
+	voiceDone     chan struct{}
+	offlineOnce   sync.Once
+	workerCtx     context.Context
+	workerCancel  context.CancelFunc
 }
 
 type voiceAuthorityTransition struct {
@@ -145,18 +146,19 @@ func NewConnectionStatePublisher(state *StateStore, sequencer *PostCommitSequenc
 	}
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	publisher := &ConnectionStatePublisher{
-		state:          state,
-		sequencer:      sequencer,
-		coordinator:    coordinator,
-		rates:          make(map[int64]presenceRateState),
-		offlinePending: make(map[int64]struct{}),
-		offlineQueue:   make(chan int64, MaxControlTeardownQueueItems),
-		voiceQueue:     make(chan voiceAuthorityTransition, MaxControlTeardownQueueItems),
-		offlineStop:    make(chan struct{}),
-		offlineDone:    make(chan struct{}),
-		voiceDone:      make(chan struct{}),
-		workerCtx:      workerCtx,
-		workerCancel:   workerCancel,
+		state:         state,
+		sequencer:     sequencer,
+		coordinator:   coordinator,
+		rates:         make(map[int64]presenceRateState),
+		offlineDirty:  make(map[int64]struct{}),
+		offlineSignal: make(chan struct{}, 1),
+		voicePending:  make(map[int64][]voiceAuthorityTransition),
+		voiceSignal:   make(chan struct{}, 1),
+		offlineStop:   make(chan struct{}),
+		offlineDone:   make(chan struct{}),
+		voiceDone:     make(chan struct{}),
+		workerCtx:     workerCtx,
+		workerCancel:  workerCancel,
 	}
 	coordinator.SetCloseObserver(publisher.connectionClosed)
 	coordinator.SetVoiceAuthorityObserver(publisher.voiceAuthorityChanged)
@@ -189,19 +191,52 @@ func (p *ConnectionStatePublisher) Close(ctx context.Context) error {
 	return nil
 }
 
-// voiceAuthorityChanged serializes an exact coordinator voice tuple into the
-// immutable runtime projection. It runs outside coordinator and protocol locks;
-// TransitionVoiceAuthority rejects stale callbacks after a replacement wins.
+// voiceAuthorityChanged records one coordinator voice transition into a
+// per-user coalescing pending set and wakes runVoiceBatches. Because memory is
+// bounded by active users rather than a fixed-capacity channel, simultaneous
+// teardowns across all 4,096 connections can never overflow and fail the server.
 func (p *ConnectionStatePublisher) voiceAuthorityChanged(previous, current *VoiceAuthority, reason string) {
 	if p == nil {
 		return
 	}
-	transition := voiceAuthorityTransition{previous: cloneVoiceAuthority(previous), current: cloneVoiceAuthority(current), reason: reason}
-	select {
-	case p.voiceQueue <- transition:
-	default:
-		p.sequencer.Fail(errors.New("voice authority teardown reserve exhausted"))
+	userID := currentUserID(previous, current)
+	if userID <= 0 {
+		return
 	}
+	transition := voiceAuthorityTransition{previous: cloneVoiceAuthority(previous), current: cloneVoiceAuthority(current), reason: reason}
+	p.rateMu.Lock()
+	queue := p.voicePending[userID]
+	if len(queue) == 0 {
+		p.voiceOrder = append(p.voiceOrder, userID)
+	}
+	// Deduplicate identical back-to-back transitions and keep intermediate
+	// per-user transitions bounded while preserving ordered nil->A->nil flows.
+	if len(queue) == 0 || !sameVoiceTransition(queue[len(queue)-1], transition) {
+		if len(queue) >= 4 {
+			queue = append(queue[:1], queue[2:]...)
+		}
+		p.voicePending[userID] = append(queue, transition)
+	}
+	p.rateMu.Unlock()
+	select {
+	case p.voiceSignal <- struct{}{}:
+	default:
+	}
+}
+
+// sameVoiceTransition reports whether two queued voice authority transitions
+// represent the exact same coordinator transition.
+func sameVoiceTransition(left, right voiceAuthorityTransition) bool {
+	if left.reason != right.reason {
+		return false
+	}
+	sameAuthority := func(a, b *VoiceAuthority) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+		return *a == *b
+	}
+	return sameAuthority(left.previous, right.previous) && sameAuthority(left.current, right.current)
 }
 
 // voiceCommand builds one no-op-safe ordered voice projection command. It
@@ -405,9 +440,9 @@ func (p *ConnectionStatePublisher) Activate(ctx context.Context, reservation *Co
 			firstActive := p.coordinator.UserActiveCount(ref.UserID) == 0
 			changed := false
 			if firstActive {
-				previous := candidate.Version().Presence(ref.UserID)
-				changed = previous.Status != "online" || previous.Activity != nil
-				if err := candidate.SetPresence(ref.UserID, Presence{Status: "online"}); err != nil {
+				next := Presence{Status: "online"}
+				changed = !samePresence(candidate.Version().Presence(ref.UserID), next)
+				if err := candidate.SetPresence(ref.UserID, next); err != nil {
 					return CommandOutput{}, err
 				}
 			}
@@ -473,26 +508,19 @@ func (p *ConnectionStatePublisher) DisconnectUser(userID int64, reason string) {
 }
 
 // connectionClosed observes one successful coordinator transition after its
-// terminal socket work was queued. It keeps presence online while another WS
-// remains active and otherwise schedules the ordered offline state event.
+// terminal socket work was queued. It marks userID dirty in a coalescing set
+// when the user has zero active control connections so massive disconnect
+// bursts can never overflow a fixed channel or crash the sequencer.
 func (p *ConnectionStatePublisher) connectionClosed(ref ControlConnectionRef) {
 	if p == nil || p.coordinator.UserActiveCount(ref.UserID) != 0 {
 		return
 	}
 	p.rateMu.Lock()
-	if _, pending := p.offlinePending[ref.UserID]; pending {
-		p.rateMu.Unlock()
-		return
-	}
-	p.offlinePending[ref.UserID] = struct{}{}
+	p.offlineDirty[ref.UserID] = struct{}{}
 	p.rateMu.Unlock()
 	select {
-	case p.offlineQueue <- ref.UserID:
+	case p.offlineSignal <- struct{}{}:
 	default:
-		p.rateMu.Lock()
-		delete(p.offlinePending, ref.UserID)
-		p.rateMu.Unlock()
-		p.sequencer.Fail(errors.New("control presence teardown reserve exhausted"))
 	}
 }
 
@@ -581,116 +609,159 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 	return PresenceSetResult{CommandID: completion.CommandID, Changed: changed}, nil
 }
 
-// runOfflineBatches coalesces last-connection transitions into control items of
-// at most MaxControlPlansPerItem. Each command still receives its own runtime
-// publication, but the reserved teardown item cannot be exhausted by the
-// process-wide connection hard cap.
+// runOfflineBatches drains dirty offline user IDs in batches of at most
+// MaxControlPlansPerItem. Entries are removed from offlineDirty before
+// submission so a concurrent reconnect-and-disconnect marks the user dirty
+// again without losing the wakeup.
 func (p *ConnectionStatePublisher) runOfflineBatches() {
 	defer close(p.offlineDone)
 	for {
-		var first int64
 		select {
-		case first = <-p.offlineQueue:
+		case <-p.offlineSignal:
 		case <-p.offlineStop:
 			return
 		}
-		batchIDs := []int64{first}
+		// Briefly coalesce bursts arriving in the same millisecond.
 		timer := time.NewTimer(time.Millisecond)
-	collect:
-		for len(batchIDs) < MaxControlPlansPerItem {
-			select {
-			case userID := <-p.offlineQueue:
-				batchIDs = append(batchIDs, userID)
-			case <-timer.C:
-				break collect
-			case <-p.offlineStop:
-				break collect
+		select {
+		case <-timer.C:
+		case <-p.offlineStop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
+			return
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
+		for {
+			batchIDs, hasMore := p.drainOfflineDirty(MaxControlPlansPerItem)
+			if len(batchIDs) == 0 {
+				break
 			}
-		}
-		cleared := make([]atomic.Bool, len(batchIDs))
-		commands := make([]PostCommitCommand, 0, len(batchIDs))
-		for index, userID := range batchIDs {
-			commands = append(commands, p.offlineCommand(userID, &cleared[index]))
-		}
-		_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
-		// Clear pending flags only for commands that never reached Execute (e.g.
-		// shutdown cancellation); executed commands already cleared their own
-		// pending entry before checking UserActiveCount so a subsequent
-		// reconnect+disconnect cannot lose its offline notification.
-		p.rateMu.Lock()
-		for index, userID := range batchIDs {
-			if !cleared[index].Load() {
-				delete(p.offlinePending, userID)
+			commands := make([]PostCommitCommand, 0, len(batchIDs))
+			for _, userID := range batchIDs {
+				commands = append(commands, p.offlineCommand(userID))
 			}
-		}
-		p.rateMu.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrSequencerClosed) {
-			p.sequencer.Fail(fmt.Errorf("control presence teardown: %w", err))
+			_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrSequencerClosed) {
+					return
+				}
+				p.sequencer.Fail(fmt.Errorf("control presence teardown: %w", err))
+				return
+			}
+			if !hasMore {
+				break
+			}
 		}
 	}
 }
 
-// runVoiceBatches preserves coordinator transition order and admits at most 64
-// plans per control item without spawning one goroutine per UDP/WS teardown.
+// drainOfflineDirty removes up to limit pending offline user IDs from
+// offlineDirty and reports whether additional users remain queued.
+func (p *ConnectionStatePublisher) drainOfflineDirty(limit int) ([]int64, bool) {
+	p.rateMu.Lock()
+	defer p.rateMu.Unlock()
+	if len(p.offlineDirty) == 0 {
+		return nil, false
+	}
+	batch := make([]int64, 0, min(limit, len(p.offlineDirty)))
+	for userID := range p.offlineDirty {
+		delete(p.offlineDirty, userID)
+		batch = append(batch, userID)
+		if len(batch) >= limit {
+			break
+		}
+	}
+	return batch, len(p.offlineDirty) > 0
+}
+
+// runVoiceBatches drains per-user pending voice authority transitions in order
+// and submits at most MaxControlPlansPerItem per control item without a fixed
+// channel cap that could overflow during mass disconnects.
 func (p *ConnectionStatePublisher) runVoiceBatches() {
 	defer close(p.voiceDone)
 	for {
-		var first voiceAuthorityTransition
 		select {
-		case first = <-p.voiceQueue:
+		case <-p.voiceSignal:
 		case <-p.offlineStop:
 			return
 		}
-		transitions := []voiceAuthorityTransition{first}
 		timer := time.NewTimer(time.Millisecond)
-	collect:
-		for len(transitions) < MaxControlPlansPerItem {
-			select {
-			case transition := <-p.voiceQueue:
-				transitions = append(transitions, transition)
-			case <-timer.C:
-				break collect
-			case <-p.offlineStop:
-				break collect
+		select {
+		case <-timer.C:
+		case <-p.offlineStop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
+			return
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
+		for {
+			transitions, hasMore := p.drainVoicePending(MaxControlPlansPerItem)
+			if len(transitions) == 0 {
+				break
 			}
-		}
-		commands := make([]PostCommitCommand, 0, len(transitions))
-		for _, transition := range transitions {
-			commands = append(commands, p.voiceCommand(transition))
-		}
-		_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
-		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrSequencerClosed) {
-			p.sequencer.Fail(fmt.Errorf("voice authority projection: %w", err))
+			commands := make([]PostCommitCommand, 0, len(transitions))
+			for _, transition := range transitions {
+				commands = append(commands, p.voiceCommand(transition))
+			}
+			_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrSequencerClosed) {
+					return
+				}
+				p.sequencer.Fail(fmt.Errorf("voice authority projection: %w", err))
+				return
+			}
+			if !hasMore {
+				break
+			}
 		}
 	}
 }
 
-// offlineCommand builds one bounded no-op-safe offline projection command. It
-// clears userID from offlinePending immediately before observing
-// UserActiveCount so a concurrent reconnect-and-disconnect cannot be dropped.
-func (p *ConnectionStatePublisher) offlineCommand(userID int64, cleared *atomic.Bool) PostCommitCommand {
+// drainVoicePending pops up to limit pending voice transitions while preserving
+// per-user FIFO order and reporting whether more transitions remain queued.
+func (p *ConnectionStatePublisher) drainVoicePending(limit int) ([]voiceAuthorityTransition, bool) {
+	p.rateMu.Lock()
+	defer p.rateMu.Unlock()
+	if len(p.voiceOrder) == 0 {
+		return nil, false
+	}
+	batch := make([]voiceAuthorityTransition, 0, min(limit, len(p.voiceOrder)))
+	for len(batch) < limit && len(p.voiceOrder) > 0 {
+		userID := p.voiceOrder[0]
+		queue := p.voicePending[userID]
+		if len(queue) == 0 {
+			delete(p.voicePending, userID)
+			p.voiceOrder = p.voiceOrder[1:]
+			continue
+		}
+		take := min(limit-len(batch), len(queue))
+		batch = append(batch, queue[:take]...)
+		if take == len(queue) {
+			delete(p.voicePending, userID)
+			p.voiceOrder = p.voiceOrder[1:]
+		} else {
+			p.voicePending[userID] = append([]voiceAuthorityTransition(nil), queue[take:]...)
+		}
+	}
+	if len(p.voiceOrder) == 0 {
+		p.voiceOrder = nil
+	}
+	return batch, len(p.voiceOrder) > 0
+}
+
+// offlineCommand builds one bounded no-op-safe offline projection command.
+func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitCommand {
 	return PostCommitCommand{
 		QueueBytes: 1,
 		Acquire:    p.acquireRuntimeMutation,
 		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
-			p.rateMu.Lock()
-			delete(p.offlinePending, userID)
-			p.rateMu.Unlock()
-			if cleared != nil {
-				cleared.Store(true)
-			}
 			candidate, err := p.state.BuildRuntimeCandidate()
 			if err != nil {
 				return CommandOutput{}, err

@@ -111,16 +111,24 @@ func (v *voiceRuntime) Start(ctx context.Context, host string, port int, supervi
 	supervisor.Go("udp expiry cleanup", func(ctx context.Context) error {
 		for {
 			select {
-			case expiry := <-v.expiries:
-				if expiry.drain != nil {
-					expiry.drain()
-				}
-				authority, ok := v.connections.VoiceAuthority(expiry.userID)
-				if !ok || authority.VoiceSessionID != expiry.sessionID {
-					continue
-				}
-				if _, _, err := v.connections.BeginVoiceDisconnectReason(authority, nil, "udp_timeout"); err != nil {
-					return err
+			case <-v.expirySignal:
+				for {
+					batch := v.drainExpiries()
+					if len(batch) == 0 {
+						break
+					}
+					for _, expiry := range batch {
+						if expiry.drain != nil {
+							expiry.drain()
+						}
+						authority, ok := v.connections.VoiceAuthority(expiry.userID)
+						if !ok || authority.VoiceSessionID != expiry.sessionID {
+							continue
+						}
+						if _, _, err := v.connections.BeginVoiceDisconnectReason(authority, nil, "udp_timeout"); err != nil {
+							return err
+						}
+					}
 				}
 			case <-ctx.Done():
 				return nil
@@ -169,6 +177,24 @@ func (v *voiceRuntime) stopRelay(ctx context.Context) error {
 		return nil
 	}
 	return err
+}
+
+// drainExpiries atomically snapshots and clears pending UDP session expiries.
+func (v *voiceRuntime) drainExpiries() []voiceExpiry {
+	if v == nil {
+		return nil
+	}
+	v.expiryMu.Lock()
+	defer v.expiryMu.Unlock()
+	if len(v.pendingExpiries) == 0 {
+		return nil
+	}
+	batch := make([]voiceExpiry, 0, len(v.pendingExpiries))
+	for sessionID, expiry := range v.pendingExpiries {
+		delete(v.pendingExpiries, sessionID)
+		batch = append(batch, expiry)
+	}
+	return batch
 }
 
 // Manager returns the voice session registry for staged authority commands.

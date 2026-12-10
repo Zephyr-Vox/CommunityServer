@@ -219,6 +219,13 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 			}
 		}
 		if err != nil {
+			if errors.Is(err, realtime.ErrCommandQueueFull) {
+				app.deadlines.ScheduleAfter(task, 50*time.Millisecond)
+				return
+			}
+			if errors.Is(err, realtime.ErrSequencerClosed) || errors.Is(err, context.Canceled) {
+				return
+			}
 			app.reportRealtimeFatal(fmt.Errorf("deadline callback: %w", err))
 		}
 	})
