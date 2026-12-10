@@ -151,6 +151,7 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*TokenP
 	sess, err := s.sessions.Rotate(ctx, oldTokenHash, sha256Hex(newRefresh), now+s.refreshTTL.Milliseconds())
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrSessionReused) {
 		if errors.Is(err, store.ErrSessionReused) {
+			s.principals.Invalidate(previous.UserID)
 			s.disconnectLoginSession(previous.UserID, previous.ID, "refresh_reused")
 		}
 		return nil, ErrInvalidRefresh
@@ -164,12 +165,14 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken string) (*TokenP
 		// The account vanished or was banned after the session was created:
 		// revoke the session and reject the refresh.
 		_ = s.sessions.Delete(ctx, sess.ID)
+		s.principals.Invalidate(sess.UserID)
 		s.disconnectLoginSession(sess.UserID, sess.ID, "auth_revoked")
 		return nil, ErrInvalidRefresh
 	}
 	if err != nil {
 		return nil, err
 	}
+	s.principals.Invalidate(sess.UserID)
 
 	access, err := SignAccess(s.secret, sess.UserID, user.AuthVersion, sess.ID, s.accessTTL, time.UnixMilli(now))
 	if err != nil {
@@ -212,6 +215,7 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 		return nil
 	}
 	if err == nil {
+		s.principals.Invalidate(current.UserID)
 		s.disconnectLoginSession(current.UserID, current.ID, "logged_out")
 	}
 	return err
@@ -432,7 +436,12 @@ func (s *AuthService) issue(ctx context.Context, userID, authVersion int64, devi
 	}
 	now := s.now()
 
+	unlock := s.principals.LockMutation(userID)
 	sess, err := s.sessions.Upsert(ctx, userID, deviceID, sha256Hex(refresh), now+s.refreshTTL.Milliseconds())
+	if err == nil {
+		s.principals.Invalidate(userID)
+	}
+	unlock()
 	if err != nil {
 		return nil, err
 	}

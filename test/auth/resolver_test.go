@@ -47,14 +47,25 @@ func getWithToken(t *testing.T, app *echo.Echo, token string) *httptest.Response
 	return rec
 }
 
+func issueTestAccessToken(t *testing.T, e *env, userID, authVersion int64) string {
+	t.Helper()
+	sess, err := e.stores.Sessions.Upsert(context.Background(), userID, "test-dev", "tokhash-"+strconv.FormatInt(userID, 10), e.clock.get()+time.Hour.Milliseconds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.principals.Invalidate(userID)
+	token, err := auth.SignAccess(e.secret, userID, authVersion, sess.ID, time.Hour, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 func TestResolverAuthenticatesValidToken(t *testing.T) {
 	e := newEnv(t)
 	u := e.createUser(t, "alice", "secret123", "member", "moderator")
 
-	token, err := auth.SignAccess(e.secret, u.ID, 0, 1, time.Hour, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestAccessToken(t, e, u.ID, 0)
 	rec := getWithToken(t, newProtectedEcho(e), token)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -72,10 +83,7 @@ func TestResolverRejectsBannedUser(t *testing.T) {
 	}
 	e.principals.Invalidate(u.ID)
 
-	token, err := auth.SignAccess(e.secret, u.ID, 0, 1, time.Hour, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestAccessToken(t, e, u.ID, 0)
 	rec := getWithToken(t, newProtectedEcho(e), token)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
@@ -95,10 +103,7 @@ func TestResolverRejectsRevokedToken(t *testing.T) {
 	ctx := context.Background()
 	u := e.createUser(t, "alice", "secret123", "member")
 
-	token, err := auth.SignAccess(e.secret, u.ID, 0, 1, time.Hour, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestAccessToken(t, e, u.ID, 0)
 	if rec := getWithToken(t, newProtectedEcho(e), token); rec.Code != http.StatusOK {
 		t.Fatalf("baseline status = %d, want 200", rec.Code)
 	}
@@ -129,10 +134,7 @@ func TestResolverRejectsRevokedToken(t *testing.T) {
 func TestResolverRolePropagation(t *testing.T) {
 	e := newEnv(t)
 	u := e.createUser(t, "alice", "secret123", "member")
-	token, err := auth.SignAccess(e.secret, u.ID, 0, 1, time.Hour, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestAccessToken(t, e, u.ID, 0)
 
 	var gotBindings []string
 	app := echo.New()

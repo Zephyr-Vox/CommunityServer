@@ -35,6 +35,9 @@ func NewPrincipalResolver(principals *PrincipalCache) rbacecho.PrincipalResolver
 		if snap.Banned {
 			return nil, echo.NewHTTPError(http.StatusForbidden, "user banned")
 		}
+		if expiresAt, ok := snap.Sessions[claims.LoginSessionID]; !ok || expiresAt <= principals.nowMillis() {
+			return nil, ErrTokenRevoked
+		}
 		return &rbac.Principal{UserID: claims.UserID, Bindings: snap.Bindings}, nil
 	}
 }

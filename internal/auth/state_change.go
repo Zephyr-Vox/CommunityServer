@@ -15,9 +15,10 @@ import (
 // It intentionally contains only public synchronization facts, never password,
 // token, ban reason, or other credential/admin-only data.
 type StateChange struct {
-	EventType string
-	UserID    int64
-	CommandID int64
+	EventType        string
+	UserID           int64
+	CommandID        int64
+	ModerationScopes []realtime.Scope
 }
 
 // AccountMutationResult is the rollbackable result of one account-domain
@@ -304,6 +305,11 @@ func (r *StateMutationRuntime) Run(ctx context.Context, userIDs []int64, mutate 
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
+			if result.Change.EventType == "user.deleted" && len(result.Change.ModerationScopes) > 0 {
+				if err := candidate.IncrementModerationEpoch(); err != nil {
+					return realtime.CommandOutput{}, err
+				}
+			}
 			var beforePublish func(context.Context) error
 			afterPublish := result.AfterPublish
 			var preparationEvents []realtime.StateEventTemplate
@@ -495,11 +501,24 @@ func accountStateEvents(change StateChange, version *realtime.StateVersion) ([]r
 		if err != nil {
 			return nil, err
 		}
-		return []realtime.StateEventTemplate{{
+		events := make([]realtime.StateEventTemplate, 0, 1+len(change.ModerationScopes))
+		events = append(events, realtime.StateEventTemplate{
 			EventType: "user.deleted",
 			Scope:     realtime.Scope{Type: "server"},
 			Data:      data,
-		}}, nil
+		})
+		for _, moderationScope := range uniqueAccountScopes(change.ModerationScopes) {
+			muteData, err := accountModerationMuteRemovedData(moderationScope, version.ModerationEpoch())
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, realtime.StateEventTemplate{
+				EventType: "moderation.mute.removed",
+				Scope:     moderationScope,
+				Data:      muteData,
+			})
+		}
+		return events, nil
 	}
 	if change.EventType != "user.created" && change.EventType != "user.updated" {
 		return nil, errors.New("auth: invalid account state event")
@@ -535,4 +554,46 @@ func accountStateEvents(change StateChange, version *realtime.StateVersion) ([]r
 		})
 	}
 	return events, nil
+}
+
+// currentState returns the runtime's current immutable StateVersion, or nil if
+// not initialized.
+func (r *StateMutationRuntime) currentState() *realtime.StateVersion {
+	if r == nil || r.state == nil {
+		return nil
+	}
+	return r.state.Current()
+}
+
+// uniqueAccountScopes deduplicates moderation scopes while preserving order.
+func uniqueAccountScopes(scopes []realtime.Scope) []realtime.Scope {
+	seen := make(map[realtime.Scope]struct{}, len(scopes))
+	unique := make([]realtime.Scope, 0, len(scopes))
+	for _, scope := range scopes {
+		if _, exists := seen[scope]; exists {
+			continue
+		}
+		seen[scope] = struct{}{}
+		unique = append(unique, scope)
+	}
+	return unique
+}
+
+// accountModerationMuteRemovedData encodes the compact invalidation payload
+// emitted when deleting an account cascades and removes its active mutes.
+func accountModerationMuteRemovedData(scope realtime.Scope, epoch uint64) ([]byte, error) {
+	wireScope := struct {
+		Type string `json:"type"`
+		ID   string `json:"id,omitempty"`
+	}{Type: scope.Type}
+	if scope.Type != "server" {
+		wireScope.ID = strconv.FormatInt(scope.ID, 10)
+	}
+	return json.Marshal(struct {
+		Scope           any    `json:"scope"`
+		ModerationEpoch string `json:"moderation_epoch"`
+	}{
+		Scope:           wireScope,
+		ModerationEpoch: strconv.FormatUint(epoch, 10),
+	})
 }

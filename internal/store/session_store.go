@@ -16,6 +16,9 @@ type SessionStore struct {
 	now   func() int64
 }
 
+// Now returns the current store wall-clock time in Unix milliseconds.
+func (s *SessionStore) Now() int64 { return s.now() }
+
 // Upsert creates a session for a device, or replaces the existing one for the
 // same (user, device) pair while keeping the old token hash for reuse detection.
 // Concurrent upserts for the same device are serialized by SQLite; the last

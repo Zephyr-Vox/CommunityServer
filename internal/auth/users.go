@@ -523,6 +523,14 @@ func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 			if owner {
 				return AccountMutationResult{}, ErrOwnerProtected
 			}
+			var moderationScopes []realtime.Scope
+			if version := s.runtime.currentState(); version != nil {
+				for _, mute := range version.Mutes() {
+					if mute.UserID == userID {
+						moderationScopes = append(moderationScopes, mute.Scope)
+					}
+				}
+			}
 			if err := txStores.Users.Delete(commandCtx, userID); err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -532,7 +540,7 @@ func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 			}
 			return AccountMutationResult{
 				Value:              avatarName,
-				Change:             StateChange{EventType: "user.deleted", UserID: userID},
+				Change:             StateChange{EventType: "user.deleted", UserID: userID, ModerationScopes: moderationScopes},
 				PreparePublication: accountTeardownPreparation(s.connections, userID, "account_deleted"),
 			}, nil
 		})

@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"time"
 
 	"zephyr.vox/server/ce/internal/cache"
@@ -16,16 +17,22 @@ type PrincipalSnapshot struct {
 	Bindings []rbac.RoleBinding
 	Banned   bool
 	// AuthVersion lets resolvers reject access tokens issued before a
-	// password change or explicit revocation.
+	// password change or explicit account-wide revocation.
 	AuthVersion int64
+	// Sessions maps each active login session ID for the user to its Unix
+	// millisecond expiry so HTTP AuthN immediately rejects single-device
+	// logged-out or refresh-reuse-revoked access tokens without touching other
+	// devices.
+	Sessions map[int64]int64
 }
 
 // PrincipalCache is a typed wrapper around cache.Cache for principal
-// snapshots. Its loader resolves roles and ban state from the user store;
-// concurrent misses for the same user are coalesced by the underlying cache.
+// snapshots. Its loader resolves roles, ban state, and active login sessions
+// from one read transaction; concurrent misses for the same user are coalesced.
 type PrincipalCache struct {
 	c     *cache.Cache[int64, PrincipalSnapshot]
 	locks *principalLocks
+	now   func() int64
 }
 
 // NewPrincipalCache builds a principal cache with the given TTL.
@@ -45,14 +52,27 @@ func NewPrincipalCache(stores *store.Stores, ttl time.Duration) *PrincipalCache 
 		if err != nil {
 			return PrincipalSnapshot{}, err
 		}
+		sessions, err := txStores.Sessions.ListByUser(ctx, userID)
+		if err != nil {
+			return PrincipalSnapshot{}, err
+		}
 		if err := tx.Commit(); err != nil {
 			return PrincipalSnapshot{}, err
+		}
+		sessionExpiries := make(map[int64]int64, len(sessions))
+		for _, sess := range sessions {
+			sessionExpiries[sess.ID] = sess.ExpiresAt
 		}
 		return PrincipalSnapshot{
 			Bindings:    toRoleBindings(bindings),
 			Banned:      user.BannedAt.Valid,
 			AuthVersion: user.AuthVersion,
+			Sessions:    sessionExpiries,
 		}, nil
+	}
+	nowFn := func() int64 { return time.Now().UnixMilli() }
+	if stores != nil && stores.Sessions != nil {
+		nowFn = stores.Sessions.Now
 	}
 	return &PrincipalCache{
 		c: cache.New[int64, PrincipalSnapshot](
@@ -60,7 +80,17 @@ func NewPrincipalCache(stores *store.Stores, ttl time.Duration) *PrincipalCache 
 			cache.WithLoader[int64, PrincipalSnapshot](loader),
 		),
 		locks: newPrincipalLocks(),
+		now:   nowFn,
 	}
+}
+
+// nowMillis returns the cache clock in Unix milliseconds for session expiry
+// checks aligned with the underlying store clock.
+func (p *PrincipalCache) nowMillis() int64 {
+	if p == nil || p.now == nil {
+		return time.Now().UnixMilli()
+	}
+	return p.now()
 }
 
 // Get returns the cached snapshot, resolving it from the store on a miss. Its
@@ -95,6 +125,7 @@ func (p *PrincipalCache) GetUnderBarrier(ctx context.Context, userID int64) (Pri
 		return PrincipalSnapshot{}, store.ErrNotFound
 	}
 	snap.Bindings = cloneRoleBindings(snap.Bindings)
+	snap.Sessions = maps.Clone(snap.Sessions)
 	return snap, nil
 }
 
