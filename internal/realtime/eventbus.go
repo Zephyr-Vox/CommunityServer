@@ -135,13 +135,13 @@ func (b *EventBus) Close() {
 		return
 	}
 	subscriptions := b.snapshotAndClose()
-	lockSubscriptions(subscriptions)
 	for _, subscription := range subscriptions {
+		subscription.gate.Lock()
 		subscription.active = false
 		subscription.pending = nil
 		subscription.pendingBytes = 0
+		subscription.gate.Unlock()
 	}
-	unlockSubscriptions(subscriptions)
 }
 
 // beginSync registers connection in syncing state before StatePublication
@@ -245,42 +245,62 @@ func (b *EventBus) unsubscribe(ref ControlConnectionRef) {
 	subscription.gate.Unlock()
 }
 
+// userFanoutCache caches pre-encoded frames per recipient userID within one
+// publication so multi-device users only sign cursors and marshal frames once,
+// outside any per-subscription gate lock.
+type userFanoutBatch struct {
+	items     []StateQueueItem
+	oversized bool
+}
+
 // fanout materializes one committed publication for every registered
-// connection. The caller holds StatePublication's write lock. It returns slow
-// consumers for teardown after that lock is released; ordinary backpressure
-// never rolls back the globally committed version or ring.
+// connection. The caller holds StatePublication's write lock. Encoding and
+// cursor signing run once per unique userID outside subscription gates, and
+// each subscription gate is acquired only for its own non-blocking handoff.
+// Slow consumers are returned for teardown after the publication lock releases.
 func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibilityChanges map[int64]VisibilityChange) ([]StateSyncConnection, error) {
 	if b == nil || version == nil {
 		return nil, ErrInvalidEventBus
 	}
 	subscriptions := b.snapshotSubscriptions()
-	lockSubscriptions(subscriptions)
+	userBatches := make(map[int64]userFanoutBatch, len(subscriptions))
 	var slowSubscriptions []*eventSubscription
 	for _, subscription := range subscriptions {
-		if !subscription.active {
-			continue
-		}
-		visibilityChange := visibilityChanges[subscription.ref.UserID]
-		items, oversized, err := b.liveItems(subscription.ref, version, events, visibilityChange)
-		if err != nil {
-			unlockSubscriptions(subscriptions)
-			return nil, err
+		userID := subscription.ref.UserID
+		visibilityChange := visibilityChanges[userID]
+		batch, cached := userBatches[userID]
+		if !cached {
+			items, oversized, err := b.liveItems(subscription.ref, version, events, visibilityChange)
+			if err != nil {
+				return nil, err
+			}
+			batch = userFanoutBatch{items: items, oversized: oversized}
+			userBatches[userID] = batch
 		}
 		revoked := visibilityChange.Revoked
-		if visibilityChange.Changed() {
-			subscription.visibilityEpoch = version.VisibilityEpoch(subscription.ref.UserID)
+		subscription.gate.Lock()
+		if !subscription.active {
+			subscription.gate.Unlock()
+			continue
 		}
-		if oversized {
+		if visibilityChange.Changed() {
+			subscription.visibilityEpoch = version.VisibilityEpoch(userID)
+		}
+		if batch.oversized {
 			if len(revoked) != 0 {
 				_ = subscription.connection.ApplyStateBatch(revoked, nil)
 			}
 			subscription.active = false
+			subscription.gate.Unlock()
 			slowSubscriptions = append(slowSubscriptions, subscription)
 			continue
 		}
-		if len(items) == 0 && len(revoked) == 0 {
+		if len(batch.items) == 0 && len(revoked) == 0 {
+			subscription.gate.Unlock()
 			continue
 		}
+		items := itemsForConnection(batch.items, subscription.ref.Generation)
+		var deliveryErr error
 		switch subscription.phase {
 		case eventSubscriptionSyncing:
 			if !subscription.appendPending(revoked, items) {
@@ -293,11 +313,13 @@ func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibility
 				slowSubscriptions = append(slowSubscriptions, subscription)
 			}
 		default:
-			unlockSubscriptions(subscriptions)
-			return nil, ErrInvalidEventBus
+			deliveryErr = ErrInvalidEventBus
+		}
+		subscription.gate.Unlock()
+		if deliveryErr != nil {
+			return nil, deliveryErr
 		}
 	}
-	unlockSubscriptions(subscriptions)
 
 	slow := make([]StateSyncConnection, 0, len(slowSubscriptions))
 	for _, subscription := range slowSubscriptions {
@@ -305,6 +327,20 @@ func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibility
 		slow = append(slow, subscription.connection)
 	}
 	return slow, nil
+}
+
+// itemsForConnection returns a slice carrying generation for each pre-encoded
+// item while sharing the immutable frame byte buffers across a user's devices.
+func itemsForConnection(template []StateQueueItem, generation uint64) []StateQueueItem {
+	if len(template) == 0 {
+		return nil
+	}
+	items := make([]StateQueueItem, len(template))
+	copy(items, template)
+	for i := range items {
+		items[i].ConnectionGeneration = generation
+	}
+	return items
 }
 
 // liveItems creates bounded recipient queue items and filters normal state
@@ -468,20 +504,6 @@ func sortSubscriptions(subscriptions []*eventSubscription) {
 		}
 		return left.UserID < right.UserID
 	})
-}
-
-// lockSubscriptions acquires connection delivery gates in canonical order.
-func lockSubscriptions(subscriptions []*eventSubscription) {
-	for _, subscription := range subscriptions {
-		subscription.gate.Lock()
-	}
-}
-
-// unlockSubscriptions releases connection delivery gates in reverse order.
-func unlockSubscriptions(subscriptions []*eventSubscription) {
-	for index := len(subscriptions) - 1; index >= 0; index-- {
-		subscriptions[index].gate.Unlock()
-	}
 }
 
 // stateItemBatchWithinLimits validates one all-or-nothing state queue append.

@@ -42,12 +42,18 @@ type transactionMutation func(context.Context, *store.Stores) (mutationResult, e
 // retry once the mutation's exact state checkpoint is reserved.
 type mutationResponse func(any) (int, any, store.IdempotencyHeaders)
 
-// runMutation executes one persistent RBAC mutation through the process-wide
-// sequencer. It holds every relevant principal write barrier and the shared
-// persistent mutation gate from dequeue through StatePublication, so neither
-// authorization nor state readers can observe the committed database fact
-// before its immutable projection and events are published.
+// runMutation executes one persistent RBAC mutation that cannot revoke channel
+// voice visibility (role metadata, permission configs, or additive bindings)
+// without stalling active voice relay workers.
 func (s *Service) runMutation(ctx context.Context, userIDs []int64, response mutationResponse, mutate transactionMutation) (mutationCompletion, error) {
+	return s.runMutationWithVoiceGate(ctx, userIDs, nil, response, mutate)
+}
+
+// runMutationWithVoiceGate executes one persistent RBAC mutation through the
+// process-wide sequencer while locking only the voice relay gates of users
+// whose channel visibility may be revoked (DeleteBinding target or demoted
+// previous owner in TransferOwner).
+func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGateUserIDs []int64, response mutationResponse, mutate transactionMutation) (mutationCompletion, error) {
 	if s == nil || s.stores == nil || s.principals == nil || s.state == nil || s.sequencer == nil || mutate == nil {
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
@@ -56,6 +62,7 @@ func (s *Service) runMutation(ctx context.Context, userIDs []int64, response mut
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
 	userIDs = uniqueUserIDs(userIDs)
+	voiceGateUserIDs = uniqueUserIDs(voiceGateUserIDs)
 	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
@@ -66,11 +73,8 @@ func (s *Service) runMutation(ctx context.Context, userIDs []int64, response mut
 				return nil, err
 			}
 			var releaseRelay func()
-			if s.voiceRelay != nil {
-				// ACL, role, and config candidates can revoke any authority in
-				// the current projection. Acquire all source gates before the
-				// publication reservation establishes its lock boundary.
-				releaseRelay = s.voiceRelay.AcquireCurrentVoiceRelayGates()
+			if s.voiceRelay != nil && len(voiceGateUserIDs) > 0 {
+				releaseRelay = s.voiceRelay.AcquireVoiceRelayGates(voiceGateUserIDs)
 			} else {
 				releaseRelay = func() {}
 			}
@@ -183,9 +187,13 @@ func (s *Service) runMutation(ctx context.Context, userIDs []int64, response mut
 				events = orderedEvents
 				voiceCommit = commit
 			}
-			visibilityUserIDs := make([]int64, 0, len(candidate.Version().Users()))
-			for _, user := range candidate.Version().Users() {
-				visibilityUserIDs = append(visibilityUserIDs, user.ID)
+			// Visibility depends only on role bindings and owner transfer, never
+			// on role metadata (display_name/rank) or permission config matrices.
+			// Binding and transfer commands already identify the exact affected
+			// user IDs in result.change.UserIDs.
+			var visibilityUserIDs []int64
+			if result.change.EventType == "rbac.binding.updated" || result.change.EventType == "owner.transferred" {
+				visibilityUserIDs = result.change.UserIDs
 			}
 			if _, err := execution.Reserve(realtime.PublicationRequest{
 				Candidate:         candidate,

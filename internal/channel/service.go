@@ -471,7 +471,7 @@ func (s *Service) AddGroupAccess(ctx context.Context, actorID, groupID int64, ex
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, accessPrincipalVisibilityUsers(principal, candidate.Version())); err != nil {
 			return mutationValue{}, err
 		}
 		etag, err := realtime.NumericEntityETag("group", updated.ID, updated.Version)
@@ -490,7 +490,7 @@ func (s *Service) AddGroupAccess(ctx context.Context, actorID, groupID int64, ex
 // reauthorization and ETag comparison inside the sequencer. A mismatched ACL
 // ID is not distinguished from an absent one.
 func (s *Service) DeleteGroupAccess(ctx context.Context, actorID, groupID, accessID int64, expectedETag string) (AccessMutation, error) {
-	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, voiceGateTarget{kind: voiceGateGroupAccess, id: groupID, accessID: accessID}, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{ETag: value.etag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
@@ -507,7 +507,8 @@ func (s *Service) DeleteGroupAccess(ctx context.Context, actorID, groupID, acces
 		if !decision.Allow {
 			return mutationValue{}, ErrPermissionRequired
 		}
-		if !accessEntryIDExists(version.GroupAccess(groupID), accessID) {
+		deletedEntry, exists := findAccessEntry(version.GroupAccess(groupID), accessID)
+		if !exists {
 			return mutationValue{}, ErrTargetNotFound
 		}
 		if _, err := txStores.Access.DeleteGroup(commandCtx, groupID, accessID); err != nil {
@@ -528,7 +529,7 @@ func (s *Service) DeleteGroupAccess(ctx context.Context, actorID, groupID, acces
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, accessEntryVisibilityUsers(deletedEntry, candidate.Version())); err != nil {
 			return mutationValue{}, err
 		}
 		etag, err := realtime.NumericEntityETag("group", updated.ID, updated.Version)
@@ -696,7 +697,7 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 			}
 			events = append(events, channelEvents...)
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, accessPrincipalVisibilityUsers(input.Principal, candidate.Version())); err != nil {
 			return mutationValue{}, err
 		}
 		etag, err := realtime.NumericEntityETag("channel", updatedChannel.ID, updatedChannel.Version)
@@ -715,7 +716,7 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 // reauthorization and ETag comparison inside the sequencer. A mismatched ACL
 // ID is not distinguished from an absent one.
 func (s *Service) DeleteChannelAccess(ctx context.Context, actorID, channelID, accessID int64, expectedETag string) (AccessMutation, error) {
-	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, voiceGateTarget{kind: voiceGateChannelAccess, id: channelID, accessID: accessID}, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{ETag: value.etag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
@@ -732,7 +733,8 @@ func (s *Service) DeleteChannelAccess(ctx context.Context, actorID, channelID, a
 		if !decision.Allow {
 			return mutationValue{}, ErrPermissionRequired
 		}
-		if !accessEntryIDExists(version.ChannelAccess(channelID), accessID) {
+		deletedEntry, exists := findAccessEntry(version.ChannelAccess(channelID), accessID)
+		if !exists {
 			return mutationValue{}, ErrTargetNotFound
 		}
 		if _, err := txStores.Access.DeleteChannel(commandCtx, channelID, accessID); err != nil {
@@ -753,7 +755,7 @@ func (s *Service) DeleteChannelAccess(ctx context.Context, actorID, channelID, a
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, accessEntryVisibilityUsers(deletedEntry, candidate.Version())); err != nil {
 			return mutationValue{}, err
 		}
 		etag, err := realtime.NumericEntityETag("channel", updated.ID, updated.Version)
@@ -772,7 +774,11 @@ func (s *Service) DeleteChannelAccess(ctx context.Context, actorID, channelID, a
 // ETag comparison inside the sequencer. An unchanged patch is a successful
 // no-op that does not advance state.
 func (s *Service) UpdateGroup(ctx context.Context, actorID, groupID int64, expectedETag string, input UpdateGroupInput) (realtime.SnapshotGroup, StateCommand, error) {
-	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
+	gateTarget := voiceGateTarget{}
+	if input.Visibility != nil {
+		gateTarget = voiceGateTarget{kind: voiceGateGroup, id: groupID}
+	}
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, gateTarget, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusOK, value.group, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
@@ -821,7 +827,11 @@ func (s *Service) UpdateGroup(ctx context.Context, actorID, groupID int64, expec
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		var visibilityUsers []int64
+		if updated.Visibility != group.Visibility {
+			visibilityUsers = allVersionUserIDs(candidate.Version())
+		}
+		if _, err := s.executionReserve(execution, candidate, events, visibilityUsers); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{group: snapshotGroup(updated)}, nil
@@ -872,7 +882,7 @@ func (s *Service) DeleteGroup(ctx context.Context, actorID, groupID int64, expec
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, nil); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{}, nil
@@ -887,7 +897,11 @@ func (s *Service) DeleteGroup(ctx context.Context, actorID, groupID int64, expec
 // authorization and ETag comparison inside the sequencer. Moving an inherited
 // channel freezes its prior effective configuration before changing parents.
 func (s *Service) UpdateChannel(ctx context.Context, actorID, channelID int64, expectedETag string, input UpdateChannelInput) (realtime.SnapshotChannel, StateCommand, error) {
-	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
+	gateTarget := voiceGateTarget{}
+	if input.GroupIDSet || input.Visibility != nil {
+		gateTarget = voiceGateTarget{kind: voiceGateChannel, id: channelID}
+	}
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, gateTarget, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusOK, value.channel, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
@@ -1010,7 +1024,11 @@ func (s *Service) UpdateChannel(ctx context.Context, actorID, channelID int64, e
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		var visibilityUsers []int64
+		if moved || updated.Visibility != channel.Visibility {
+			visibilityUsers = allVersionUserIDs(candidate.Version())
+		}
+		if _, err := s.executionReserve(execution, candidate, events, visibilityUsers); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{channel: snapshotChannel(updated)}, nil
@@ -1025,7 +1043,7 @@ func (s *Service) UpdateChannel(ctx context.Context, actorID, channelID int64, e
 // comparison. Active voice authorities are conditionally torn down in the
 // same StatePublication instead of being rejected or orphaned.
 func (s *Service) DeleteChannel(ctx context.Context, actorID, channelID int64, expectedETag string) (StateCommand, error) {
-	result, err := s.runMutation(ctx, actorID, func(mutationValue) (int, any, store.IdempotencyHeaders) {
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, voiceGateTarget{kind: voiceGateChannel, id: channelID}, func(mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
@@ -1063,7 +1081,7 @@ func (s *Service) DeleteChannel(ctx context.Context, actorID, channelID int64, e
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, nil); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{}, nil
@@ -1120,7 +1138,7 @@ func (s *Service) CreateGroup(ctx context.Context, actorID int64, input CreateGr
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, nil); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{group: snapshotGroup(snapshot)}, nil
@@ -1234,7 +1252,7 @@ func (s *Service) CreateChannel(ctx context.Context, actorID int64, input Create
 		if err != nil {
 			return mutationValue{}, err
 		}
-		if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+		if _, err := s.executionReserve(execution, candidate, events, nil); err != nil {
 			return mutationValue{}, err
 		}
 		return mutationValue{channel: snapshotChannel(snapshot), temporarySchedule: temporarySchedule}, nil
@@ -1287,10 +1305,102 @@ type mutationCallback func(context.Context, *store.Stores, *realtime.CommandExec
 // completed durable command.
 type mutationResponse func(mutationValue) (int, any, store.IdempotencyHeaders)
 
-// runMutation acquires the actor write barrier and global gate at dequeue,
-// holds both through publication, and commits only after Reserve has captured
-// the candidate built from the transaction's own database view.
+type voiceGateKind uint8
+
+const (
+	voiceGateNone voiceGateKind = iota
+	voiceGateChannel
+	voiceGateGroup
+	voiceGateChannelAccess
+	voiceGateGroupAccess
+)
+
+// voiceGateTarget identifies the narrow set of voice authorities that a
+// channel or group mutation can revoke, avoiding server-wide audio stalls on
+// unrelated edits.
+type voiceGateTarget struct {
+	kind     voiceGateKind
+	id       int64
+	accessID int64
+}
+
+// acquireVoiceRelayGates locks only the voice relay gates of users whose active
+// voice authority could be revoked by target. Because it runs inside the single
+// sequencer worker, no concurrent join can enter target while this command runs.
+func (s *Service) acquireVoiceRelayGates(target voiceGateTarget) func() {
+	if s == nil || s.connections == nil || target.kind == voiceGateNone {
+		return func() {}
+	}
+	version, err := s.currentVersion()
+	if err != nil {
+		return s.connections.AcquireCurrentVoiceRelayGates()
+	}
+	switch target.kind {
+	case voiceGateChannelAccess:
+		if entry, ok := findAccessEntry(version.ChannelAccess(target.id), target.accessID); ok && entry.UserID != nil && *entry.UserID > 0 {
+			return s.connections.AcquireVoiceRelayGate(*entry.UserID)
+		}
+		return s.acquireChannelVoiceRelayGates(target.id)
+	case voiceGateChannel:
+		return s.acquireChannelVoiceRelayGates(target.id)
+	case voiceGateGroupAccess:
+		if entry, ok := findAccessEntry(version.GroupAccess(target.id), target.accessID); ok && entry.UserID != nil && *entry.UserID > 0 {
+			return s.connections.AcquireVoiceRelayGate(*entry.UserID)
+		}
+		return s.acquireGroupVoiceRelayGates(target.id, version)
+	case voiceGateGroup:
+		return s.acquireGroupVoiceRelayGates(target.id, version)
+	default:
+		return func() {}
+	}
+}
+
+// acquireChannelVoiceRelayGates locks the relay gates only for users currently
+// bound to channelID.
+func (s *Service) acquireChannelVoiceRelayGates(channelID int64) func() {
+	authorities := s.connections.VoiceAuthorities()
+	userIDs := make([]int64, 0)
+	for _, authority := range authorities {
+		if authority.ChannelID == channelID {
+			userIDs = append(userIDs, authority.UserID)
+		}
+	}
+	return s.connections.AcquireVoiceRelayGates(userIDs)
+}
+
+// acquireGroupVoiceRelayGates locks the relay gates only for users currently
+// bound to voice channels inside groupID.
+func (s *Service) acquireGroupVoiceRelayGates(groupID int64, version *realtime.StateVersion) func() {
+	channelsInGroup := make(map[int64]struct{})
+	for _, ch := range version.Channels() {
+		if ch.GroupID != nil && *ch.GroupID == groupID {
+			channelsInGroup[ch.ID] = struct{}{}
+		}
+	}
+	if len(channelsInGroup) == 0 {
+		return func() {}
+	}
+	authorities := s.connections.VoiceAuthorities()
+	userIDs := make([]int64, 0)
+	for _, authority := range authorities {
+		if _, ok := channelsInGroup[authority.ChannelID]; ok {
+			userIDs = append(userIDs, authority.UserID)
+		}
+	}
+	return s.connections.AcquireVoiceRelayGates(userIDs)
+}
+
+// runMutation acquires the actor write barrier and global gate at dequeue
+// without stalling voice relay gates for mutations that cannot revoke voice
+// access.
 func (s *Service) runMutation(ctx context.Context, actorID int64, response mutationResponse, mutate mutationCallback) (mutationResult, error) {
+	return s.runMutationWithVoiceGate(ctx, actorID, voiceGateTarget{}, response, mutate)
+}
+
+// runMutationWithVoiceGate acquires the actor write barrier, global gate, and
+// only the voice relay gates that target can revoke, holding them through
+// publication.
+func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, gateTarget voiceGateTarget, response mutationResponse, mutate mutationCallback) (mutationResult, error) {
 	if s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || mutate == nil || actorID <= 0 {
 		return mutationResult{}, ErrRealtimeUnavailable
 	}
@@ -1307,15 +1417,7 @@ func (s *Service) runMutation(ctx context.Context, actorID int64, response mutat
 				unlock()
 				return nil, err
 			}
-			var releaseRelay func()
-			if s.connections != nil {
-				// Access-loss projection may revoke any currently active voice
-				// authority. Establish all source gates before Reserve takes the
-				// StatePublication lock so publication never waits on relay state.
-				releaseRelay = s.connections.AcquireCurrentVoiceRelayGates()
-			} else {
-				releaseRelay = func() {}
-			}
+			releaseRelay := s.acquireVoiceRelayGates(gateTarget)
 			return func() {
 				releaseRelay()
 				release()
@@ -1836,20 +1938,10 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 	completion, err := s.sequencer.SubmitControl(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
-			release, err := s.gate.Acquire(commandCtx)
-			if err != nil {
-				return nil, err
-			}
-			var releaseRelay func()
-			if s.connections != nil {
-				releaseRelay = s.connections.AcquireCurrentVoiceRelayGates()
-			} else {
-				releaseRelay = func() {}
-			}
-			return func() {
-				releaseRelay()
-				release()
-			}, nil
+			// ExpireTemporary only deletes empty temporary channels (zero active
+			// voice members), so it never revokes any voice authority or stalls
+			// unrelated voice channels' relay gates.
+			return s.gate.Acquire(commandCtx)
 		},
 		Execute: func(commandCtx context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			version, err := s.currentVersion()
@@ -1892,7 +1984,7 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			if _, err := s.executionReserveAllUsers(execution, candidate, events); err != nil {
+			if _, err := s.executionReserve(execution, candidate, events, nil); err != nil {
 				return realtime.CommandOutput{}, err
 			}
 			if _, err := execution.Commit(tx); err != nil {
@@ -1915,10 +2007,11 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 	return nil
 }
 
-// executionReserveAllUsers reserves the candidate, canonical mutation events,
-// and every persisted user as a visibility-diff candidate before transaction
-// commit. Its caller is always inside one CommandExecution callback.
-func (s *Service) executionReserveAllUsers(execution *realtime.CommandExecution, candidate *realtime.StateCandidate, events []realtime.StateEventTemplate) (realtime.PublicationResult, error) {
+// executionReserve reserves the candidate, canonical mutation events, voice
+// access-loss revocations, and only the requested visibility-diff user IDs
+// before transaction commit. Its caller is always inside one CommandExecution
+// callback.
+func (s *Service) executionReserve(execution *realtime.CommandExecution, candidate *realtime.StateCandidate, events []realtime.StateEventTemplate, visibilityUserIDs []int64) (realtime.PublicationResult, error) {
 	voiceEvents, voiceCommit, err := s.PrepareVoiceAccessLoss(candidate)
 	if err != nil {
 		return realtime.PublicationResult{}, err
@@ -1947,16 +2040,54 @@ func (s *Service) executionReserveAllUsers(execution *realtime.CommandExecution,
 	orderedEvents := make([]realtime.StateEventTemplate, 0, len(voiceEvents)+len(events))
 	orderedEvents = append(orderedEvents, voiceEvents...)
 	orderedEvents = append(orderedEvents, events...)
-	userIDs := make([]int64, 0, len(candidate.Version().Users()))
-	for _, user := range candidate.Version().Users() {
-		userIDs = append(userIDs, user.ID)
-	}
 	return execution.Reserve(realtime.PublicationRequest{
 		Candidate:         candidate,
 		Events:            orderedEvents,
-		VisibilityUserIDs: userIDs,
+		VisibilityUserIDs: visibilityUserIDs,
 		CommitRuntime:     commitRuntime,
 	})
+}
+
+// allVersionUserIDs returns every persisted user ID from version for mutations
+// that can alter group/channel visibility for multiple principals.
+func allVersionUserIDs(version *realtime.StateVersion) []int64 {
+	if version == nil {
+		return nil
+	}
+	users := version.Users()
+	userIDs := make([]int64, 0, len(users))
+	for _, user := range users {
+		userIDs = append(userIDs, user.ID)
+	}
+	return userIDs
+}
+
+// accessPrincipalVisibilityUsers returns the minimal user set whose visibility
+// can change when adding or updating an ACL entry for principal.
+func accessPrincipalVisibilityUsers(principal AccessPrincipalInput, version *realtime.StateVersion) []int64 {
+	if principal.Type == "user" && principal.UserID != nil && *principal.UserID > 0 {
+		return []int64{*principal.UserID}
+	}
+	return allVersionUserIDs(version)
+}
+
+// accessEntryVisibilityUsers returns the minimal user set whose visibility can
+// change when deleting one existing ACL entry.
+func accessEntryVisibilityUsers(entry realtime.AccessEntry, version *realtime.StateVersion) []int64 {
+	if entry.UserID != nil && *entry.UserID > 0 {
+		return []int64{*entry.UserID}
+	}
+	return allVersionUserIDs(version)
+}
+
+// findAccessEntry locates an ACL entry by ID from a published access slice.
+func findAccessEntry(entries []realtime.AccessEntry, accessID int64) (realtime.AccessEntry, bool) {
+	for _, entry := range entries {
+		if entry.ID == accessID {
+			return entry, true
+		}
+	}
+	return realtime.AccessEntry{}, false
 }
 
 // groupCreatedEvents builds the canonical event payload from the candidate

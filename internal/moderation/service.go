@@ -941,13 +941,10 @@ func sameOptionalInt64(left, right *int64) bool {
 	return *left == *right
 }
 
-// reserveAllUsers records visibility transitions for every persisted user.
+// reserveAllUsers reserves one moderation publication. Mutes never change
+// group or channel visibility, so no per-user visibility diff is needed.
 func reserveAllUsers(execution *realtime.CommandExecution, candidate *realtime.StateCandidate, events []realtime.StateEventTemplate) (realtime.PublicationResult, error) {
-	userIDs := make([]int64, 0, len(candidate.Version().Users()))
-	for _, user := range candidate.Version().Users() {
-		userIDs = append(userIDs, user.ID)
-	}
-	return execution.Reserve(realtime.PublicationRequest{Candidate: candidate, Events: events, VisibilityUserIDs: userIDs})
+	return execution.Reserve(realtime.PublicationRequest{Candidate: candidate, Events: events})
 }
 
 // muteUpdatedEvents emits a management invalidation without leaking mute reason

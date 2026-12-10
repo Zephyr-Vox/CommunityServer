@@ -82,21 +82,38 @@ func (c VisibilityChange) Changed() bool {
 	return len(c.Granted) != 0 || len(c.Revoked) != 0
 }
 
-// Diff returns userID's gained and revoked scopes from before to after. Future
-// StatePublication code increments the user's visibility epoch exactly when the
-// returned change is non-empty.
+// Diff returns userID's gained and revoked scopes among groups and channels
+// that exist in both before and after. Brand-new and deleted resources are
+// conveyed by their own created/deleted state events rather than per-user
+// visibility transitions, so creating or deleting a public or temporary
+// channel never bumps every user's visibility epoch or floods the replay ring.
 func (r *VisibilityResolver) Diff(userID int64, before, after *StateVersion) VisibilityChange {
-	beforeSet := scopesToSet(r.VisibleScopeIDs(userID, before))
-	afterSet := scopesToSet(r.VisibleScopeIDs(userID, after))
+	if before == nil || after == nil || !r.knownUser(userID, before) || !r.knownUser(userID, after) {
+		return VisibilityChange{}
+	}
 	change := VisibilityChange{}
-	for scope := range afterSet {
-		if _, existed := beforeSet[scope]; !existed {
-			change.Granted = append(change.Granted, scope)
+	for groupID := range after.persistent.groups {
+		if _, existed := before.persistent.groups[groupID]; !existed {
+			continue
+		}
+		wasVisible := r.CanSeeGroup(userID, groupID, before)
+		nowVisible := r.CanSeeGroup(userID, groupID, after)
+		if !wasVisible && nowVisible {
+			change.Granted = append(change.Granted, Scope{Type: "group", ID: groupID})
+		} else if wasVisible && !nowVisible {
+			change.Revoked = append(change.Revoked, Scope{Type: "group", ID: groupID})
 		}
 	}
-	for scope := range beforeSet {
-		if _, remains := afterSet[scope]; !remains {
-			change.Revoked = append(change.Revoked, scope)
+	for channelID := range after.persistent.channels {
+		if _, existed := before.persistent.channels[channelID]; !existed {
+			continue
+		}
+		wasVisible := r.CanAccessChannel(userID, channelID, before)
+		nowVisible := r.CanAccessChannel(userID, channelID, after)
+		if !wasVisible && nowVisible {
+			change.Granted = append(change.Granted, Scope{Type: "channel", ID: channelID})
+		} else if wasVisible && !nowVisible {
+			change.Revoked = append(change.Revoked, Scope{Type: "channel", ID: channelID})
 		}
 	}
 	sort.Slice(change.Granted, func(i, j int) bool { return change.Granted[i].Key() < change.Granted[j].Key() })
@@ -176,7 +193,7 @@ func (r *VisibilityResolver) hasRoleAtChannel(userID int64, roleKey string, chan
 	return false
 }
 
-// scopesToSet converts a stable scope slice into a set for a visibility diff.
+// scopesToSet converts a stable scope slice into a set for scope filtering.
 func scopesToSet(scopes []Scope) map[Scope]struct{} {
 	set := make(map[Scope]struct{}, len(scopes))
 	for _, scope := range scopes {

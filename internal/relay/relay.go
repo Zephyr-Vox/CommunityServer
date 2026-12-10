@@ -385,19 +385,24 @@ func (r *Relay) process(frame Frame) {
 		return
 	}
 	release := r.cfg.Gate.AcquireVoiceRelayGate(frame.Source.UserID)
-	defer release()
 	current, ok = r.cfg.SourceResolver(frame.Source.UserID)
 	if !ok || current != frame.Source {
+		release()
 		r.droppedStaleAuthority.Add(1)
 		r.intervalDroppedStaleAuthority.Add(1)
 		return
 	}
 	if r.cfg.MuteResolver(frame.Source, frame.ChannelType) {
+		release()
 		r.droppedMuted.Add(1)
 		r.intervalDroppedMuted.Add(1)
 		return
 	}
 	members := r.cfg.MembershipResolver(frame.Source.ChannelID)
+	// Release the source gate once authority, mute, and immutable membership
+	// snapshot checks finish so up to MaxFanout AES-GCM encryptions and UDP
+	// WriteTo syscalls never block control-plane mutations or peer frames.
+	release()
 	if members.ChannelID != frame.Source.ChannelID || len(members.Members) == 0 {
 		r.droppedNoMembership.Add(1)
 		r.intervalDroppedNoMembership.Add(1)

@@ -442,6 +442,7 @@ func (s *Service) DeleteBinding(ctx context.Context, actorID, bindingID int64) (
 	// If the row is already gone under a durable HTTP retry, still enter
 	// runMutation so durable.Lookup can replay the original 204 outcome.
 	userIDs := []int64{actorID}
+	var voiceGateUserIDs []int64
 	binding, err := s.stores.Roles.GetBinding(ctx, bindingID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
@@ -452,8 +453,9 @@ func (s *Service) DeleteBinding(ctx context.Context, actorID, bindingID int64) (
 		}
 	} else {
 		userIDs = append(userIDs, binding.UserID)
+		voiceGateUserIDs = []int64{binding.UserID}
 	}
-	completion, err := s.runMutation(ctx, userIDs, func(any) (int, any, store.IdempotencyHeaders) {
+	completion, err := s.runMutationWithVoiceGate(ctx, userIDs, voiceGateUserIDs, func(any) (int, any, store.IdempotencyHeaders) {
 		return http.StatusNoContent, nil, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
 		version, err := s.currentState()
@@ -505,7 +507,7 @@ func (s *Service) DeleteBinding(ctx context.Context, actorID, bindingID int64) (
 // TransferOwner transfers the unique owner role after the principal mutation
 // barrier covers both users. The store performs the atomic server-binding swap.
 func (s *Service) TransferOwner(ctx context.Context, currentUserID, targetUserID int64) (StateCommand, error) {
-	completion, err := s.runMutation(ctx, []int64{currentUserID, targetUserID}, func(any) (int, any, store.IdempotencyHeaders) {
+	completion, err := s.runMutationWithVoiceGate(ctx, []int64{currentUserID, targetUserID}, []int64{currentUserID}, func(any) (int, any, store.IdempotencyHeaders) {
 		return http.StatusOK, ownerTransferResponse{PreviousOwnerID: currentUserID, NewOwnerID: targetUserID}, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
 		version, err := s.currentState()

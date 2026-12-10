@@ -331,15 +331,13 @@ func (r *StateMutationRuntime) Run(ctx context.Context, userIDs []int64, mutate 
 				return realtime.CommandOutput{}, err
 			}
 			events := append(preparationEvents, accountEvents...)
-			visibilityUserIDs := make([]int64, 0, len(candidate.Version().Users()))
-			for _, user := range candidate.Version().Users() {
-				visibilityUserIDs = append(visibilityUserIDs, user.ID)
-			}
-			visibilityUserIDs = append(visibilityUserIDs, userIDs...)
+			// Account mutations cannot alter another user's group/channel ACL
+			// visibility; only pass userIDs touched by this command (for example
+			// first-owner activation) rather than scanning every user in the DB.
 			reserved, err := execution.Reserve(realtime.PublicationRequest{
 				Candidate:         candidate,
 				Events:            events,
-				VisibilityUserIDs: visibilityUserIDs,
+				VisibilityUserIDs: userIDs,
 			})
 			if err != nil {
 				return realtime.CommandOutput{}, err
