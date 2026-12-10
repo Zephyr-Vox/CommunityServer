@@ -3,9 +3,11 @@ package protocol
 import (
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"math"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -24,6 +26,17 @@ const (
 	// case a dead session is reclaimed after SessionTTL + PurgeInterval
 	// (120s with these values).
 	PurgeInterval = 30 * time.Second
+
+	// pathAmplificationFactor bounds bytes transmitted to an unvalidated UDP
+	// candidate address to 3x the bytes received from that address, preventing
+	// UDP reflection amplification (RFC 9000 §8.1).
+	pathAmplificationFactor = 3
+	// pathChallengeCooldown bounds re-transmission of PATH_CHALLENGE to the
+	// same unvalidated candidate address while waiting for PATH_RESPONSE.
+	pathChallengeCooldown = 200 * time.Millisecond
+	// pathRTTProbeInterval bounds how often a validated session emits a
+	// heartbeat-triggered PATH_CHALLENGE to refresh voice.stats RTT telemetry.
+	pathRTTProbeInterval = 5 * time.Second
 )
 
 var (
@@ -188,21 +201,29 @@ func (p *PreparedSession) Info() SessionInfo {
 // every critical section short and never performs encryption, packet
 // assembly, WriteTo or callbacks while holding it.
 type Session struct {
-	ID        [16]byte
-	UserID    int64
-	DeviceID  string
-	CreatedAt int64 // Unix milliseconds
-	ExpiresAt int64 // last valid packet time + SessionTTL, sliding
-	encrypted bool
-	c2sAEAD   cipher.AEAD
-	s2cAEAD   cipher.AEAD
-	rxBudget  *TokenBucket
-	remote    *net.UDPAddr
-	rxReplay  *ReplayWindow
-	sendSeq   uint64
-	active    bool
-	mu        sync.Mutex
-	sendMu    sync.Mutex
+	ID                 [16]byte
+	UserID             int64
+	DeviceID           string
+	CreatedAt          int64 // Unix milliseconds
+	ExpiresAt          int64 // last valid packet time + SessionTTL, sliding
+	encrypted          bool
+	c2sAEAD            cipher.AEAD
+	s2cAEAD            cipher.AEAD
+	rxBudget           *TokenBucket
+	remote             *net.UDPAddr
+	pendingRemote      *net.UDPAddr
+	pendingToken       [PathTokenSize]byte
+	pendingHasToken    bool
+	pendingSentAt      time.Time
+	pendingLastProbeAt time.Time
+	pendingRxBytes     int64
+	pendingTxBytes     int64
+	lastRTTProbeAt     time.Time
+	rxReplay           *ReplayWindow
+	sendSeq            uint64
+	active             bool
+	mu                 sync.Mutex
+	sendMu             sync.Mutex
 }
 
 // expiryBarrier retains the send ordering barrier after natural expiry removes
@@ -954,32 +975,159 @@ const (
 	receiveDroppedInactive
 )
 
+// pathChallengePlan describes one s2c PATH_CHALLENGE datagram to transmit
+// outside Session.mu after acceptPacket validates an inbound packet.
+type pathChallengePlan struct {
+	remote    *net.UDPAddr
+	token     [PathTokenSize]byte
+	encrypted bool
+	s2cAEAD   cipher.AEAD
+}
+
 // acceptPacket atomically validates liveness, replay and authenticated rate
-// budget before advancing the replay window or learning a remote address.
-func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr) receiveDecision {
+// budget before advancing the replay window or driving return-routability path
+// validation. Newly observed or migrated UDP addresses never receive unbounded
+// media fanout until they echo the random PathTokenSize challenge nonce in a
+// PATH_RESPONSE frame; total outbound bytes to an unvalidated candidate are
+// bounded by pathAmplificationFactor (3x) of bytes received from that address.
+func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, datagramBytes int, isPathResponse, isHeartbeat bool, responsePayload []byte) (receiveDecision, *pathChallengePlan, time.Duration, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.active {
-		return receiveDroppedInactive
+		return receiveDroppedInactive, nil, 0, false
 	}
 	if !s.rxReplay.WouldAccept(seq) {
-		return receiveDroppedReplay
+		return receiveDroppedReplay, nil, 0, false
 	}
 	if !s.rxBudget.TakeAt(now) {
-		return receiveDroppedRateLimit
+		return receiveDroppedRateLimit, nil, 0, false
 	}
 	accepted, advanced := s.rxReplay.Accept(seq)
 	if !accepted {
 		panic("protocol: replay window changed while session lock held")
 	}
 	s.touchLocked(now.UnixMilli())
-	// remote follows only high-water advancement: a late in-window packet
-	// from an old NAT mapping must never roll the address back.
-	if advanced && remote != nil {
-		s.remote = cloneUDPAddr(remote)
+
+	if remote == nil {
+		return receiveAccepted, nil, 0, false
 	}
-	return receiveAccepted
+
+	if isPathResponse {
+		if s.pendingHasToken && s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) && len(responsePayload) == PathTokenSize && subtle.ConstantTimeCompare(responsePayload, s.pendingToken[:]) == 1 {
+			rtt := now.Sub(s.pendingSentAt)
+			if rtt < 0 {
+				rtt = 0
+			}
+			s.remote = cloneUDPAddr(remote)
+			s.pendingRemote = nil
+			s.pendingHasToken = false
+			s.pendingRxBytes = 0
+			s.pendingTxBytes = 0
+			s.pendingLastProbeAt = time.Time{}
+			s.lastRTTProbeAt = now
+			return receiveAccepted, nil, rtt, true
+		}
+		return receiveAccepted, nil, 0, false
+	}
+
+	// Already validated path: keep media flowing uninterrupted and optionally
+	// piggyback a periodic RTT probe on heartbeats.
+	if s.remote != nil && sameUDPAddr(s.remote, remote) {
+		if isHeartbeat && !s.pendingHasToken && (s.lastRTTProbeAt.IsZero() || now.Sub(s.lastRTTProbeAt) >= pathRTTProbeInterval) {
+			var token [PathTokenSize]byte
+			if _, err := rand.Read(token[:]); err == nil {
+				s.pendingRemote = cloneUDPAddr(s.remote)
+				s.pendingToken = token
+				s.pendingHasToken = true
+				s.pendingSentAt = now
+				s.pendingLastProbeAt = now
+				s.pendingRxBytes = int64(datagramBytes)
+				s.pendingTxBytes = int64(MinPacketSize(s.encrypted) + PathTokenSize)
+				s.lastRTTProbeAt = now
+				return receiveAccepted, &pathChallengePlan{
+					remote:    cloneUDPAddr(s.remote),
+					token:     token,
+					encrypted: s.encrypted,
+					s2cAEAD:   s.s2cAEAD,
+				}, 0, false
+			}
+		}
+		return receiveAccepted, nil, 0, false
+	}
+
+	// Migration only follows high-water advancement once a path is validated so
+	// late in-window packets from an old NAT mapping never trigger rollback.
+	if s.remote != nil && !advanced {
+		return receiveAccepted, nil, 0, false
+	}
+
+	if s.pendingRemote == nil || !sameUDPAddr(s.pendingRemote, remote) {
+		var token [PathTokenSize]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return receiveAccepted, nil, 0, false
+		}
+		s.pendingRemote = cloneUDPAddr(remote)
+		s.pendingToken = token
+		s.pendingHasToken = true
+		s.pendingRxBytes = int64(datagramBytes)
+		s.pendingTxBytes = 0
+		s.pendingSentAt = now
+		s.pendingLastProbeAt = time.Time{}
+	} else {
+		s.pendingRxBytes += int64(datagramBytes)
+	}
+
+	challengeSize := int64(MinPacketSize(s.encrypted) + PathTokenSize)
+	if (s.pendingLastProbeAt.IsZero() || now.Sub(s.pendingLastProbeAt) >= pathChallengeCooldown) && s.pendingTxBytes+challengeSize <= s.pendingRxBytes*pathAmplificationFactor {
+		s.pendingTxBytes += challengeSize
+		s.pendingLastProbeAt = now
+		s.pendingSentAt = now
+		return receiveAccepted, &pathChallengePlan{
+			remote:    cloneUDPAddr(s.pendingRemote),
+			token:     s.pendingToken,
+			encrypted: s.encrypted,
+			s2cAEAD:   s.s2cAEAD,
+		}, 0, false
+	}
+	return receiveAccepted, nil, 0, false
+}
+
+// reserveControlSendSeq allocates the next s2c sequence for a control frame
+// (such as PATH_CHALLENGE) directed to an explicit address without requiring
+// s.remote to be validated yet.
+func (s *Session) reserveControlSendSeq() (seq uint64, encrypted bool, s2cAEAD cipher.AEAD, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.active {
+		return 0, false, nil, ErrSessionNotFound
+	}
+	if s.sendSeq == math.MaxUint64 {
+		return 0, false, nil, ErrSequenceExhausted
+	}
+	if s.encrypted && s.s2cAEAD == nil {
+		return 0, false, nil, ErrNoKey
+	}
+	s.sendSeq++
+	return s.sendSeq, s.encrypted, s.s2cAEAD, nil
+}
+
+// sameUDPAddr compares two UDP addresses after unmapping IPv4-mapped IPv6
+// addresses so loopback/dual-stack representations match consistently.
+func sameUDPAddr(a, b *net.UDPAddr) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Port != b.Port || a.Zone != b.Zone {
+		return false
+	}
+	addrA, okA := netip.AddrFromSlice(a.IP)
+	addrB, okB := netip.AddrFromSlice(b.IP)
+	if !okA || !okB {
+		return false
+	}
+	return addrA.Unmap() == addrB.Unmap()
 }
 
 // reserveSendSeq allocates the next s2c sequence inside Session.mu, then

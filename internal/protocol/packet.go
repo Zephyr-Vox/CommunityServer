@@ -46,10 +46,21 @@ const (
 	MaxPayloadPlaintext = MaxPacketSize - HeaderSize - ChannelHeaderSize           // 1158
 
 	// HeartbeatChannelType is fixed by the protocol: type 0 is the heartbeat
-	// / NAT keepalive channel and must never be registered as a business
-	// stream. 1..255 are caller-registered stream types; the protocol package
-	// deliberately defines no application stream constants.
+	// / NAT keepalive / path-validation control channel and must never be
+	// registered as a business stream. 1..255 are caller-registered stream
+	// types; the protocol package deliberately defines no application stream
+	// constants.
 	HeartbeatChannelType uint8 = 0
+
+	// PathChallengeFlag marks an s2c type-0 control frame carrying a random
+	// PathTokenSize nonce that proves return-routability before the server
+	// directs media fanout to a newly observed UDP address.
+	PathChallengeFlag uint8 = 1
+	// PathResponseFlag marks a c2s type-0 control frame echoing the server's
+	// PathTokenSize challenge nonce from the challenged UDP address.
+	PathResponseFlag uint8 = 2
+	// PathTokenSize is the fixed byte length of one path-validation nonce.
+	PathTokenSize = 16
 )
 
 // MaxPayload returns the maximum audio payload size for one datagram in the

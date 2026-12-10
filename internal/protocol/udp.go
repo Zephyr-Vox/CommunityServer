@@ -55,17 +55,21 @@ const (
 	StatsSendError
 	StatsRevocationSent
 	StatsRevocationError
+	StatsPathChallengeSent
+	StatsPathValidated
 )
 
 // StatsSample is one transport observability sample. The handler runs on the
 // UDP read loop for received packets and must be non-blocking and allocation
 // free if possible; metrics layers aggregate these samples.
 type StatsSample struct {
-	Kind        StatsKind
-	SessionID   [16]byte
-	UserID      int64
-	ChannelType uint8
-	Bytes       int
+	Kind         StatsKind
+	SessionID    [16]byte
+	UserID       int64
+	ChannelType  uint8
+	Bytes        int
+	TransportSeq uint64
+	RTT          time.Duration
 }
 
 // StatsHandler receives transport observability samples.
@@ -389,6 +393,44 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 	return nil
 }
 
+// sendPathChallenge transmits one type-0 PATH_CHALLENGE control datagram to a
+// candidate or validated peer address outside Session.mu while serializing s2c
+// sequence writes through sendMu.
+func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
+	if sess == nil || plan == nil || plan.remote == nil {
+		return
+	}
+	sess.sendMu.Lock()
+	seq, encrypted, aead, err := sess.reserveControlSendSeq()
+	if err != nil {
+		sess.sendMu.Unlock()
+		return
+	}
+	packet, err := buildPacket(sess.ID, seq, encrypted, aead, ChannelHeader{
+		ChannelType: HeartbeatChannelType,
+		Flags:       PathChallengeFlag,
+	}, plan.token[:])
+	if err != nil {
+		sess.sendMu.Unlock()
+		return
+	}
+	pc := s.packetConn()
+	if pc == nil {
+		sess.sendMu.Unlock()
+		return
+	}
+	_, writeErr := pc.WriteTo(packet, plan.remote)
+	sess.sendMu.Unlock()
+	if writeErr == nil {
+		s.reportStats(StatsSample{
+			Kind:      StatsPathChallengeSent,
+			SessionID: sess.ID,
+			UserID:    sess.UserID,
+			Bytes:     len(packet),
+		})
+	}
+}
+
 // sendRevoked sends one best-effort type 0 revocation notification using the
 // deleted session's snapshot. There is no retry and no logging on failure:
 // UDP may drop it anyway, and clients treat it only as UX, never as a
@@ -614,7 +656,10 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		return
 	}
 
-	switch sess.acceptPacket(seq, now, udpAddr) {
+	isPathResponse := ch.ChannelType == HeartbeatChannelType && ch.Flags == PathResponseFlag
+	isHeartbeat := ch.ChannelType == HeartbeatChannelType && ch.Flags == 0
+	decision, challenge, rtt, validated := sess.acceptPacket(seq, now, udpAddr, len(p), isPathResponse, isHeartbeat, payload)
+	switch decision {
 	case receiveDroppedReplay:
 		s.reportStats(StatsSample{
 			Kind:        StatsDroppedReplay,
@@ -633,12 +678,37 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		// silent rather than producing a second drop classification.
 		return
 	}
-	if ch.ChannelType == HeartbeatChannelType {
+	if challenge != nil {
+		s.sendPathChallenge(sess, challenge)
+	}
+	if isPathResponse {
+		if validated {
+			s.reportStats(StatsSample{
+				Kind:         StatsPathValidated,
+				SessionID:    sessionID,
+				UserID:       sess.UserID,
+				Bytes:        len(p),
+				TransportSeq: seq,
+				RTT:          rtt,
+			})
+		} else {
+			s.reportStats(StatsSample{
+				Kind:         StatsHeartbeatReceived,
+				SessionID:    sessionID,
+				UserID:       sess.UserID,
+				Bytes:        len(p),
+				TransportSeq: seq,
+			})
+		}
+		return
+	}
+	if isHeartbeat {
 		s.reportStats(StatsSample{
-			Kind:      StatsHeartbeatReceived,
-			SessionID: sessionID,
-			UserID:    sess.UserID,
-			Bytes:     len(p),
+			Kind:         StatsHeartbeatReceived,
+			SessionID:    sessionID,
+			UserID:       sess.UserID,
+			Bytes:        len(p),
+			TransportSeq: seq,
 		})
 		return
 	}
@@ -657,33 +727,36 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		})
 	}
 	s.reportStats(StatsSample{
-		Kind:        StatsFrameDelivered,
-		SessionID:   sessionID,
-		UserID:      sess.UserID,
-		ChannelType: ch.ChannelType,
-		Bytes:       len(p),
+		Kind:         StatsFrameDelivered,
+		SessionID:    sessionID,
+		UserID:       sess.UserID,
+		ChannelType:  ch.ChannelType,
+		Bytes:        len(p),
+		TransportSeq: seq,
 	})
 }
 
 // validInboundChannel enforces the c2s half of the legal-value table before
-// replay/TTL/remote updates. Invalid packets never extend TTL and never move
-// the learned remote address.
+// replay/TTL/path updates. Invalid packets never extend TTL and never drive
+// path validation.
 //
-//   - type 0: channel_seq/flags/speaker_id all 0 and payload empty
-//     (heartbeat; a non-empty type 0 is dropped)
-//   - type 1..255: flags 0, speaker_id 0, type registered
-//
-// Channel flags are dropped unconditionally in v1 even when the registry
-// declares Fragmentable: fragment parsing is a future batch and v1 must never
-// let an undefined structure through.
+//   - type 0, flags 0: channel_seq/speaker_id 0 and empty payload (heartbeat)
+//   - type 0, flags PathResponseFlag: channel_seq/speaker_id 0 and PathTokenSize payload
+//   - type 1..255: flags 0, speaker_id 0, type registered, non-empty bounded payload
 func (s *UDPServer) validInboundChannel(ch ChannelHeader, payload []byte, encrypted bool) bool {
-	if ch.Flags != 0 {
+	if ch.ChannelType == HeartbeatChannelType {
+		if ch.ChannelSeq != 0 || ch.SpeakerID != 0 {
+			return false
+		}
+		if ch.Flags == 0 {
+			return len(payload) == 0
+		}
+		if ch.Flags == PathResponseFlag {
+			return len(payload) == PathTokenSize
+		}
 		return false
 	}
-	if ch.ChannelType == HeartbeatChannelType {
-		return ch.ChannelSeq == 0 && ch.SpeakerID == 0 && len(payload) == 0
-	}
-	if ch.SpeakerID != 0 {
+	if ch.Flags != 0 || ch.SpeakerID != 0 {
 		return false
 	}
 	if !s.registry.Registered(ch.ChannelType) {

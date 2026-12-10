@@ -105,6 +105,10 @@ type Config struct {
 	GlobalPacketsPerSec  int
 	SessionPacketsPerSec int
 	Now                  func() time.Time
+	// OnSessionDrop is an optional non-blocking callback invoked when a
+	// validated media frame is dropped due to relay overload or soft rate
+	// limiting, feeding session-scoped voice.stats diagnostics.
+	OnSessionDrop func(sessionID [16]byte, userID int64)
 }
 
 // Relay is the asynchronous media fanout engine. Handle runs on the UDP read
@@ -193,12 +197,18 @@ func (r *Relay) Handle(frame protocol.InboundFrame) {
 	if !r.soft.allow(frame.SessionID, r.cfg.Now()) {
 		r.droppedSoftLimit.Add(1)
 		r.intervalDroppedSoftLimit.Add(1)
+		if r.cfg.OnSessionDrop != nil {
+			r.cfg.OnSessionDrop(frame.SessionID, frame.UserID)
+		}
 		return
 	}
 	shard := ShardFor(source.UserID, frame.ChannelType)
 	if !r.queue.Enqueue(shard, Frame{Source: source, ChannelType: frame.ChannelType, ChannelSeq: frame.ChannelSeq, TransportSeq: frame.TransportSeq, Payload: frame.Payload}) {
 		r.droppedOverload.Add(1)
 		r.intervalDroppedOverload.Add(1)
+		if r.cfg.OnSessionDrop != nil {
+			r.cfg.OnSessionDrop(frame.SessionID, frame.UserID)
+		}
 		return
 	}
 	r.enqueued.Add(1)

@@ -21,6 +21,11 @@ func newApplicationRelay(app *App) (*relay.Relay, error) {
 		GlobalPacketsPerSec:  app.voice.globalPacketsPerSec,
 		SessionPacketsPerSec: app.voice.sessionPacketsPerSec,
 		Now:                  time.Now,
+		OnSessionDrop: func(sessionID [16]byte, userID int64) {
+			if app.voice.diagnostics != nil {
+				app.voice.diagnostics.observeRelayDrop(sessionID, userID)
+			}
+		},
 		SourceResolver: func(userID int64) (relay.Source, bool) {
 			authority, ok := app.connections.VoiceAuthority(userID)
 			if !ok || !authority.Valid() {

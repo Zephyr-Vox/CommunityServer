@@ -434,7 +434,8 @@ func openVoiceClient(t *testing.T, run *liveRun) *net.UDPConn {
 	return conn
 }
 
-// sendVoiceHeartbeat teaches the server the peer address before a relay send.
+// sendVoiceHeartbeat completes the initial UDP heartbeat + PATH_CHALLENGE /
+// PATH_RESPONSE handshake so the server validates the peer address before relay.
 func sendVoiceHeartbeat(t *testing.T, conn *net.UDPConn, session liveVoiceSession) {
 	t.Helper()
 	packet, err := protocol.EncodePacket(session.id, 1, session.encrypted, nil, protocol.ChannelHeader{}, nil)
@@ -442,6 +443,28 @@ func sendVoiceHeartbeat(t *testing.T, conn *net.UDPConn, session liveVoiceSessio
 		t.Fatal(err)
 	}
 	if _, err := conn.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, protocol.MaxPacketSize+1)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read PATH_CHALLENGE: %v", err)
+	}
+	gotID, _, ch, token, ok := protocol.DecodePacket(buf[:n], session.encrypted, nil)
+	if !ok || gotID != session.id || ch.ChannelType != protocol.HeartbeatChannelType || ch.Flags != protocol.PathChallengeFlag || len(token) != protocol.PathTokenSize {
+		t.Fatalf("unexpected PATH_CHALLENGE: ok=%v ch=%+v len=%d", ok, ch, len(token))
+	}
+	response, err := protocol.EncodePacket(session.id, 2, session.encrypted, nil, protocol.ChannelHeader{
+		ChannelType: protocol.HeartbeatChannelType,
+		Flags:       protocol.PathResponseFlag,
+	}, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(response); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -554,8 +577,8 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	defer memberUDP.Close()
 	sendVoiceHeartbeat(t, ownerUDP, ownerSession)
 	sendVoiceHeartbeat(t, memberUDP, memberSession)
-	ownerNextSeq := uint64(2)
-	memberNextSeq := uint64(2)
+	ownerNextSeq := uint64(3)
+	memberNextSeq := uint64(3)
 	waitForRelayedAudio(t, ownerUDP, memberUDP, ownerSession, memberSession, owner.id, []byte("owner-audio"), &ownerNextSeq)
 	drainUDP(t, memberUDP)
 

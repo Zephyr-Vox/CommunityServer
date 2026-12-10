@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -13,11 +14,15 @@ const (
 	voiceStatsWindow      = 10 * time.Second
 	voiceStatsMaxSessions = 4096
 	voiceStatsBucketCount = 10
+	// voiceStatsTalkspurtGap bounds inter-arrival jitter calculation to frames
+	// within the same active talkspurt so silence pauses do not inflate jitter.
+	voiceStatsTalkspurtGap = 250 * time.Millisecond
 )
 
 // voiceDiagnostics keeps a bounded ten-second sample window per active UDP
-// session. It intentionally stores counters and timestamps only, never media
-// payloads or user labels.
+// session. It tracks sequence-gap network loss, relay overload/soft-limit
+// drops, active-duration bitrate, uplink packet delay variation (jitter), and
+// path-validation RTT without retaining media payloads or user labels.
 type voiceDiagnostics struct {
 	mu       sync.Mutex
 	sessions map[[16]byte]*voiceDiagnosticWindow
@@ -76,13 +81,21 @@ func (v *voiceRuntime) runVoiceStats(ctx context.Context) error {
 }
 
 type voiceDiagnosticWindow struct {
-	buckets [voiceStatsBucketCount]voiceDiagnosticBucket
+	buckets          [voiceStatsBucketCount]voiceDiagnosticBucket
+	firstSeen        time.Time
+	seqInitialized   bool
+	lastMaxSeq       uint64
+	lastMediaAt      time.Time
+	lastInterArrival time.Duration
+	jitterMS         float64
+	rtt              time.Duration
 }
 
 type voiceDiagnosticBucket struct {
 	start           time.Time
 	packetsReceived uint64
-	packetsDropped  uint64
+	packetsExpected uint64
+	relayDropped    uint64
 	bytes           uint64
 }
 
@@ -93,25 +106,21 @@ func newVoiceDiagnostics() *voiceDiagnostics {
 
 // observe records one authenticated c2s session-scoped protocol sample and
 // returns immediately for unauthenticated samples, outbound send telemetry,
-// lock contention, or a full diagnostics table. Diagnostics are best-effort
-// telemetry and must never make the UDP read loop or fanout workers contend on
-// the diagnostics mutex.
+// lock contention, or a full diagnostics table. Sequence-gap tracking computes
+// true uplink network + UDP-stage loss while out-of-order arrivals within the
+// window automatically cancel prior gap counts.
 func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
 	if d == nil || sample.SessionID == [16]byte{} || sample.UserID <= 0 {
 		return
 	}
-	var delivered bool
 	switch sample.Kind {
-	case protocol.StatsFrameDelivered:
-		delivered = true
-	case protocol.StatsDroppedChannel,
-		protocol.StatsDroppedReplay,
-		protocol.StatsDroppedSessionRateLimit:
+	case protocol.StatsFrameDelivered,
+		protocol.StatsHeartbeatReceived,
+		protocol.StatsPathValidated:
 	default:
-		// Filter out unauthenticated drops (AEAD/ingress/unknown) and outbound
-		// send/control samples before reading the clock or trying d.mu so
-		// spoofed packets cannot fabricate loss and fanout workers never
-		// contend on d.mu or pin idle listener windows.
+		// Ignore unauthenticated drops, pre-accept drops (already captured by
+		// TransportSeq gaps once a subsequent packet arrives), and outbound
+		// fanout samples before touching the clock or d.mu.
 		return
 	}
 	now := time.Now()
@@ -119,34 +128,102 @@ func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
 		return
 	}
 	defer d.mu.Unlock()
-	window := d.sessions[sample.SessionID]
+	window := d.getOrCreateLocked(sample.SessionID, now)
 	if window == nil {
-		if len(d.sessions) >= voiceStatsMaxSessions {
-			d.pruneLocked(now)
-			if len(d.sessions) >= voiceStatsMaxSessions {
-				return
+		return
+	}
+	bucket := window.bucketFor(now)
+	if sample.TransportSeq > 0 {
+		bucket.packetsReceived++
+		if !window.seqInitialized {
+			window.seqInitialized = true
+			window.lastMaxSeq = sample.TransportSeq
+			bucket.packetsExpected++
+		} else if sample.TransportSeq > window.lastMaxSeq {
+			bucket.packetsExpected += sample.TransportSeq - window.lastMaxSeq
+			window.lastMaxSeq = sample.TransportSeq
+		}
+	}
+	switch sample.Kind {
+	case protocol.StatsFrameDelivered:
+		if sample.Bytes > 0 {
+			bucket.bytes += uint64(sample.Bytes)
+		}
+		if !window.lastMediaAt.IsZero() {
+			delta := now.Sub(window.lastMediaAt)
+			if delta > 0 && delta < voiceStatsTalkspurtGap {
+				if window.lastInterArrival > 0 {
+					variationMS := math.Abs(float64(delta-window.lastInterArrival)) / float64(time.Millisecond)
+					window.jitterMS += (variationMS - window.jitterMS) / 16.0
+				}
+				window.lastInterArrival = delta
+			} else {
+				window.lastInterArrival = 0
 			}
 		}
-		window = &voiceDiagnosticWindow{}
-		d.sessions[sample.SessionID] = window
+		window.lastMediaAt = now
+	case protocol.StatsPathValidated:
+		if sample.RTT > 0 {
+			if window.rtt == 0 {
+				window.rtt = sample.RTT
+			} else {
+				window.rtt = (window.rtt*3 + sample.RTT) / 4
+			}
+		}
 	}
+}
+
+// observeRelayDrop records one validated c2s media frame that passed UDP
+// acceptance (and was therefore counted as received) but was subsequently
+// dropped by relay queue overload or soft-limit admission.
+func (d *voiceDiagnostics) observeRelayDrop(sessionID [16]byte, userID int64) {
+	if d == nil || sessionID == [16]byte{} || userID <= 0 {
+		return
+	}
+	now := time.Now()
+	if !d.mu.TryLock() {
+		return
+	}
+	defer d.mu.Unlock()
+	window := d.getOrCreateLocked(sessionID, now)
+	if window == nil {
+		return
+	}
+	bucket := window.bucketFor(now)
+	bucket.relayDropped++
+}
+
+// getOrCreateLocked returns the session window while d.mu is held, pruning
+// expired entries before refusing admission at voiceStatsMaxSessions.
+func (d *voiceDiagnostics) getOrCreateLocked(sessionID [16]byte, now time.Time) *voiceDiagnosticWindow {
+	window := d.sessions[sessionID]
+	if window != nil {
+		return window
+	}
+	if len(d.sessions) >= voiceStatsMaxSessions {
+		d.pruneLocked(now)
+		if len(d.sessions) >= voiceStatsMaxSessions {
+			return nil
+		}
+	}
+	window = &voiceDiagnosticWindow{firstSeen: now}
+	d.sessions[sessionID] = window
+	return window
+}
+
+// bucketFor returns the active one-second ring slot for now, resetting it when
+// time advances into a new second.
+func (w *voiceDiagnosticWindow) bucketFor(now time.Time) *voiceDiagnosticBucket {
 	bucketStart := now.Truncate(time.Second)
 	index := int(bucketStart.Unix() % voiceStatsBucketCount)
 	if index < 0 {
 		index += voiceStatsBucketCount
 	}
-	bucket := &window.buckets[index]
+	bucket := &w.buckets[index]
 	if bucket.start != bucketStart {
 		*bucket = voiceDiagnosticBucket{start: bucketStart}
 	}
-	if delivered {
-		bucket.packetsReceived++
-		if sample.Bytes > 0 {
-			bucket.bytes += uint64(sample.Bytes)
-		}
-	} else {
-		bucket.packetsDropped++
-	}
+	return bucket
 }
 
 // snapshot calculates latest-only voice diagnostics for one session.
@@ -160,22 +237,48 @@ func (d *voiceDiagnostics) snapshot(sessionID [16]byte, now time.Time, congestio
 	if window == nil {
 		return realtime.VoiceStatsData{CongestionLevel: congestion}
 	}
-	var received, dropped, bytes uint64
+	var received, expected, relayDropped, bytes uint64
 	cutoff := now.Add(-voiceStatsWindow)
 	for _, bucket := range window.buckets {
 		if bucket.start.IsZero() || bucket.start.Before(cutoff) || bucket.start.After(now.Add(time.Second)) {
 			continue
 		}
 		received += bucket.packetsReceived
-		dropped += bucket.packetsDropped
+		expected += bucket.packetsExpected
+		relayDropped += bucket.relayDropped
 		bytes += bucket.bytes
 	}
-	data := realtime.VoiceStatsData{PacketsReceived: received, PacketsDropped: dropped, CongestionLevel: congestion}
-	if total := received + dropped; total != 0 {
-		data.PacketLossPct = float64(dropped) * 100 / float64(total)
+	var networkLost uint64
+	if expected > received {
+		networkLost = expected - received
+	}
+	dropped := networkLost + relayDropped
+	total := expected
+	if received > total {
+		total = received
+	}
+	data := realtime.VoiceStatsData{
+		PacketsReceived: received,
+		PacketsDropped:  dropped,
+		JitterMS:        int64(math.Round(window.jitterMS)),
+		LatencyMS:       window.rtt.Milliseconds(),
+		CongestionLevel: congestion,
+	}
+	if total != 0 {
+		loss := float64(dropped) * 100 / float64(total)
+		if loss > 100 {
+			loss = 100
+		}
+		data.PacketLossPct = loss
 	}
 	if bytes != 0 {
-		data.BitrateBPS = bytes * 8 / uint64(voiceStatsWindow/time.Second)
+		elapsed := now.Sub(window.firstSeen)
+		if elapsed < time.Second {
+			elapsed = time.Second
+		} else if elapsed > voiceStatsWindow {
+			elapsed = voiceStatsWindow
+		}
+		data.BitrateBPS = uint64(float64(bytes*8) / elapsed.Seconds())
 	}
 	return data
 }

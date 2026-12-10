@@ -73,6 +73,9 @@ func (c *blockingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if block {
 		<-c.release
 	}
+	if c.PacketConn != nil {
+		return c.PacketConn.WriteTo(p, addr)
+	}
 	return len(p), nil
 }
 
@@ -238,11 +241,43 @@ func (e *udpEnv) readClient(timeout time.Duration) (protocol.ChannelHeader, uint
 	return ch, seq, payload
 }
 
-// waitRemote blocks until the server has learned the client's UDP address. It
-// polls with Send; Send reserves a sequence per attempt by design, so callers
-// must not assert an exact subsequent SendSeq.
+// completePathValidation reads the server's PATH_CHALLENGE and echoes it back
+// in a PATH_RESPONSE packet on responseSeq so the peer becomes validated for
+// downlink Send traffic.
+func validateUDPPath(t *testing.T, client *net.UDPConn, sessionID [16]byte, encrypted bool, c2s, s2c []byte, responseSeq uint64) {
+	t.Helper()
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, protocol.MaxPacketSize)
+	n, err := client.Read(buf)
+	if err != nil {
+		t.Fatalf("read PATH_CHALLENGE: %v", err)
+	}
+	_, _, ch, payload, ok := protocol.DecodePacket(buf[:n], encrypted, s2c)
+	if !ok || ch.ChannelType != protocol.HeartbeatChannelType || ch.Flags != protocol.PathChallengeFlag || len(payload) != protocol.PathTokenSize {
+		t.Fatalf("unexpected path challenge packet: ok=%v ch=%+v len=%d", ok, ch, len(payload))
+	}
+	resp, err := protocol.EncodePacket(sessionID, responseSeq, encrypted, c2s, protocol.ChannelHeader{
+		ChannelType: protocol.HeartbeatChannelType,
+		Flags:       protocol.PathResponseFlag,
+	}, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Write(resp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitRemote completes the PATH_CHALLENGE/PATH_RESPONSE handshake on responseSeq
+// and blocks until the server has promoted the client's UDP address.
 func (e *udpEnv) waitRemote(timeout time.Duration) {
 	e.t.Helper()
+	e.waitRemoteWithSeq(timeout, 2)
+}
+
+func (e *udpEnv) waitRemoteWithSeq(timeout time.Duration, responseSeq uint64) {
+	e.t.Helper()
+	validateUDPPath(e.t, e.client, e.info.ID, e.info.Encrypted, e.c2s, e.s2c, responseSeq)
 	deadline := time.Now().Add(timeout)
 	for {
 		err := e.srv.Send(e.info.ID, 1, 1, 0, nil)
@@ -265,12 +300,13 @@ func TestUDPEncryptedFrameAndSendRoundTrip(t *testing.T) {
 	if frame.UserID != 42 || frame.SessionID != e.info.ID || frame.ChannelType != 1 || frame.ChannelSeq != 11 || frame.TransportSeq != 1 || !bytes.Equal(frame.Payload, []byte("hello")) {
 		t.Fatalf("frame = %+v", frame)
 	}
+	e.waitRemoteWithSeq(2*time.Second, 2)
 
 	if err := e.srv.Send(e.info.ID, 2, 99, 0x4242, []byte("desktop")); err != nil {
 		t.Fatal(err)
 	}
 	ch, seq, payload := e.readClient(2 * time.Second)
-	if ch.ChannelType != 2 || ch.ChannelSeq != 0x4242 || ch.SpeakerID != 99 || seq != 1 || !bytes.Equal(payload, []byte("desktop")) {
+	if ch.ChannelType != 2 || ch.ChannelSeq != 0x4242 || ch.SpeakerID != 99 || seq == 0 || !bytes.Equal(payload, []byte("desktop")) {
 		t.Fatalf("s2c = ch %+v seq %d payload %q", ch, seq, payload)
 	}
 }
@@ -315,11 +351,12 @@ func TestUDPPlaintextFrameAndSend(t *testing.T) {
 	if frame.UserID != 42 || frame.ChannelType != 1 || frame.ChannelSeq != 5 || !bytes.Equal(frame.Payload, []byte("plain")) {
 		t.Fatalf("plaintext frame = %+v", frame)
 	}
+	e.waitRemoteWithSeq(2*time.Second, 2)
 	if err := e.srv.Send(e.info.ID, 1, 7, 9, []byte("back")); err != nil {
 		t.Fatal(err)
 	}
 	ch, seq, payload := e.readClient(2 * time.Second)
-	if ch.SpeakerID != 7 || ch.ChannelSeq != 9 || seq != 1 || !bytes.Equal(payload, []byte("back")) {
+	if ch.SpeakerID != 7 || ch.ChannelSeq != 9 || seq == 0 || !bytes.Equal(payload, []byte("back")) {
 		t.Fatalf("plaintext s2c = %+v %d %q", ch, seq, payload)
 	}
 }
@@ -327,18 +364,19 @@ func TestUDPPlaintextFrameAndSend(t *testing.T) {
 func TestUDPHeartbeatSemantics(t *testing.T) {
 	e := newUDPEnv(t, false)
 
-	// Valid empty heartbeat passes replay, learns remote, but never reaches
-	// onFrame.
+	// Valid empty heartbeat passes replay, triggers path validation, and never
+	// reaches onFrame.
 	e.sendC2S(1, protocol.ChannelHeader{}, nil)
 	e.expectNoFrame(150 * time.Millisecond)
+	e.waitRemoteWithSeq(2*time.Second, 2)
 	if err := e.srv.Send(e.info.ID, 1, 1, 0, []byte("after-heartbeat")); err != nil {
 		t.Fatalf("Send after heartbeat: %v", err)
 	}
 	_, _, _ = e.readClient(2 * time.Second)
 
-	// Duplicate and non-empty type 0 are both illegal.
+	// Duplicate and non-empty type 0 (flags=0) are both illegal.
 	e.sendC2S(1, protocol.ChannelHeader{}, nil)
-	e.sendC2S(2, protocol.ChannelHeader{}, []byte("non-empty"))
+	e.sendC2S(3, protocol.ChannelHeader{}, []byte("non-empty"))
 	e.expectNoFrame(150 * time.Millisecond)
 
 	// seq=0 is rejected with the outer-header checks. EncodePacket refuses
@@ -404,8 +442,10 @@ func TestUDPRemoteMigratesOnlyOnReplayAdvance(t *testing.T) {
 
 	e.sendC2S(1, protocol.ChannelHeader{ChannelType: 1}, []byte("from-1"))
 	e.waitFrame(2 * time.Second)
+	e.waitRemoteWithSeq(2*time.Second, 2)
 
-	// The second address advances the window and migrates remote.
+	// The second address advances the window and triggers path validation;
+	// until PATH_RESPONSE completes, Send stays on the old validated address.
 	packet, err := protocol.EncodePacket(e.info.ID, 5, false, nil, protocol.ChannelHeader{ChannelType: 1}, []byte("from-2"))
 	if err != nil {
 		t.Fatal(err)
@@ -414,13 +454,40 @@ func TestUDPRemoteMigratesOnlyOnReplayAdvance(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.waitFrame(2 * time.Second)
+	validateUDPPath(t, client2, e.info.ID, false, nil, nil, 6)
+
+	// Wait briefly until client2 is promoted as the validated remote.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if err := e.srv.Send(e.info.ID, 1, 77, 7, []byte("to-new")); err != nil {
+			t.Fatal(err)
+		}
+		_ = client2.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		buf := make([]byte, protocol.MaxPacketSize)
+		if n, readErr := client2.Read(buf); readErr == nil {
+			if _, _, ch, payload, ok := protocol.DecodePacket(buf[:n], false, nil); ok && ch.SpeakerID == 77 && bytes.Equal(payload, []byte("to-new")) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("new remote was not promoted after PATH_RESPONSE")
+		}
+	}
+	// Drain any pre-promotion packet sent to old client while waiting.
+	_ = e.client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	drainBuf := make([]byte, protocol.MaxPacketSize)
+	for {
+		if _, err := e.client.Read(drainBuf); err != nil {
+			break
+		}
+	}
 
 	// A late but previously-unseen in-window packet from the old address is
-	// accepted; it must NOT roll the learned remote back.
+	// accepted; it must NOT roll the learned remote back or trigger a challenge.
 	e.sendC2S(4, protocol.ChannelHeader{ChannelType: 1}, []byte("late"))
 	e.waitFrame(2 * time.Second)
 
-	if err := e.srv.Send(e.info.ID, 1, 77, 7, []byte("to-new")); err != nil {
+	if err := e.srv.Send(e.info.ID, 1, 77, 8, []byte("still-new")); err != nil {
 		t.Fatal(err)
 	}
 	_ = client2.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -429,7 +496,7 @@ func TestUDPRemoteMigratesOnlyOnReplayAdvance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new remote did not receive Send: %v", err)
 	}
-	if _, _, ch, payload, ok := protocol.DecodePacket(buf[:n], false, nil); !ok || ch.SpeakerID != 77 || !bytes.Equal(payload, []byte("to-new")) {
+	if _, _, ch, payload, ok := protocol.DecodePacket(buf[:n], false, nil); !ok || ch.SpeakerID != 77 || !bytes.Equal(payload, []byte("still-new")) {
 		t.Fatalf("new remote s2c = %+v %q", ch, payload)
 	}
 
@@ -1164,6 +1231,7 @@ func TestUDPReplacementWaitsForSendAndDeactivatesOldSession(t *testing.T) {
 	if _, err := client.Write(heartbeat); err != nil {
 		t.Fatal(err)
 	}
+	validateUDPPath(t, client, old.ID, false, nil, nil, 2)
 	deadline := time.Now().Add(time.Second)
 	for {
 		if err := srv.Send(old.ID, testMicChannelType, 7, 0, nil); err == nil {
@@ -1267,6 +1335,7 @@ func TestUDPExpiredInvalidateWaitsForSendWithoutRevocationHandler(t *testing.T) 
 	if _, err := client.Write(heartbeat); err != nil {
 		t.Fatal(err)
 	}
+	validateUDPPath(t, client, info.ID, false, nil, nil, 2)
 	deadline := time.Now().Add(time.Second)
 	for {
 		if err := srv.Send(info.ID, testMicChannelType, 7, 0, nil); err == nil {
@@ -1339,6 +1408,7 @@ func TestUDPActiveInvalidateWritesRevocationAfterAudio(t *testing.T) {
 	if _, err := client.Write(heartbeat); err != nil {
 		t.Fatal(err)
 	}
+	validateUDPPath(t, client, info.ID, false, nil, nil, 2)
 	deadline := time.Now().Add(time.Second)
 	for {
 		if err := srv.Send(info.ID, testMicChannelType, 7, 0, nil); err == nil {
@@ -1498,6 +1568,7 @@ func TestUDPExpiredReplacementWaitsForSendWithoutNotification(t *testing.T) {
 	if _, err := client.Write(heartbeat); err != nil {
 		t.Fatal(err)
 	}
+	validateUDPPath(t, client, old.ID, false, nil, nil, 2)
 	deadline := time.Now().Add(time.Second)
 	for {
 		if err := srv.Send(old.ID, testMicChannelType, 7, 0, nil); err == nil {
