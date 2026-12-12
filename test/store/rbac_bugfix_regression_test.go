@@ -58,7 +58,7 @@ func TestControlBindingsRespectPrivateScopeVisibility(t *testing.T) {
 	}
 
 	// Non-owner admin without ACL visibility must not see the private binding.
-	listed, err := svc.ListBindings(ctx, admin.ID, 50, 0)
+	listed, _, err := svc.ListBindings(ctx, admin.ID, 50, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestControlConcurrentReplayReturnsStoredResultInsteadOf500(t *testing.T) {
 	svc.SetStateCursorIssuer(syncStrategy)
 
 	// 1. CreateRole concurrent replay
-	roleIdentity, err := realtime.NewHTTPCommandIdentity(owner.ID, http.MethodPost, "/api/v0/rbac/roles", nil, nil, map[string]any{"key": "mod"})
+	roleIdentity, err := realtime.NewHTTPCommandIdentity(owner.ID, http.MethodPost, "/api/v1/rbac/roles", nil, nil, map[string]any{"key": "mod"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestControlConcurrentReplayReturnsStoredResultInsteadOf500(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	delIdentity, err := realtime.NewHTTPCommandIdentity(owner.ID, http.MethodDelete, "/api/v0/rbac/bindings/:id", nil, nil, struct{}{})
+	delIdentity, err := realtime.NewHTTPCommandIdentity(owner.ID, http.MethodDelete, "/api/v1/rbac/bindings/:id", nil, nil, struct{}{})
 	if err != nil {
 		t.Fatal(err)
 	}

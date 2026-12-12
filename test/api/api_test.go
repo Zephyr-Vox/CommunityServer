@@ -67,7 +67,7 @@ func TestBindValid(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(api.CodeOK) || resp["message"] != "" {
+	if resp["code"] != api.CodeOK || resp["message"] != "" {
 		t.Fatalf("envelope = %+v, want success", resp)
 	}
 	data, ok := resp["data"].(map[string]any)
@@ -91,8 +91,8 @@ func TestBindValidationCarriesFieldMessages(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(api.CodeInvalidParameters) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeInvalidParameters)
+	if resp["code"] != api.CodeInvalidParameters {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeInvalidParameters)
 	}
 	if resp["message"] != api.MessageInvalidRequest {
 		t.Fatalf("message = %v, want uniform invalid request parameters", resp["message"])
@@ -123,8 +123,8 @@ func TestBindMalformedRequestUsesGlobalCode(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	if resp := decodeEnvelope(t, rec); resp["code"] != float64(api.CodeMalformedRequest) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeMalformedRequest)
+	if resp := decodeEnvelope(t, rec); resp["code"] != api.CodeMalformedRequest {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeMalformedRequest)
 	}
 }
 
@@ -146,15 +146,15 @@ func TestBindUnsupportedMediaTypePassesThrough(t *testing.T) {
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, want 415", rec.Code)
 	}
-	if resp := decodeEnvelope(t, rec); resp["code"] != float64(api.CodeUnsupportedMedia) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeUnsupportedMedia)
+	if resp := decodeEnvelope(t, rec); resp["code"] != api.CodeUnsupportedMedia {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeUnsupportedMedia)
 	}
 }
 
 func TestErrorHandlerKeepsBusinessCode(t *testing.T) {
 	app := newApp(t)
 	app.GET("/", func(c *echo.Context) error {
-		return api.NewError(7, http.StatusConflict, "username taken")
+		return api.NewError(api.CodeUsernameTaken, http.StatusConflict, "username taken")
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -165,8 +165,8 @@ func TestErrorHandlerKeepsBusinessCode(t *testing.T) {
 		t.Fatalf("status = %d, want 409", rec.Code)
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(7) || resp["message"] != "username taken" {
-		t.Fatalf("envelope = %+v, want code 7", resp)
+	if resp["code"] != api.CodeUsernameTaken || resp["message"] != "username taken" {
+		t.Fatalf("envelope = %+v, want code %s", resp, api.CodeUsernameTaken)
 	}
 }
 
@@ -184,8 +184,8 @@ func TestErrorHandlerUsesGenericCodeForMiddlewareErrors(t *testing.T) {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(api.CodeUnauthorized) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeUnauthorized)
+	if resp["code"] != api.CodeUnauthorized {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeUnauthorized)
 	}
 }
 
@@ -203,8 +203,8 @@ func TestErrorHandlerMethodNotAllowed(t *testing.T) {
 		t.Fatalf("status = %d, want 405", rec.Code)
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(api.CodeMethodNotAllowed) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeMethodNotAllowed)
+	if resp["code"] != api.CodeMethodNotAllowed {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeMethodNotAllowed)
 	}
 }
 
@@ -222,8 +222,8 @@ func TestErrorHandlerUnexpectedIs500Generic(t *testing.T) {
 		t.Fatalf("status = %d, want 500", rec.Code)
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != float64(api.CodeInternal) {
-		t.Fatalf("code = %v, want %d", resp["code"], api.CodeInternal)
+	if resp["code"] != api.CodeInternal {
+		t.Fatalf("code = %v, want %s", resp["code"], api.CodeInternal)
 	}
 }
 

@@ -1,27 +1,48 @@
-// Package api defines the uniform response envelope and the central error
-// handler for every HTTP endpoint:
+// Package api defines the uniform Protocol v1 response envelope, global
+// semantic <domain>.<error> codes, pagination envelope, and the central Echo
+// error handler for every HTTP endpoint:
 //
-//	{"code": 0, "message": "", "data": {...}}
+//	Success: {"code": "ok", "message": "", "data": {...}}
+//	Failure: {"code": "<domain>.<reason>", "message": "...", "retryable": false, "data": ...}
 //
-// code 0 with an empty message means success; data carries the DTO. Any
-// non-zero code is a business error, message carries a short explanation,
-// and data is null.
-//
-// Errors fall into two disjoint ranges: endpoint-specific business codes
-// (1..999, numbered per handler from 1, repeatable across endpoints) and the
-// shared global block (1000+, identical across every endpoint).
+// 204 No Content responses carry no body and are not wrapped.
 package api
 
 import "github.com/labstack/echo/v5"
 
-// CodeOK is the success code of every envelope.
-const CodeOK = 0
+// CodeOK is the success code of every Protocol v1 envelope.
+const CodeOK = "ok"
 
-// Envelope is the body of every response.
+// Envelope is the wire body of every JSON response. Retryable is omitted on
+// success envelopes and always explicitly serialized on error envelopes.
 type Envelope struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable *bool  `json:"retryable,omitempty"`
+	Data      any    `json:"data"`
+}
+
+// Page is the uniform paginated list payload returned by every list endpoint.
+// Items is normalized to an empty JSON array when nil so clients never observe
+// null collections.
+type Page[T any] struct {
+	Items  []T   `json:"items"`
+	Limit  int64 `json:"limit"`
+	Offset int64 `json:"offset"`
+	Total  int64 `json:"total"`
+}
+
+// NewPage builds a Page with a guaranteed non-nil items slice.
+func NewPage[T any](items []T, limit, offset, total int64) Page[T] {
+	if items == nil {
+		items = []T{}
+	}
+	return Page[T]{
+		Items:  items,
+		Limit:  limit,
+		Offset: offset,
+		Total:  total,
+	}
 }
 
 // OK writes a success envelope. The HTTP status is supplied by the caller so

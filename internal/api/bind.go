@@ -15,10 +15,16 @@ type ValidationError struct {
 	Fields map[string]string
 }
 
-// InvalidField returns a structured validation error for one request location.
-// It is used for required headers and path/query values validated outside the
-// JSON struct-tag binder.
+// InvalidField returns a structured validation error for one request field.
+// Any transport location prefix such as "body." or "header." is stripped so
+// data.fields always uses uniform bare field names.
 func InvalidField(field, message string) *ValidationError {
+	for _, prefix := range []string{"body.", "path.", "query.", "header."} {
+		if len(field) > len(prefix) && field[:len(prefix)] == prefix {
+			field = field[len(prefix):]
+			break
+		}
+	}
 	return &ValidationError{Fields: map[string]string{field: message}}
 }
 

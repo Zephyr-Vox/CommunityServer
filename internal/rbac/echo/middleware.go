@@ -6,6 +6,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/rbac"
 )
 
@@ -19,6 +20,9 @@ func AuthN(resolve PrincipalResolver) echo.MiddlewareFunc {
 		return func(c *echo.Context) error {
 			p, err := resolve(c)
 			if err != nil {
+				if apiErr, ok := errors.AsType[*api.Error](err); ok {
+					return apiErr
+				}
 				if httpErr, ok := errors.AsType[*echo.HTTPError](err); ok {
 					return httpErr
 				}

@@ -122,7 +122,7 @@ func TestControlMutationsRecheckRoleManageAfterOwnerTransfer(t *testing.T) {
 		t.Fatalf("former owner CreateRole = %v, want ErrRoleManageRequired", err)
 	}
 	name := "Moderation"
-	if _, _, err := svc.UpdateRole(ctx, oldOwner.ID, "moderator", &name, nil); !errors.Is(err, control.ErrRoleManageRequired) {
+	if _, _, err := svc.UpdateRole(ctx, oldOwner.ID, "moderator", "", &name, nil); !errors.Is(err, control.ErrRoleManageRequired) {
 		t.Fatalf("former owner UpdateRole = %v, want ErrRoleManageRequired", err)
 	}
 	root := control.ConfigInput{
