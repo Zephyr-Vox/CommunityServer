@@ -75,3 +75,12 @@ func (s *InviteStore) List(ctx context.Context, limit, offset int64) ([]db.Invit
 	}
 	return invites, nil
 }
+
+// Count returns the total number of persisted invites.
+func (s *InviteStore) Count(ctx context.Context) (int64, error) {
+	count, err := s.q.CountInvites(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return count, nil
+}

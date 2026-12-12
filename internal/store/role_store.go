@@ -144,6 +144,15 @@ func (s *RoleStore) ListAllBindings(ctx context.Context, limit, offset int64) ([
 	return bindings, nil
 }
 
+// CountBindings returns the total number of persisted role bindings.
+func (s *RoleStore) CountBindings(ctx context.Context) (int64, error) {
+	count, err := s.q.CountRoleBindings(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return count, nil
+}
+
 // ListEveryBinding returns every role binding in ascending ID order for a
 // consistent internal state projection. Management pagination must use
 // ListAllBindings instead.

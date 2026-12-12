@@ -19,3 +19,6 @@ DELETE FROM invites WHERE id = ? RETURNING id;
 SELECT * FROM invites
 ORDER BY created_at DESC
 LIMIT ? OFFSET ?;
+
+-- name: CountInvites :one
+SELECT COUNT(*) AS count FROM invites;

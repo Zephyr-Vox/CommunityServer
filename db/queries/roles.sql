@@ -81,6 +81,9 @@ DELETE FROM user_role_bindings WHERE user_id = ? AND scope_type = 'server';
 -- name: CountOwners :one
 SELECT COUNT(*) AS count FROM user_role_bindings WHERE role_key = 'owner';
 
+-- name: CountRoleBindings :one
+SELECT COUNT(*) AS count FROM user_role_bindings;
+
 -- name: GetInstallationState :one
 SELECT * FROM installation_state WHERE id = 1;
 

@@ -201,7 +201,7 @@ INSERT INTO sessions (id, user_id, device_id, token_hash, prev_token_hash, expir
 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (user_id, device_id) DO UPDATE SET
     token_hash = excluded.token_hash,
-    prev_token_hash = sessions.token_hash,
+    prev_token_hash = NULL,
     expires_at = excluded.expires_at,
     last_used_at = excluded.last_used_at
 RETURNING id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at

@@ -37,6 +37,17 @@ func (q *Queries) ConsumeInvite(ctx context.Context, arg ConsumeInviteParams) (I
 	return i, err
 }
 
+const countInvites = `-- name: CountInvites :one
+SELECT COUNT(*) AS count FROM invites
+`
+
+func (q *Queries) CountInvites(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countInvites)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createInvite = `-- name: CreateInvite :one
 INSERT INTO invites (id, code_hash, role_key, uses_left, expires_at, created_by, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)

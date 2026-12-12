@@ -21,6 +21,17 @@ func (q *Queries) CountOwners(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const countRoleBindings = `-- name: CountRoleBindings :one
+SELECT COUNT(*) AS count FROM user_role_bindings
+`
+
+func (q *Queries) CountRoleBindings(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRoleBindings)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countRoleReferences = `-- name: CountRoleReferences :one
 WITH target(key) AS (SELECT CAST(?1 AS TEXT))
 SELECT

@@ -52,3 +52,6 @@ ORDER BY id;
 
 -- name: DeleteUser :one
 DELETE FROM users WHERE id = ? RETURNING id;
+
+-- name: CountUsers :one
+SELECT COUNT(*) AS count FROM users;

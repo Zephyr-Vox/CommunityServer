@@ -26,6 +26,17 @@ func (q *Queries) BumpUserAuthVersion(ctx context.Context, arg BumpUserAuthVersi
 	return err
 }
 
+const countUsers = `-- name: CountUsers :one
+SELECT COUNT(*) AS count FROM users
+`
+
+func (q *Queries) CountUsers(ctx context.Context) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countUsers)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createUser = `-- name: CreateUser :one
 INSERT INTO users (id, username, password_hash, nickname, avatar, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)

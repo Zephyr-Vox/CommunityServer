@@ -152,6 +152,15 @@ func (s *UserStore) ListUsers(ctx context.Context, limit, offset int64) ([]db.Us
 	return users, nil
 }
 
+// Count returns the total number of persisted users.
+func (s *UserStore) Count(ctx context.Context) (int64, error) {
+	count, err := s.q.CountUsers(ctx)
+	if err != nil {
+		return 0, mapError(err)
+	}
+	return count, nil
+}
+
 // ListAll returns every user in ascending ID order for a consistent internal
 // state projection. HTTP pagination must use ListUsers instead.
 func (s *UserStore) ListAll(ctx context.Context) ([]db.User, error) {

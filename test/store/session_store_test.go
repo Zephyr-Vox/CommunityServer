@@ -35,8 +35,8 @@ func TestUpsertSessionNewDeviceAndSameDevice(t *testing.T) {
 	if s2.TokenHash != "hash-2" {
 		t.Fatalf("token_hash = %s, want hash-2", s2.TokenHash)
 	}
-	if !s2.PrevTokenHash.Valid || s2.PrevTokenHash.String != "hash-1" {
-		t.Fatalf("prev_token_hash = %v, want hash-1", s2.PrevTokenHash)
+	if s2.PrevTokenHash.Valid {
+		t.Fatalf("prev_token_hash = %v, want NULL after same-device relogin", s2.PrevTokenHash)
 	}
 
 	sessions, err := s.Sessions.ListByUser(ctx, u.ID)
