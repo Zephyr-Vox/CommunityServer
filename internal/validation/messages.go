@@ -17,6 +17,8 @@ func messageFor(fe validator.FieldError) string {
 		return "must be exactly 8 characters using 0-9, a-z or A-Z"
 	case TagActivationCode:
 		return "must be exactly 16 characters using a-z, A-Z or 2-7"
+	case TagDeviceID:
+		return "must be 1-64 characters using a-z, A-Z, 0-9, ., _ or -"
 	case "min":
 		return "must be at least " + fe.Param()
 	case "max":

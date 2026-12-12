@@ -32,6 +32,7 @@ func New() *Validator {
 	_ = v.RegisterValidation(TagPassword, validatePassword)
 	_ = v.RegisterValidation(TagInviteCode, validateInviteCode)
 	_ = v.RegisterValidation(TagActivationCode, validateActivationCode)
+	_ = v.RegisterValidation(TagDeviceID, validateDeviceID)
 	return &Validator{v: v}
 }
 

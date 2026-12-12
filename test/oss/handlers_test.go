@@ -38,10 +38,10 @@ func get(t *testing.T, app *echo.Echo, path string, header http.Header) *httptes
 	return rec
 }
 
-func envelopeCode(t *testing.T, rec *httptest.ResponseRecorder) int {
+func envelopeCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	var env struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestGetHandlerHidesReservedInternalName(t *testing.T) {
 		t.Fatalf("status = %d, want 404, body = %s", rec.Code, rec.Body.String())
 	}
 	if code := envelopeCode(t, rec); code != api.CodeNotFound {
-		t.Fatalf("code = %d, want %d", code, api.CodeNotFound)
+		t.Fatalf("code = %s, want %s", code, api.CodeNotFound)
 	}
 }
 
@@ -98,7 +98,7 @@ func TestGetHandlerMissingObjectIsNotFound(t *testing.T) {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
 	if code := envelopeCode(t, rec); code != api.CodeNotFound {
-		t.Fatalf("code = %d, want %d", code, api.CodeNotFound)
+		t.Fatalf("code = %s, want %s", code, api.CodeNotFound)
 	}
 }
 
@@ -111,7 +111,7 @@ func TestGetHandlerInvalidNameIsNotFound(t *testing.T) {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
 	if code := envelopeCode(t, rec); code != api.CodeNotFound {
-		t.Fatalf("code = %d, want %d", code, api.CodeNotFound)
+		t.Fatalf("code = %s, want %s", code, api.CodeNotFound)
 	}
 }
 

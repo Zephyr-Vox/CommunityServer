@@ -18,6 +18,8 @@ const (
 	TagInviteCode = "invite_code"
 	// TagActivationCode checks the 16-character base32 activation code shape.
 	TagActivationCode = "activation_code"
+	// TagDeviceID checks the unified 1-64 character [A-Za-z0-9._-] device identifier.
+	TagDeviceID = "device_id"
 )
 
 var (
@@ -26,6 +28,7 @@ var (
 	// before hashing, so lowercase hand-typed codes still redeem.
 	inviteCodeRe     = regexp.MustCompile(`^[0-9A-Za-z]{8}$`)
 	activationCodeRe = regexp.MustCompile(`^[A-Za-z2-7]{16}$`)
+	deviceIDRe       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 	letterRe         = regexp.MustCompile(`[a-zA-Z]`)
 	digitRe          = regexp.MustCompile(`[0-9]`)
 )
@@ -54,6 +57,11 @@ func validateInviteCode(fl validator.FieldLevel) bool {
 // validateActivationCode enforces TagActivationCode.
 func validateActivationCode(fl validator.FieldLevel) bool {
 	return isString(fl, activationCodeRe.MatchString)
+}
+
+// validateDeviceID enforces TagDeviceID.
+func validateDeviceID(fl validator.FieldLevel) bool {
+	return isString(fl, deviceIDRe.MatchString)
 }
 
 // isString runs fn against the field value when the field is a string;

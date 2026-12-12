@@ -43,6 +43,8 @@ func (s *LocalObjectStorage) GetHandler(bucket string) (echo.HandlerFunc, error)
 		c.Response().Header().Set(echo.HeaderContentType, obj.ContentType)
 		c.Response().Header().Set(echo.HeaderContentLength, strconv.FormatInt(obj.Size, 10))
 		c.Response().Header().Set("X-Content-Type-Options", "nosniff")
+		c.Response().Header().Set("ETag", fmt.Sprintf(`"%s"`, obj.Name))
+		c.Response().Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		if rs, ok := rc.(io.ReadSeeker); ok {
 			http.ServeContent(c.Response(), c.Request(), name, time.UnixMilli(obj.CreatedAt), rs)
 			return nil
