@@ -163,13 +163,13 @@ func TestEventBusFanoutSharesBatchAcrossUserDevices(t *testing.T) {
 	dev1 := newSyncConnectionRecorder(1, 1)
 	dev2 := newSyncConnectionRecorder(1, 2)
 	bob := newSyncConnectionRecorder(2, 1)
-	if _, err := strategy.OnHello(dev1, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnHello(dev1, 1, snapAlice.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(dev2, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnHello(dev2, 1, snapAlice.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(bob, snapBob.Cursor); err != nil {
+	if _, err := strategy.OnHello(bob, 1, snapBob.Cursor); err != nil {
 		t.Fatal(err)
 	}
 

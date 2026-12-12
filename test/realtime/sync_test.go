@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -46,11 +45,11 @@ func TestFullSnapshotSyncCapturesAndCompletesHello(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Cursor == "" || snapshot.StreamEpoch != testEpoch || snapshot.GEID != "0" || snapshot.State.Self.User.ID != "1" || snapshot.State.Self.User.Username != "alice" {
+	if snapshot.Cursor == "" || snapshot.StreamEpoch != testEpoch || snapshot.GEID != "0" || snapshot.State.Self.UserID != "1" || snapshot.State.Self.Username != "alice" {
 		t.Fatalf("snapshot = %+v", snapshot)
 	}
 	connection := newSyncConnectionRecorder(1, 1)
-	hello, err := strategy.OnHello(connection, snapshot.Cursor)
+	hello, err := strategy.OnHello(connection, 1, snapshot.Cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +101,7 @@ func TestFullSnapshotSyncRequiresInvalidCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection := newSyncConnectionRecorder(1, 1)
-	hello, err := strategy.OnHello(connection, "invalid")
+	hello, err := strategy.OnHello(connection, 1, "invalid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +153,7 @@ func TestFullSnapshotSyncOrdersReplayCompleteAndConcurrentLiveEvent(t *testing.T
 	connection := newSyncConnectionRecorder(1, 1)
 	helloDone := make(chan error, 1)
 	go func() {
-		_, helloErr := strategy.OnHello(connection, snapshot.Cursor)
+		_, helloErr := strategy.OnHello(connection, 1, snapshot.Cursor)
 		helloDone <- helloErr
 	}()
 	select {
@@ -205,14 +204,17 @@ func TestFullSnapshotSyncOrdersReplayCompleteAndConcurrentLiveEvent(t *testing.T
 		t.Fatalf("complete cursor = %+v err=%v", parsed, err)
 	}
 	var live struct {
-		GEID   string `json:"geid"`
-		Cursor string `json:"cursor"`
+		Type string `json:"type"`
+		Data struct {
+			GEID   string `json:"geid"`
+			Cursor string `json:"cursor"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(batches[0][2], &live); err != nil {
 		t.Fatal(err)
 	}
-	parsed, err = signer.Parse(1, live.Cursor)
-	if err != nil || live.GEID != "2" || parsed.Checkpoint.GEID != 2 {
+	parsed, err = signer.Parse(1, live.Data.Cursor)
+	if err != nil || live.Data.GEID != "2" || parsed.Checkpoint.GEID != 2 {
 		t.Fatalf("live event = %+v cursor=%+v err=%v", live, parsed, err)
 	}
 
@@ -255,15 +257,15 @@ func TestEventBusSlowConsumerDoesNotRollbackPublicationOrOtherConnection(t *test
 	}
 	slow := newSyncConnectionRecorder(1, 1)
 	healthy := newSyncConnectionRecorder(1, 2)
-	if _, err := strategy.OnHello(slow, snapshot.Cursor); err != nil {
+	if _, err := strategy.OnHello(slow, 1, snapshot.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(healthy, snapshot.Cursor); err != nil {
+	if _, err := strategy.OnHello(healthy, 1, snapshot.Cursor); err != nil {
 		t.Fatal(err)
 	}
 
 	slowAfterUnlock := make(chan realtime.PublicationSnapshot, 1)
-	slow.SetSlowHook(func() { slowAfterUnlock <- publication.Capture() })
+	slow.SetResyncHook(func(uint64, string, int) { slowAfterUnlock <- publication.Capture() })
 	slow.SetReject(true)
 	result := publishSyncEvent(t, state, publication, "server.live")
 	if result.Checkpoint.GEID != 1 || state.Current() != result.Version {
@@ -277,8 +279,8 @@ func TestEventBusSlowConsumerDoesNotRollbackPublicationOrOtherConnection(t *test
 	case <-time.After(time.Second):
 		t.Fatal("slow callback blocked on publication lock")
 	}
-	if slow.SlowCount() != 1 {
-		t.Fatalf("slow disconnect count = %d, want 1", slow.SlowCount())
+	if got := slow.ResyncReasons(); len(got) != 1 || got[0] != "slow_consumer" {
+		t.Fatalf("slow resync reasons = %v, want [slow_consumer]", got)
 	}
 	if got := frameTypes(healthy.Batches()); len(got) != 2 || len(got[1]) != 1 || got[1][0] != "state.event" {
 		t.Fatalf("healthy delivery = %v", got)
@@ -286,8 +288,8 @@ func TestEventBusSlowConsumerDoesNotRollbackPublicationOrOtherConnection(t *test
 
 	slowCalls := slow.EnqueueCalls()
 	publishSyncEvent(t, state, publication, "server.next")
-	if slow.EnqueueCalls() != slowCalls || slow.SlowCount() != 1 {
-		t.Fatalf("removed slow consumer received more work: calls=%d slow=%d", slow.EnqueueCalls(), slow.SlowCount())
+	if slow.EnqueueCalls() != slowCalls || len(slow.ResyncReasons()) != 1 {
+		t.Fatalf("removed slow consumer received more work: calls=%d resyncs=%v", slow.EnqueueCalls(), slow.ResyncReasons())
 	}
 	if got := frameTypes(healthy.Batches()); len(got) != 3 || got[2][0] != "state.event" {
 		t.Fatalf("healthy second delivery = %v", got)
@@ -330,15 +332,16 @@ func TestFullSnapshotSyncRejectsReplayBeyondConnectionBudget(t *testing.T) {
 	}
 
 	connection := newSyncConnectionRecorder(1, 1)
-	if _, err := strategy.OnHello(connection, snapshot.Cursor); !errors.Is(err, realtime.ErrEventConsumerSlow) {
-		t.Fatalf("oversized replay error = %v, want slow consumer", err)
+	hello, err := strategy.OnHello(connection, 1, snapshot.Cursor)
+	if err != nil {
+		t.Fatalf("oversized replay returned fatal err = %v, want soft downgrade", err)
 	}
-	if connection.SlowCount() != 1 || len(connection.Batches()) != 0 {
-		t.Fatalf("oversized replay delivery = slow:%d batches:%v", connection.SlowCount(), frameTypes(connection.Batches()))
+	if hello.RequiredReason != "replay_too_large" || connection.SlowCount() != 0 || len(connection.Batches()) != 0 {
+		t.Fatalf("oversized replay = hello:%+v slow:%d batches:%v", hello, connection.SlowCount(), frameTypes(connection.Batches()))
 	}
 }
 
-func TestEventBusPassesVisibilityRevokeToQueuePrune(t *testing.T) {
+func TestEventBusVisibilityChangePushesSyncRequiredAndSupportsLiveResync(t *testing.T) {
 	loader := &staticProjectionLoader{projection: &store.StateProjection{
 		Users:  []db.User{{ID: 1, Username: "alice", Nickname: "Alice"}},
 		Groups: []db.ChannelGroup{{ID: 10, Name: "Private", Visibility: "private", Version: 1}},
@@ -376,7 +379,7 @@ func TestEventBusPassesVisibilityRevokeToQueuePrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection := newSyncConnectionRecorder(1, 1)
-	if _, err := strategy.OnHello(connection, snapshot.Cursor); err != nil {
+	if _, err := strategy.OnHello(connection, 1, snapshot.Cursor); err != nil {
 		t.Fatal(err)
 	}
 	publishSyncEventData(t, state, publication, "group.updated", realtime.Scope{Type: "group", ID: 10}, []byte(`{"id":"10"}`), nil)
@@ -384,105 +387,29 @@ func TestEventBusPassesVisibilityRevokeToQueuePrune(t *testing.T) {
 		t.Fatal("visible private event was not queued before revoke")
 	}
 
+	// Revoke visibility: 0 visibility.* ring events, connection receives RequireResync("visibility_changed").
 	loader.projection = &store.StateProjection{
 		Users:  []db.User{{ID: 1, Username: "alice", Nickname: "Alice"}},
 		Groups: []db.ChannelGroup{{ID: 10, Name: "Private", Visibility: "private", Version: 1}},
 	}
-	publishSyncEventData(t, state, publication, "acl.updated", realtime.Scope{Type: "server"}, []byte(`{}`), []int64{1})
-	if connection.HasQueuedScope(realtime.Scope{Type: "group", ID: 10}) {
-		t.Fatal("revoked private event remained unclaimed in the connection queue")
+	res := publishSyncEventData(t, state, publication, "acl.updated", realtime.Scope{Type: "server"}, []byte(`{}`), []int64{1})
+	if len(res.Events) != 1 || res.Events[0].EventType != "acl.updated" {
+		t.Fatalf("visibility change must emit 0 visibility.* ring events, got %+v", res.Events)
 	}
-	if !connection.SawRevokedScope(realtime.Scope{Type: "group", ID: 10}) {
-		t.Fatal("EventBus did not pass the visibility revoke to the connection queue")
-	}
-}
-
-// TestVisibilityTransitionUsesOldAndNewEpochCursors proves that a revoke sends
-// sanitized direct transitions after pruning queued private data. Scope events
-// retain the old epoch while the single transition.complete cursor commits the
-// new epoch, so an interrupted client must snapshot instead of persisting a
-// partial transition.
-func TestVisibilityTransitionUsesOldAndNewEpochCursors(t *testing.T) {
-	loader := &staticProjectionLoader{projection: &store.StateProjection{
-		Users:  []db.User{{ID: 1, Username: "alice", Nickname: "Alice"}},
-		Groups: []db.ChannelGroup{{ID: 10, Name: "Private", Visibility: "private", Version: 1}},
-		GroupAccess: []db.GroupAccess{{
-			ID:            20,
-			GroupID:       10,
-			PrincipalType: "user",
-			UserID:        sql.NullInt64{Int64: 1, Valid: true},
-		}},
-	}}
-	state, err := realtime.NewStateStoreWithEpoch(context.Background(), loader, testEpoch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	visibility := realtime.NewVisibilityResolver()
-	publication, err := realtime.NewStatePublication(state, realtime.NewStateRing(), visibility, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signer, err := realtime.NewCursorSignerWithKey(testEpoch, make([]byte, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	eventBus, err := realtime.NewEventBus(signer, visibility)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(eventBus.Close)
-	strategy, err := realtime.NewFullSnapshotSyncStrategy(publication, signer, visibility, eventBus)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := strategy.CaptureSnapshot(1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	connection := newSyncConnectionRecorder(1, 1)
-	if _, err := strategy.OnHello(connection, snapshot.Cursor); err != nil {
-		t.Fatal(err)
+	if reasons := connection.ResyncReasons(); len(reasons) != 1 || reasons[0] != "visibility_changed" {
+		t.Fatalf("resync reasons = %v, want [visibility_changed]", reasons)
 	}
 
-	loader.projection = &store.StateProjection{
-		Users:  []db.User{{ID: 1, Username: "alice", Nickname: "Alice"}},
-		Groups: []db.ChannelGroup{{ID: 10, Name: "Private", Visibility: "private", Version: 1}},
+	// Client fetches fresh snapshot and performs Live in-place resync with sync_id=2!
+	freshSnapshot, err := strategy.CaptureSnapshot(1)
+	if err != nil {
+		t.Fatal(err)
 	}
-	publishSyncEventData(t, state, publication, "acl.updated", realtime.Scope{Type: "server"}, []byte(`{}`), []int64{1})
-	batches := connection.Batches()
-	if len(batches) != 2 || len(batches[1]) != 4 {
-		t.Fatalf("transition batches = %v", frameTypes(batches))
+	if len(freshSnapshot.State.Groups) != 0 {
+		t.Fatalf("fresh snapshot should omit revoked group, got %+v", freshSnapshot.State.Groups)
 	}
-	var events []struct {
-		EventType string `json:"event_type"`
-		Cursor    string `json:"cursor"`
-	}
-	for _, frame := range batches[1] {
-		var event struct {
-			EventType string `json:"event_type"`
-			Cursor    string `json:"cursor"`
-		}
-		if err := json.Unmarshal(frame, &event); err != nil {
-			t.Fatal(err)
-		}
-		events = append(events, event)
-	}
-	wantTypes := []string{"acl.updated", "visibility.tombstone", "visibility.revoked", "visibility.transition.complete"}
-	for index, want := range wantTypes {
-		if events[index].EventType != want {
-			t.Fatalf("transition event %d = %q, want %q", index, events[index].EventType, want)
-		}
-		cursor, err := signer.Parse(1, events[index].Cursor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantEpoch := uint64(0)
-		if want == "visibility.transition.complete" {
-			wantEpoch = 1
-		}
-		if cursor.VisibilityEpoch != wantEpoch {
-			t.Fatalf("%s cursor epoch = %d, want %d", want, cursor.VisibilityEpoch, wantEpoch)
-		}
+	if hello, err := strategy.OnHello(connection, 2, freshSnapshot.Cursor); err != nil || hello.RequiredReason != "" {
+		t.Fatalf("in-place resync hello(2) = %+v err=%v", hello, err)
 	}
 }
 
@@ -541,7 +468,7 @@ func TestReplayMaterializesUserDataAtEventVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	connection := newSyncConnectionRecorder(1, 1)
-	if hello, err := strategy.OnHello(connection, snapshot.Cursor); err != nil || hello.RequiredReason != "" {
+	if hello, err := strategy.OnHello(connection, 1, snapshot.Cursor); err != nil || hello.RequiredReason != "" {
 		t.Fatalf("hello = %+v err=%v", hello, err)
 	}
 	batches := connection.Batches()
@@ -552,18 +479,18 @@ func TestReplayMaterializesUserDataAtEventVersion(t *testing.T) {
 		Data struct {
 			Events []struct {
 				EventType string `json:"event_type"`
-				Data      struct {
+				Payload   struct {
 					User struct {
-						UserID string `json:"user_id"`
+						ID string `json:"id"`
 					} `json:"user"`
-				} `json:"data"`
+				} `json:"payload"`
 			} `json:"events"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(batches[0][0], &replay); err != nil {
 		t.Fatal(err)
 	}
-	if len(replay.Data.Events) != 2 || replay.Data.Events[0].EventType != "user.updated" || replay.Data.Events[0].Data.User.UserID != "2" || replay.Data.Events[1].EventType != "user.deleted" {
+	if len(replay.Data.Events) != 2 || replay.Data.Events[0].EventType != "user.updated" || replay.Data.Events[0].Payload.User.ID != "2" || replay.Data.Events[1].EventType != "user.deleted" {
 		t.Fatalf("replay events = %+v", replay.Data.Events)
 	}
 }
@@ -571,14 +498,16 @@ func TestReplayMaterializesUserDataAtEventVersion(t *testing.T) {
 type syncConnectionRecorder struct {
 	ref realtime.ControlConnectionRef
 
-	mu           sync.Mutex
-	batches      [][][]byte
-	queuedItems  []realtime.StateQueueItem
-	revoked      []realtime.Scope
-	enqueueCalls int
-	reject       bool
-	slowCount    int
-	slowHook     func()
+	mu            sync.Mutex
+	batches       [][][]byte
+	queuedItems   []realtime.StateQueueItem
+	revoked       []realtime.Scope
+	enqueueCalls  int
+	reject        bool
+	slowCount     int
+	slowHook      func()
+	resyncReasons []string
+	resyncHook    func(uint64, string, int)
 }
 
 func newSyncConnectionRecorder(userID int64, idByte byte) *syncConnectionRecorder {
@@ -651,6 +580,34 @@ func (c *syncConnectionRecorder) SawRevokedScope(scope realtime.Scope) bool {
 		}
 	}
 	return false
+}
+
+func (c *syncConnectionRecorder) ClearStateLane() {
+	c.mu.Lock()
+	c.queuedItems = nil
+	c.mu.Unlock()
+}
+
+func (c *syncConnectionRecorder) RequireResync(syncID uint64, reason string, jitterMS int) {
+	c.mu.Lock()
+	c.resyncReasons = append(c.resyncReasons, reason)
+	hook := c.resyncHook
+	c.mu.Unlock()
+	if hook != nil {
+		hook(syncID, reason, jitterMS)
+	}
+}
+
+func (c *syncConnectionRecorder) SetResyncHook(hook func(uint64, string, int)) {
+	c.mu.Lock()
+	c.resyncHook = hook
+	c.mu.Unlock()
+}
+
+func (c *syncConnectionRecorder) ResyncReasons() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.resyncReasons...)
 }
 
 func (c *syncConnectionRecorder) DisconnectSlowConsumer() {

@@ -3,6 +3,7 @@ package realtime_test
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,7 +199,7 @@ func TestAccountTeardownClearsRuntimeBeforePublication(t *testing.T) {
 	if _, ok := candidate.Version().VoiceAuthority(1); ok {
 		t.Fatal("candidate retained revoked voice authority")
 	}
-	if len(plan.Events) != 2 || plan.Events[0].EventType != "voice.revoked" || plan.Events[1].EventType != "voice.authority.updated" {
+	if len(plan.Events) != 1 || plan.Events[0].EventType != "voice.authority.updated" {
 		t.Fatalf("teardown events = %+v", plan.Events)
 	}
 	if _, ok := state.Current().VoiceAuthority(1); !ok {
@@ -480,7 +481,10 @@ func TestVoiceObserverPublishesStandardLifecycleEvents(t *testing.T) {
 		t.Fatal("voice.authority.updated was not published for the first bind")
 	}
 
-	// Owner close must clear the tuple and publish the revoked lifecycle event.
+	// Owner close with abnormal status first detaches voice authority during the
+	// grace window, then revokes it and publishes voice.authority.updated once
+	// grace expires.
+	coordinator.SetVoiceDetachGrace(40 * time.Millisecond)
 	if !coordinator.BeginDisconnect(owner, 4000, "eof") {
 		t.Fatal("owner close did not claim connection")
 	}
@@ -492,16 +496,19 @@ func TestVoiceObserverPublishesStandardLifecycleEvents(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if _, ok := state.Current().VoiceAuthority(1); ok {
-		t.Fatal("voice authority remained after owner close")
+		t.Fatal("voice authority remained after detach grace expiry")
 	}
 	capture = publication.Capture()
-	sawRevoked := false
+	sawCleared := false
 	for _, event := range capture.Events {
-		if event.EventType == "voice.revoked" && event.RecipientUserID == 1 {
-			sawRevoked = true
+		if event.EventType == "voice.authority.updated" && event.RecipientUserID == 1 && strings.Contains(string(event.Data), `"authority":null`) {
+			sawCleared = true
+		}
+		if event.EventType == "voice.revoked" || event.EventType == "voice.disconnected" {
+			t.Fatalf("legacy event %q must not be published in Protocol v1", event.EventType)
 		}
 	}
-	if !sawRevoked {
-		t.Fatal("voice.revoked was not published after owner close")
+	if !sawCleared {
+		t.Fatal("cleared voice.authority.updated was not published after owner close grace expiry")
 	}
 }

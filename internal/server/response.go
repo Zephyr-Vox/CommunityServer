@@ -13,7 +13,7 @@ type serverMetricsResponse struct {
 	Relay                relay.MetricsSnapshot `json:"relay"`
 	// RelayPPS and RelayDropRatio describe the latest one-second controller
 	// sample, not the cumulative Relay counters above.
-	RelayPPS                  float64             `json:"relay_packets_per_second"`
+	RelayPPS                  float64             `json:"relay_pps"`
 	RelayDropRatio            float64             `json:"relay_drop_ratio"`
 	Load                      loadMetricsResponse `json:"load"`
 	StatePublicationLatencyMS int64               `json:"state_publication_latency_ms"`

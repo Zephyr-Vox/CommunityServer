@@ -1,12 +1,16 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo-jwt/v5"
 	"github.com/labstack/echo/v5"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/auth"
 	"zephyr.vox/server/ce/internal/channel"
 	"zephyr.vox/server/ce/internal/image"
@@ -17,26 +21,35 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// routes mounts every endpoint on e. Groups mirror URL prefixes only; each
-// route declares the middleware it needs, so public routes are explicit
-// rather than the default. Authed routes attach jwtMW + authnMW via authed,
-// and permission-protected routes add the matching Require middleware.
+// routes mounts every endpoint on e under /api/v1. Groups mirror URL prefixes
+// only; each route declares the middleware it needs, so public routes are
+// explicit rather than the default.
 func (a *App) routes(e *echo.Echo) error {
 	e.Use(a.commandAdmissionMiddleware())
 	// Global access log: runs for matched routes and for unknown paths, so
 	// 404s are visible too.
 	e.Use(a.requestLogging())
 
-	// Public avatar reads: no AuthN, streamed from the avatars bucket.
 	publicAvatar, err := a.objects.GetHandler(image.AvatarBucket)
 	if err != nil {
 		return err
 	}
-	e.GET("/avatar/:file", publicAvatar)
 
+	jwtSecret := []byte(a.cfg.JWTSecret)
 	jwtMW := echojwt.WithConfig(echojwt.Config{
-		SigningKey:    []byte(a.cfg.JWTSecret),
-		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
+		ParseTokenFunc: func(_ *echo.Context, tokenString string) (any, error) {
+			claims, err := auth.ParseAccess(jwtSecret, tokenString)
+			if err != nil {
+				return nil, err
+			}
+			return &jwt.Token{Claims: claims, Valid: true}, nil
+		},
+		ErrorHandler: func(_ *echo.Context, err error) error {
+			if errors.Is(err, jwt.ErrTokenExpired) {
+				return api.NewError(api.CodeTokenExpired, http.StatusUnauthorized, "access token expired")
+			}
+			return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "unauthorized")
+		},
 	})
 	authnMW := rbacecho.AuthN(auth.NewPrincipalResolver(a.principals))
 	authz := rbac.NewAuthorizer(a.stores.Roles)
@@ -60,47 +73,54 @@ func (a *App) routes(e *echo.Echo) error {
 		return append([]echo.MiddlewareFunc{jwtMW, authnMW}, extra...)
 	}
 
-	api := e.Group("/api/v0")
-	api.GET("/metadata", realtime.MetadataHandler(a.metadata))
-	api.GET("/state/snapshot", realtime.SnapshotHandler(a.currentStateSync), authed()...)
-	api.GET("/ws", realtime.WebSocketHandler(a.connectionAuthenticator(), a.connections, a.upgradeLimiter(), a.currentStateSync, a.connectionStatePublisher()))
-	api.GET("/groups", channel.ListGroupsHandler(a.channels), authed()...)
-	api.POST("/groups", channel.CreateGroupHandler(a.channels), authed()...)
-	api.GET("/groups/:id/access", channel.ListGroupAccessHandler(a.channels), authed()...)
-	api.POST("/groups/:id/access", channel.AddGroupAccessHandler(a.channels), authed()...)
-	api.DELETE("/groups/:id/access/:access_id", channel.DeleteGroupAccessHandler(a.channels), authed()...)
-	api.GET("/groups/:id", channel.GetGroupHandler(a.channels), authed()...)
-	api.PATCH("/groups/:id", channel.UpdateGroupHandler(a.channels), authed()...)
-	api.DELETE("/groups/:id", channel.DeleteGroupHandler(a.channels), authed()...)
-	api.GET("/channels", channel.ListChannelsHandler(a.channels), authed()...)
-	api.POST("/channels", channel.CreateChannelHandler(a.channels), authed()...)
-	api.POST("/channels/current/leave", channel.VoiceLeaveHandler(a.channels), authed()...)
-	api.POST("/channels/:id/join", channel.VoiceJoinHandler(a.channels), authed()...)
-	api.GET("/channels/:id/access", channel.ListChannelAccessHandler(a.channels), authed()...)
-	api.POST("/channels/:id/access", channel.AddChannelAccessHandler(a.channels), authed()...)
-	api.DELETE("/channels/:id/access/:access_id", channel.DeleteChannelAccessHandler(a.channels), authed()...)
-	api.GET("/channels/:id", channel.GetChannelHandler(a.channels), authed()...)
-	api.PATCH("/channels/:id", channel.UpdateChannelHandler(a.channels), authed()...)
-	api.DELETE("/channels/:id", channel.DeleteChannelHandler(a.channels), authed()...)
-	api.GET("/mutes", moderation.ListHandler(a.moderation), authed()...)
-	api.POST("/mutes", moderation.CreateHandler(a.moderation), authed()...)
-	api.PATCH("/mutes/:id", moderation.UpdateHandler(a.moderation), authed()...)
-	api.DELETE("/mutes/:id", moderation.DeleteHandler(a.moderation), authed()...)
-	authGroup := api.Group("/auth")
-	authGroup.GET("/status", auth.StatusHandler(a.stores, auth.RegistrationMode(a.cfg.RegistrationMode)))
+	apiGroup := e.Group("/api/v1")
+	apiGroup.GET("/avatars/:file", publicAvatar)
+	apiGroup.GET("/metadata", realtime.MetadataHandlerWithProvider(func(ctx context.Context) (realtime.Metadata, error) {
+		meta := a.metadata
+		inst, err := a.stores.Installation.Get(ctx)
+		if err != nil {
+			return realtime.Metadata{}, err
+		}
+		meta.Auth.ActivationRequired = inst.Initialized == 0
+		return meta, nil
+	}))
+	apiGroup.GET("/state/snapshot", realtime.SnapshotHandler(a.currentStateSync), authed()...)
+	apiGroup.GET("/ws", realtime.WebSocketHandlerWithVoice(a.connectionAuthenticator(), a.connections, a.upgradeLimiter(), a.currentStateSync, a.connectionStatePublisher(), a.channels))
+	apiGroup.GET("/groups", channel.ListGroupsHandler(a.channels), authed()...)
+	apiGroup.POST("/groups", channel.CreateGroupHandler(a.channels), authed()...)
+	apiGroup.GET("/groups/:id/access", channel.ListGroupAccessHandler(a.channels), authed()...)
+	apiGroup.POST("/groups/:id/access", channel.AddGroupAccessHandler(a.channels), authed()...)
+	apiGroup.DELETE("/groups/:id/access/:access_id", channel.DeleteGroupAccessHandler(a.channels), authed()...)
+	apiGroup.GET("/groups/:id", channel.GetGroupHandler(a.channels), authed()...)
+	apiGroup.PATCH("/groups/:id", channel.UpdateGroupHandler(a.channels), authed()...)
+	apiGroup.DELETE("/groups/:id", channel.DeleteGroupHandler(a.channels), authed()...)
+	apiGroup.GET("/channels", channel.ListChannelsHandler(a.channels), authed()...)
+	apiGroup.POST("/channels", channel.CreateChannelHandler(a.channels), authed()...)
+	apiGroup.GET("/channels/:id/access", channel.ListChannelAccessHandler(a.channels), authed()...)
+	apiGroup.POST("/channels/:id/access", channel.AddChannelAccessHandler(a.channels), authed()...)
+	apiGroup.DELETE("/channels/:id/access/:access_id", channel.DeleteChannelAccessHandler(a.channels), authed()...)
+	apiGroup.GET("/channels/:id", channel.GetChannelHandler(a.channels), authed()...)
+	apiGroup.PATCH("/channels/:id", channel.UpdateChannelHandler(a.channels), authed()...)
+	apiGroup.DELETE("/channels/:id", channel.DeleteChannelHandler(a.channels), authed()...)
+	apiGroup.GET("/mutes", moderation.ListHandler(a.moderation), authed()...)
+	apiGroup.POST("/mutes", moderation.CreateHandler(a.moderation), authed()...)
+	apiGroup.PATCH("/mutes/:id", moderation.UpdateHandler(a.moderation), authed()...)
+	apiGroup.DELETE("/mutes/:id", moderation.DeleteHandler(a.moderation), authed()...)
+
+	authGroup := apiGroup.Group("/auth")
 	authGroup.POST("/register", auth.RegisterHandler(a.register), auth.IPRateLimit(a.cfg.LoginRateLimit))
 	authGroup.POST("/login", auth.LoginHandler(a.authSvc), auth.IPRateLimit(a.cfg.LoginRateLimit))
 	authGroup.POST("/refresh", auth.RefreshHandler(a.authSvc))
 	authGroup.POST("/logout", auth.LogoutHandler(a.authSvc))
-	authGroup.GET("/me", auth.MeHandler(a.stores.Users, authz), authed()...)
 
-	me := api.Group("/me")
+	me := apiGroup.Group("/me")
+	me.GET("", auth.MeHandler(a.stores.Users, authz), authed()...)
 	me.PATCH("", auth.MeProfileHandler(a.users), authed()...)
 	me.POST("/avatar", image.UploadAvatarHandler(a.avatar), authed()...)
 	me.DELETE("/avatar", image.DeleteAvatarHandler(a.avatar), authed()...)
 	me.POST("/password", auth.MePasswordHandler(a.authSvc), authed()...)
 
-	users := api.Group("/users")
+	users := apiGroup.Group("/users")
 	users.GET("", auth.ListUsersHandler(a.users), authed(rbacecho.Require(authz, rbac.PermUserRead))...)
 	users.GET("/:id", auth.GetUserHandler(a.users), authed(rbacecho.Require(authz, rbac.PermUserRead))...)
 	// Account mutations perform permission checks at sequencer dequeue. Keeping
@@ -113,7 +133,7 @@ func (a *App) routes(e *echo.Echo) error {
 	users.POST("/:id/unban", auth.UnbanUserHandler(a.users), authed()...)
 	users.DELETE("/:id", auth.DeleteUserHandler(a.users), authed()...)
 
-	rbacGroup := api.Group("/rbac")
+	rbacGroup := apiGroup.Group("/rbac")
 	rbacGroup.GET("/roles", rbaccontrol.ListRolesHandler(rbacSvc), authed()...)
 	rbacGroup.POST("/roles", rbaccontrol.CreateRoleHandler(rbacSvc), authed()...)
 	rbacGroup.PATCH("/roles/:key", rbaccontrol.UpdateRoleHandler(rbacSvc), authed()...)
@@ -125,15 +145,15 @@ func (a *App) routes(e *echo.Echo) error {
 	rbacGroup.PUT("/config", rbaccontrol.UpdateConfigHandler(rbacSvc), authed()...)
 	rbacGroup.POST("/config/reset", rbaccontrol.ResetConfigHandler(rbacSvc), authed()...)
 
-	owner := api.Group("/owner")
+	owner := apiGroup.Group("/owner")
 	owner.POST("/transfer", rbaccontrol.TransferOwnerHandler(rbacSvc), authed()...)
 
-	admin := api.Group("/admin")
+	admin := apiGroup.Group("/admin")
 	admin.POST("/activate", auth.ActivateHandler(a.activate), auth.IPRateLimit(a.cfg.LoginRateLimit))
 	admin.GET("/metrics", a.metricsHandler(), authed(rbacecho.Require(authz, rbac.PermServerMetrics))...)
 	admin.GET("/invites", auth.InviteListHandler(a.invites), authed(rbacecho.Require(authz, rbac.PermInviteManage))...)
-	admin.POST("/invites", auth.InviteCreateHandler(a.invites), authed(rbacecho.Require(authz, rbac.PermInviteManage))...)
-	admin.DELETE("/invites/:id", auth.InviteDeleteHandler(a.invites), authed(rbacecho.Require(authz, rbac.PermInviteManage))...)
+	admin.POST("/invites", auth.InviteCreateHandler(a.invites), authed()...)
+	admin.DELETE("/invites/:id", auth.InviteDeleteHandler(a.invites), authed()...)
 	return nil
 }
 

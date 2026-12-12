@@ -199,7 +199,7 @@ type DurableReplay struct {
 func IdempotencyMismatchReplay() DurableReplay {
 	return DurableReplay{
 		Status: 409,
-		Body:   json.RawMessage(`{"code":9,"message":"idempotency key reused with different request","data":null}`),
+		Body:   json.RawMessage(`{"code":"request.idempotency_mismatch","message":"idempotency key reused with different request","retryable":false,"data":null}`),
 	}
 }
 

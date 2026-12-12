@@ -193,7 +193,7 @@ func TestConnectionCoordinatorLeaseRevisionMakesOldTimerNoOp(t *testing.T) {
 	if !coordinator.ExpireAuthLease(ref, renewed, now+2_000) {
 		t.Fatal("current lease timer must close at expiry")
 	}
-	if got := transport.Requests(); len(got) != 1 || got[0] != (closeRequest{status: 4001, reason: "token expired"}) {
+	if got := transport.Requests(); len(got) != 1 || got[0] != (closeRequest{status: 4001, reason: "token_expired"}) {
 		t.Fatalf("lease expiry close = %+v, want 4001", got)
 	}
 }

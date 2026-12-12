@@ -8,13 +8,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/labstack/echo/v5"
+
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/auth"
 	"zephyr.vox/server/ce/internal/config"
 	"zephyr.vox/server/ce/internal/protocol"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/relay"
-
-	"github.com/labstack/echo/v5"
 )
 
 // requestAdmission owns ordinary HTTP mutation admission independently from
@@ -76,7 +78,7 @@ func (a *App) commandAdmissionMiddleware() echo.MiddlewareFunc {
 			switch c.Request().Method {
 			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 				if !a.commands.begin() {
-					return echo.NewHTTPError(http.StatusServiceUnavailable, "server shutting down")
+					return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "server shutting down", 2)
 				}
 				defer a.commands.done()
 			}
@@ -298,13 +300,6 @@ func (a *App) stopRealtime(ctx context.Context) error {
 	}
 	a.stopMu.Lock()
 	defer a.stopMu.Unlock()
-	voiceIdempotencyStop := a.voiceIdempotencyStop
-	a.voiceIdempotencyStop = nil
-	defer func() {
-		if voiceIdempotencyStop != nil {
-			voiceIdempotencyStop()
-		}
-	}()
 	a.runtimeMu.Lock()
 	sequencer := a.sequencer
 	eventBus := a.eventBus
@@ -610,25 +605,76 @@ type authWebSocketAuthenticator struct {
 	authenticator *auth.ConnectionAuthenticator
 }
 
-// Authenticate validates token and maps the authenticated identity.
+// Authenticate validates token and maps the authenticated identity and errors.
 func (a authWebSocketAuthenticator) Authenticate(ctx context.Context, token string, reserve func(realtime.WebSocketIdentity) error) (realtime.WebSocketIdentity, error) {
 	identity, err := a.authenticator.Authenticate(ctx, token, func(identity auth.ConnectionAuth) error {
-		return reserve(realtime.WebSocketIdentity{UserID: identity.UserID, LoginSessionID: identity.LoginSessionID, AccessExpiresAt: identity.AccessExpiresAt})
+		return reserve(realtime.WebSocketIdentity{
+			UserID:          identity.UserID,
+			LoginSessionID:  identity.LoginSessionID,
+			DeviceID:        identity.DeviceID,
+			AccessExpiresAt: identity.AccessExpiresAt,
+		})
 	})
 	if err != nil {
-		return realtime.WebSocketIdentity{}, err
+		return realtime.WebSocketIdentity{}, mapWSAuthError(err)
 	}
-	return realtime.WebSocketIdentity{UserID: identity.UserID, LoginSessionID: identity.LoginSessionID, AccessExpiresAt: identity.AccessExpiresAt}, nil
+	return realtime.WebSocketIdentity{
+		UserID:          identity.UserID,
+		LoginSessionID:  identity.LoginSessionID,
+		DeviceID:        identity.DeviceID,
+		AccessExpiresAt: identity.AccessExpiresAt,
+	}, nil
 }
 
 // UpdateLease validates a same-user, same-session token update and maps its
-// new expiration to realtime.
+// new expiration and error class to realtime.
 func (a authWebSocketAuthenticator) UpdateLease(ctx context.Context, token string, userID, loginSessionID int64, update func(realtime.WebSocketIdentity) error) (realtime.WebSocketIdentity, error) {
 	identity, err := a.authenticator.UpdateLease(ctx, token, userID, loginSessionID, func(identity auth.ConnectionAuth) error {
-		return update(realtime.WebSocketIdentity{UserID: identity.UserID, LoginSessionID: identity.LoginSessionID, AccessExpiresAt: identity.AccessExpiresAt})
+		return update(realtime.WebSocketIdentity{
+			UserID:          identity.UserID,
+			LoginSessionID:  identity.LoginSessionID,
+			DeviceID:        identity.DeviceID,
+			AccessExpiresAt: identity.AccessExpiresAt,
+		})
 	})
 	if err != nil {
-		return realtime.WebSocketIdentity{}, err
+		return realtime.WebSocketIdentity{}, mapWSAuthError(err)
 	}
-	return realtime.WebSocketIdentity{UserID: identity.UserID, LoginSessionID: identity.LoginSessionID, AccessExpiresAt: identity.AccessExpiresAt}, nil
+	return realtime.WebSocketIdentity{
+		UserID:          identity.UserID,
+		LoginSessionID:  identity.LoginSessionID,
+		DeviceID:        identity.DeviceID,
+		AccessExpiresAt: identity.AccessExpiresAt,
+	}, nil
+}
+
+// mapWSAuthError converts auth and JWT errors into realtime WS error sentinels
+// so pre-upgrade HTTP and auth.update distinguish banned, expired, revoked,
+// and transient failures accurately.
+func mapWSAuthError(err error) error {
+	switch {
+	case errors.Is(err, realtime.ErrConnectionAdmissionClosed),
+		errors.Is(err, realtime.ErrControlConnectionLimit),
+		errors.Is(err, realtime.ErrSourceConnectionLimit),
+		errors.Is(err, realtime.ErrConnectionNotActive):
+		return err
+	case errors.Is(err, auth.ErrUserBanned):
+		return fmt.Errorf("%w: %v", realtime.ErrWSAccountBanned, err)
+	case errors.Is(err, jwt.ErrTokenExpired):
+		return fmt.Errorf("%w: %v", realtime.ErrWSTokenExpired, err)
+	case errors.Is(err, auth.ErrTokenRevoked), errors.Is(err, auth.ErrLoginSessionInvalid):
+		return fmt.Errorf("%w: %v", realtime.ErrWSAuthRevoked, err)
+	case errors.Is(err, auth.ErrConnectionIdentityMismatch),
+		errors.Is(err, auth.ErrInvalidConnectionAuthenticator),
+		errors.Is(err, jwt.ErrTokenMalformed),
+		errors.Is(err, jwt.ErrTokenSignatureInvalid),
+		errors.Is(err, jwt.ErrTokenInvalidClaims),
+		errors.Is(err, jwt.ErrTokenNotValidYet),
+		errors.Is(err, jwt.ErrTokenUnverifiable):
+		return fmt.Errorf("%w: %v", realtime.ErrWSUnauthorized, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %v", realtime.ErrWSTransient, err)
+	default:
+		return fmt.Errorf("%w: %v", realtime.ErrWSTransient, err)
+	}
 }

@@ -150,13 +150,13 @@ func TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	slow := newSyncConnectionRecorder(1, 1)
-	if _, err := strategy.OnHello(slow, snapshot.Cursor); err != nil {
+	if _, err := strategy.OnHello(slow, 1, snapshot.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	var disconnected atomic.Bool
-	slow.SetSlowHook(func() {
+	var resynced atomic.Bool
+	slow.SetResyncHook(func(uint64, string, int) {
 		coordinator.BeginDisconnect(ref, 4008, "slow_consumer")
-		disconnected.Store(true)
+		resynced.Store(true)
 	})
 	slow.SetReject(true)
 
@@ -192,8 +192,8 @@ func TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sequenced publication with slow voice owner = %v", err)
 	}
-	if !disconnected.Load() {
-		t.Fatal("slow voice owner was not disconnected after barrier release")
+	if !resynced.Load() {
+		t.Fatal("slow voice owner resync hook did not run after barrier release")
 	}
 }
 

@@ -1,10 +1,11 @@
 package realtime
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -32,7 +33,7 @@ const maxSyncReplayBytes = 256 << 10
 // separately captured StateVersion and ring high-water values.
 type StateSyncStrategy interface {
 	CaptureSnapshot(userID int64) (StateSnapshot, error)
-	OnHello(connection StateSyncConnection, cursor string) (SyncHello, error)
+	OnHello(connection StateSyncConnection, syncID uint64, cursor string) (SyncHello, error)
 	OnDisconnect(ref ControlConnectionRef)
 }
 
@@ -52,9 +53,7 @@ type StateSnapshot struct {
 	State        SnapshotState `json:"state"`
 }
 
-// SnapshotState is the fixed v1 authoritative state DTO. Runtime presence and
-// voice membership are initially empty until their sequenced adapters publish
-// them; clients still receive the complete persistent visibility projection.
+// SnapshotState is the fixed v1 authoritative state DTO.
 type SnapshotState struct {
 	Server           SnapshotServer            `json:"server"`
 	Self             SnapshotSelf              `json:"self"`
@@ -71,32 +70,39 @@ type SnapshotServer struct {
 	Version string `json:"version"`
 }
 
-// SnapshotSelf is the recipient's own account, role and runtime projection.
+// SnapshotSelf is the recipient's own account authority, sparse scoped
+// permissions, active mutes, and voice authority projection. Profile fields
+// (nickname, avatar, presence) live solely in state.users[self.user_id].
 type SnapshotSelf struct {
-	User              SnapshotUser            `json:"user"`
+	UserID            string                  `json:"user_id"`
+	Username          string                  `json:"username"`
 	ServerRoleKeys    []string                `json:"server_role_keys"`
 	ServerPermissions []string                `json:"server_permissions"`
-	Presence          SnapshotPresence        `json:"presence"`
+	ScopedPermissions map[string][]string     `json:"scoped_permissions"`
+	ActiveMutes       []SnapshotActiveMute    `json:"active_mutes"`
 	VoiceAuthority    *SnapshotVoiceAuthority `json:"voice_authority"`
 }
 
-// SnapshotUser is one credential-free user identity.
-type SnapshotUser struct {
-	ID       string  `json:"id"`
-	Username string  `json:"username"`
-	Nickname string  `json:"nickname"`
-	Avatar   *string `json:"avatar"`
+// SnapshotActiveMute describes one currently active moderation mute affecting
+// the recipient user.
+type SnapshotActiveMute struct {
+	ID        string     `json:"id"`
+	Scope     eventScope `json:"scope"`
+	Kind      string     `json:"kind"`
+	Reason    string     `json:"reason"`
+	ExpiresAt *int64     `json:"expires_at"`
 }
 
-// SnapshotPresence is the v1 server-global presence representation.
+// SnapshotPresence is the v1 server-global presence representation. Activity is
+// serialized as null when absent.
 type SnapshotPresence struct {
 	Status   string            `json:"status"`
-	Activity *PresenceActivity `json:"activity,omitempty"`
+	Activity *PresenceActivity `json:"activity"`
 }
 
-// SnapshotUserPresence is another user's privacy-projected identity/presence.
+// SnapshotUserPresence is one user's privacy-projected identity and presence.
 type SnapshotUserPresence struct {
-	UserID   string           `json:"user_id"`
+	ID       string           `json:"id"`
 	Nickname string           `json:"nickname"`
 	Avatar   *string          `json:"avatar"`
 	Presence SnapshotPresence `json:"presence"`
@@ -108,6 +114,8 @@ type SnapshotRole struct {
 	DisplayName string `json:"display_name"`
 	Rank        int64  `json:"rank"`
 	Builtin     bool   `json:"builtin"`
+	Version     string `json:"version"`
+	ETag        string `json:"etag"`
 }
 
 // SnapshotGroup is one visible channel group.
@@ -117,6 +125,7 @@ type SnapshotGroup struct {
 	Position   int64  `json:"position"`
 	Visibility string `json:"visibility"`
 	Version    string `json:"version"`
+	ETag       string `json:"etag"`
 }
 
 // SnapshotChannel is one visible channel.
@@ -131,24 +140,26 @@ type SnapshotChannel struct {
 	Position   int64   `json:"position"`
 	Pinned     bool    `json:"pinned"`
 	Version    string  `json:"version"`
+	ETag       string  `json:"etag"`
 }
 
-// SnapshotVoiceMembership is one visible runtime membership. It remains empty
-// until the voice authority adapter starts publishing memberships.
+// SnapshotVoiceMembership is one visible runtime voice membership.
 type SnapshotVoiceMembership struct {
 	UserID    string `json:"user_id"`
 	ChannelID string `json:"channel_id"`
 	JoinedAt  int64  `json:"joined_at"`
 }
 
-// SnapshotVoiceAuthority is the recipient-owned complete authority tuple. IDs
-// and generations use decimal strings because they are snowflake/protocol
-// identifiers, while joined_at remains a Unix-millisecond number.
+// SnapshotVoiceAuthority is the recipient-owned complete authority tuple,
+// including detached grace state when the owning WS disconnected abnormally.
 type SnapshotVoiceAuthority struct {
-	ChannelID                string `json:"channel_id"`
-	ControlConnectionID      string `json:"control_connection_id"`
-	VoiceSessionID           string `json:"voice_session_id"`
-	VoiceAuthorityGeneration string `json:"voice_authority_generation"`
+	ChannelID                string  `json:"channel_id"`
+	VoiceSessionID           string  `json:"voice_session_id"`
+	VoiceAuthorityGeneration string  `json:"voice_authority_generation"`
+	DeviceID                 string  `json:"device_id"`
+	State                    string  `json:"state"`
+	ControlConnectionID      *string `json:"control_connection_id"`
+	DetachExpiresAt          *int64  `json:"detach_expires_at"`
 }
 
 // SyncHello reports whether a hello requires a replacement HTTP snapshot. A
@@ -234,7 +245,7 @@ func (s *FullSnapshotSyncStrategy) CaptureSnapshot(userID int64) (StateSnapshot,
 		StreamEpoch:  checkpoint.StreamEpoch,
 		GEID:         strconv.FormatUint(checkpoint.GEID, 10),
 		StateVersion: strconv.FormatUint(version.Number(), 10),
-		State:        snapshotStateFor(userID, version, s.visibility),
+		State:        snapshotStateFor(userID, version, s.visibility, s.publication.now()),
 	}, nil
 }
 
@@ -261,23 +272,28 @@ func (s *FullSnapshotSyncStrategy) IssueStateCursor(userID int64, version *State
 }
 
 // OnHello validates cursor and registers connection under one publication
-// capture. A valid cursor atomically queues retained replay, sync.complete and
-// any live events published while replay was encoded. Cursor mismatches require
-// a fresh snapshot without installing a subscription.
-func (s *FullSnapshotSyncStrategy) OnHello(connection StateSyncConnection, cursor string) (SyncHello, error) {
-	if s == nil || connection == nil {
+// capture for syncID. It supports both initial sync and Live in-place resync:
+// any previous subscription for the same connection is replaced cleanly, and
+// replay budget overflows soft-downgrade to sync.required("replay_too_large").
+func (s *FullSnapshotSyncStrategy) OnHello(connection StateSyncConnection, syncID uint64, cursor string) (SyncHello, error) {
+	if s == nil || connection == nil || syncID == 0 {
 		return SyncHello{}, ErrInvalidStateSync
 	}
 	ref := connection.ControlRef()
 	if !validConnectionRef(ref) {
 		return SyncHello{}, ErrInvalidConnection
 	}
+	// Stop any prior Live subscription immediately before validating cursor so
+	// old-generation events cannot race a Live in-place resync attempt.
+	s.eventBus.unsubscribe(ref)
+	connection.ClearStateLane()
+
 	userID := ref.UserID
 	parsed, err := s.signer.Parse(userID, cursor)
 	if err != nil {
 		return SyncHello{RequiredReason: syncRequiredReason(err)}, nil
 	}
-	capture, attempt, requiredReason, err := s.beginSync(connection, parsed)
+	capture, attempt, requiredReason, err := s.beginSync(connection, syncID, parsed)
 	if err != nil {
 		return SyncHello{}, err
 	}
@@ -290,10 +306,10 @@ func (s *FullSnapshotSyncStrategy) OnHello(connection StateSyncConnection, curso
 		}
 	}()
 	s.callHook(SyncAfterRegistration)
-	frames, err := s.replayFrames(userID, capture.version, capture.events)
+	frames, err := s.replayFrames(syncID, userID, capture.version, capture.events)
 	if err != nil {
-		if errors.Is(err, ErrEventConsumerSlow) {
-			connection.DisconnectSlowConsumer()
+		if errors.Is(err, ErrReplayTooLarge) {
+			return SyncHello{RequiredReason: "replay_too_large"}, nil
 		}
 		return SyncHello{}, err
 	}
@@ -301,12 +317,18 @@ func (s *FullSnapshotSyncStrategy) OnHello(connection StateSyncConnection, curso
 	if err != nil {
 		return SyncHello{}, err
 	}
-	complete, err := syncCompleteFrame(completeCursor)
+	complete, err := syncCompleteFrame(syncID, completeCursor, capture.version.Checkpoint().StreamEpoch, capture.highWater, capture.version.Number())
 	if err != nil {
 		return SyncHello{}, err
 	}
 	frames = append(frames, complete)
 	if err := s.eventBus.completeSync(attempt, frames); err != nil {
+		if errors.Is(err, ErrReplayTooLarge) {
+			return SyncHello{RequiredReason: "replay_too_large"}, nil
+		}
+		if errors.Is(err, ErrVisibilityChangedDuringSync) {
+			return SyncHello{RequiredReason: "visibility_changed"}, nil
+		}
 		return SyncHello{}, err
 	}
 	attempt = nil
@@ -333,7 +355,7 @@ type syncPublicationCapture struct {
 // subscription before releasing StatePublication's read lock. A concurrent
 // Commit therefore falls entirely before replay capture or into pending live
 // delivery.
-func (s *FullSnapshotSyncStrategy) beginSync(connection StateSyncConnection, cursor Cursor) (syncPublicationCapture, *eventSyncAttempt, string, error) {
+func (s *FullSnapshotSyncStrategy) beginSync(connection StateSyncConnection, syncID uint64, cursor Cursor) (syncPublicationCapture, *eventSyncAttempt, string, error) {
 	s.publication.mu.RLock()
 	defer s.publication.mu.RUnlock()
 	if s.publication.eventBus != s.eventBus {
@@ -356,15 +378,17 @@ func (s *FullSnapshotSyncStrategy) beginSync(connection StateSyncConnection, cur
 	if !replayable {
 		return syncPublicationCapture{}, nil, "ring_miss", nil
 	}
-	attempt, err := s.eventBus.beginSync(connection, version)
+	attempt, err := s.eventBus.beginSync(connection, syncID, version)
 	if err != nil {
 		return syncPublicationCapture{}, nil, "", err
 	}
 	return syncPublicationCapture{version: version, events: replay, highWater: highWater, visibilityEpoch: visibilityEpoch}, attempt, "", nil
 }
 
-// replayFrames groups materialized events into bounded sync.replay frames.
-func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVersion, events []StateEvent) ([][]byte, error) {
+// replayFrames groups cursor-free materialized events into bounded sync.replay
+// frames carrying syncID. Budget overflows return ErrReplayTooLarge for soft
+// downgrade instead of killing the connection.
+func (s *FullSnapshotSyncStrategy) replayFrames(syncID uint64, userID int64, version *StateVersion, events []StateEvent) ([][]byte, error) {
 	var frames [][]byte
 	var batch []json.RawMessage
 	var from, to uint64
@@ -374,18 +398,15 @@ func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVers
 		if len(batch) == 0 {
 			return nil
 		}
-		encoded, err := syncReplayFrame(from, to, batch)
+		encoded, err := syncReplayFrame(syncID, from, to, batch)
 		if err != nil {
 			return err
 		}
 		if len(encoded) > maxSyncReplayBytes {
 			return ErrStateEventTooLarge
 		}
-		// Reserve one queue item for sync.complete. Pending live events share the
-		// remaining budget and make completeSync reject the connection if they fill
-		// it while replay is encoded.
 		if len(frames)+1 >= MaxWebSocketStateItems || frameBytes+len(encoded) > MaxWebSocketStateBytes {
-			return ErrEventConsumerSlow
+			return ErrReplayTooLarge
 		}
 		frames = append(frames, encoded)
 		frameBytes += len(encoded)
@@ -397,11 +418,7 @@ func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVers
 		if !eventVisibleTo(userID, event, version, s.visibility) {
 			continue
 		}
-		cursor, err := s.signer.Issue(userID, Checkpoint{StreamEpoch: version.Checkpoint().StreamEpoch, GEID: event.GEID}, cursorEpochForEvent(event, userID, version))
-		if err != nil {
-			return nil, err
-		}
-		encoded, err := encodeEventForRecipient(event, userID, version, cursor)
+		encoded, err := encodeReplayEventForRecipient(event, userID, version)
 		if err != nil {
 			return nil, err
 		}
@@ -411,7 +428,7 @@ func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVers
 		}
 		candidateBytes := batchBytes + len(encoded)
 		candidateCount := len(batch) + 1
-		if len(batch) != 0 && syncReplayFrameSize(candidateFrom, event.GEID, candidateBytes, candidateCount) > maxSyncReplayBytes {
+		if len(batch) != 0 && syncReplayFrameSize(syncID, candidateFrom, event.GEID, candidateBytes, candidateCount) > maxSyncReplayBytes {
 			if err := flush(); err != nil {
 				return nil, err
 			}
@@ -419,7 +436,7 @@ func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVers
 			candidateBytes = len(encoded)
 			candidateCount = 1
 		}
-		if syncReplayFrameSize(candidateFrom, event.GEID, candidateBytes, candidateCount) > maxSyncReplayBytes {
+		if syncReplayFrameSize(syncID, candidateFrom, event.GEID, candidateBytes, candidateCount) > maxSyncReplayBytes {
 			return nil, ErrStateEventTooLarge
 		}
 		if len(batch) == 0 {
@@ -437,42 +454,57 @@ func (s *FullSnapshotSyncStrategy) replayFrames(userID int64, version *StateVers
 
 // syncReplayFrameSize returns the exact compact JSON size produced by
 // syncReplayFrame for already-encoded event values.
-func syncReplayFrameSize(from, to uint64, eventBytes, eventCount int) int {
-	const fixed = len(`{"type":"sync.replay","data":{"from_geid":"","to_geid":"","events":[]}}`)
+func syncReplayFrameSize(syncID, from, to uint64, eventBytes, eventCount int) int {
+	const fixed = len(`{"type":"sync.replay","data":{"sync_id":,"from_geid":"","to_geid":"","events":[]}}`)
 	commas := 0
 	if eventCount > 1 {
 		commas = eventCount - 1
 	}
-	return fixed + len(strconv.FormatUint(from, 10)) + len(strconv.FormatUint(to, 10)) + eventBytes + commas
+	return fixed + len(strconv.FormatUint(syncID, 10)) + len(strconv.FormatUint(from, 10)) + len(strconv.FormatUint(to, 10)) + eventBytes + commas
 }
 
-// syncReplayFrame serializes one complete bounded wire chunk. Size probes use
-// this exact envelope so from/to fields and outer framing cannot exceed 256 KiB.
-func syncReplayFrame(from, to uint64, events []json.RawMessage) ([]byte, error) {
+// syncReplayFrame serializes one complete bounded wire chunk carrying sync_id.
+func syncReplayFrame(syncID, from, to uint64, events []json.RawMessage) ([]byte, error) {
 	return json.Marshal(struct {
 		Type string `json:"type"`
 		Data struct {
+			SyncID   uint64            `json:"sync_id"`
 			FromGEID string            `json:"from_geid"`
 			ToGEID   string            `json:"to_geid"`
 			Events   []json.RawMessage `json:"events"`
 		} `json:"data"`
 	}{Type: "sync.replay", Data: struct {
+		SyncID   uint64            `json:"sync_id"`
 		FromGEID string            `json:"from_geid"`
 		ToGEID   string            `json:"to_geid"`
 		Events   []json.RawMessage `json:"events"`
-	}{FromGEID: strconv.FormatUint(from, 10), ToGEID: strconv.FormatUint(to, 10), Events: events}})
+	}{SyncID: syncID, FromGEID: strconv.FormatUint(from, 10), ToGEID: strconv.FormatUint(to, 10), Events: events}})
 }
 
-// syncCompleteFrame serializes the durable cursor at replay high-water.
-func syncCompleteFrame(cursor string) ([]byte, error) {
+// syncCompleteFrame serializes the authoritative checkpoint at replay high-water.
+func syncCompleteFrame(syncID uint64, cursor, streamEpoch string, geid, stateVersion uint64) ([]byte, error) {
 	return json.Marshal(struct {
 		Type string `json:"type"`
 		Data struct {
-			Cursor string `json:"cursor"`
+			SyncID       uint64 `json:"sync_id"`
+			Cursor       string `json:"cursor"`
+			StreamEpoch  string `json:"stream_epoch"`
+			GEID         string `json:"geid"`
+			StateVersion string `json:"state_version"`
 		} `json:"data"`
 	}{Type: "sync.complete", Data: struct {
-		Cursor string `json:"cursor"`
-	}{Cursor: cursor}})
+		SyncID       uint64 `json:"sync_id"`
+		Cursor       string `json:"cursor"`
+		StreamEpoch  string `json:"stream_epoch"`
+		GEID         string `json:"geid"`
+		StateVersion string `json:"state_version"`
+	}{
+		SyncID:       syncID,
+		Cursor:       cursor,
+		StreamEpoch:  streamEpoch,
+		GEID:         strconv.FormatUint(geid, 10),
+		StateVersion: strconv.FormatUint(stateVersion, 10),
+	}})
 }
 
 // callHook invokes the sync hook without retaining its configuration lock.
@@ -485,19 +517,15 @@ func (s *FullSnapshotSyncStrategy) callHook(stage SyncStage) {
 	}
 }
 
-// SnapshotHandler handles authenticated GET /api/v0/state/snapshot.
-//
-// Errors:
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1009 internal: state capture failed
+// SnapshotHandler handles authenticated GET /api/v1/state/snapshot.
 func SnapshotHandler(strategy func() StateSyncStrategy) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		if strategy == nil {
-			return echo.NewHTTPError(http.StatusServiceUnavailable, "state sync unavailable")
+			return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "state sync unavailable", 2)
 		}
 		current := strategy()
 		if current == nil {
-			return echo.NewHTTPError(http.StatusServiceUnavailable, "state sync unavailable")
+			return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "state sync unavailable", 2)
 		}
 		snapshot, err := current.CaptureSnapshot(principal.UserID)
 		if err != nil {
@@ -508,15 +536,29 @@ func SnapshotHandler(strategy func() StateSyncStrategy) echo.HandlerFunc {
 	})
 }
 
-// snapshotStateFor builds the fixed replacement state from one immutable view.
-func snapshotStateFor(userID int64, version *StateVersion, visibility *VisibilityResolver) SnapshotState {
+// snapshotStateFor builds the fixed v1 replacement state from one immutable view.
+func snapshotStateFor(userID int64, version *StateVersion, visibility *VisibilityResolver, nowMillis int64) SnapshotState {
 	selfUser, _ := version.User(userID)
+	serverRoles := make([]string, 0)
+	for _, binding := range version.Bindings(userID) {
+		if binding.Scope.Type == "server" {
+			serverRoles = append(serverRoles, binding.RoleKey)
+		}
+	}
+	sort.Strings(serverRoles)
+	serverPerms := snapshotServerPermissions(serverRoles, version)
+	isOwner := slices.Contains(serverRoles, "owner")
+
 	state := SnapshotState{
 		Server: SnapshotServer{Name: "ZephyrVox", Version: versioninfo.Version},
 		Self: SnapshotSelf{
-			User:           snapshotUser(selfUser),
-			Presence:       snapshotPresenceFor(userID, userID, version),
-			VoiceAuthority: snapshotVoiceAuthorityFor(userID, version),
+			UserID:            strconv.FormatInt(selfUser.ID, 10),
+			Username:          selfUser.Username,
+			ServerRoleKeys:    serverRoles,
+			ServerPermissions: serverPerms,
+			ScopedPermissions: make(map[string][]string),
+			ActiveMutes:       snapshotActiveMutesFor(userID, version, nowMillis),
+			VoiceAuthority:    snapshotVoiceAuthorityFor(userID, version),
 		},
 		Users:            []SnapshotUserPresence{},
 		Roles:            []SnapshotRole{},
@@ -524,28 +566,43 @@ func snapshotStateFor(userID int64, version *StateVersion, visibility *Visibilit
 		Channels:         []SnapshotChannel{},
 		VoiceMemberships: []SnapshotVoiceMembership{},
 	}
-	for _, binding := range version.Bindings(userID) {
-		if binding.Scope.Type == "server" {
-			state.Self.ServerRoleKeys = append(state.Self.ServerRoleKeys, binding.RoleKey)
-		}
-	}
-	sort.Strings(state.Self.ServerRoleKeys)
-	state.Self.ServerPermissions = snapshotServerPermissions(state.Self.ServerRoleKeys, version)
+
 	for _, user := range version.Users() {
 		state.Users = append(state.Users, snapshotUserPresenceFor(userID, user.ID, version))
 	}
 	for _, role := range version.Roles() {
-		state.Roles = append(state.Roles, SnapshotRole{Key: role.Key, DisplayName: role.DisplayName, Rank: role.Rank, Builtin: role.Builtin})
+		etag, _ := EntityETag("role", role.Key, role.Version)
+		state.Roles = append(state.Roles, SnapshotRole{
+			Key:         role.Key,
+			DisplayName: role.DisplayName,
+			Rank:        role.Rank,
+			Builtin:     role.Builtin,
+			Version:     strconv.FormatInt(role.Version, 10),
+			ETag:        etag,
+		})
 	}
+
 	groups := version.Groups()
 	sort.Slice(groups, func(i, j int) bool { return groups[i].ID < groups[j].ID })
+	visibleGroups := make([]Group, 0, len(groups))
 	for _, group := range groups {
 		if visibility.CanSeeGroup(userID, group.ID, version) {
-			state.Groups = append(state.Groups, SnapshotGroup{ID: strconv.FormatInt(group.ID, 10), Name: group.Name, Position: group.Position, Visibility: group.Visibility, Version: strconv.FormatInt(group.Version, 10)})
+			etag, _ := NumericEntityETag("group", group.ID, group.Version)
+			state.Groups = append(state.Groups, SnapshotGroup{
+				ID:         strconv.FormatInt(group.ID, 10),
+				Name:       group.Name,
+				Position:   group.Position,
+				Visibility: group.Visibility,
+				Version:    strconv.FormatInt(group.Version, 10),
+				ETag:       etag,
+			})
+			visibleGroups = append(visibleGroups, group)
 		}
 	}
+
 	channels := version.Channels()
 	sort.Slice(channels, func(i, j int) bool { return channels[i].ID < channels[j].ID })
+	visibleChannels := make([]Channel, 0, len(channels))
 	for _, channel := range channels {
 		if !visibility.CanAccessChannel(userID, channel.ID, version) {
 			continue
@@ -555,14 +612,170 @@ func snapshotStateFor(userID int64, version *StateVersion, visibility *Visibilit
 			id := strconv.FormatInt(*channel.GroupID, 10)
 			groupID = &id
 		}
-		state.Channels = append(state.Channels, SnapshotChannel{ID: strconv.FormatInt(channel.ID, 10), GroupID: groupID, Name: channel.Name, Mode: channel.Mode, Temporary: channel.Temporary, Visibility: channel.Visibility, Capacity: channel.Capacity, Position: channel.Position, Pinned: channel.Pinned, Version: strconv.FormatInt(channel.Version, 10)})
+		etag, _ := NumericEntityETag("channel", channel.ID, channel.Version)
+		state.Channels = append(state.Channels, SnapshotChannel{
+			ID:         strconv.FormatInt(channel.ID, 10),
+			GroupID:    groupID,
+			Name:       channel.Name,
+			Mode:       channel.Mode,
+			Temporary:  channel.Temporary,
+			Visibility: channel.Visibility,
+			Capacity:   channel.Capacity,
+			Position:   channel.Position,
+			Pinned:     channel.Pinned,
+			Version:    strconv.FormatInt(channel.Version, 10),
+			ETag:       etag,
+		})
+		visibleChannels = append(visibleChannels, channel)
 	}
+
+	if !isOwner {
+		state.Self.ScopedPermissions = snapshotScopedPermissions(userID, serverPerms, visibleGroups, visibleChannels, version)
+	}
+
 	for _, authority := range version.VoiceAuthorities() {
 		if visibility.CanAccessChannel(userID, authority.ChannelID, version) {
-			state.VoiceMemberships = append(state.VoiceMemberships, SnapshotVoiceMembership{UserID: strconv.FormatInt(authority.UserID, 10), ChannelID: strconv.FormatInt(authority.ChannelID, 10), JoinedAt: authority.JoinedAt})
+			state.VoiceMemberships = append(state.VoiceMemberships, SnapshotVoiceMembership{
+				UserID:    strconv.FormatInt(authority.UserID, 10),
+				ChannelID: strconv.FormatInt(authority.ChannelID, 10),
+				JoinedAt:  authority.JoinedAt,
+			})
 		}
 	}
 	return state
+}
+
+// snapshotActiveMutesFor projects all currently unexpired moderation mutes
+// targeting userID from version.
+func snapshotActiveMutesFor(userID int64, version *StateVersion, nowMillis int64) []SnapshotActiveMute {
+	mutes := make([]SnapshotActiveMute, 0)
+	if version == nil || userID <= 0 {
+		return mutes
+	}
+	for _, mute := range version.persistent.mutesByUser[userID] {
+		if mute.ExpiresAt != nil && nowMillis > 0 && *mute.ExpiresAt <= nowMillis {
+			continue
+		}
+		mutes = append(mutes, SnapshotActiveMute{
+			ID:        strconv.FormatInt(mute.ID, 10),
+			Scope:     stateEventScope(mute.Scope),
+			Kind:      mute.Kind,
+			Reason:    mute.Reason,
+			ExpiresAt: cloneInt64(mute.ExpiresAt),
+		})
+	}
+	return mutes
+}
+
+// snapshotScopedPermissions builds the sparse scoped_permissions map containing
+// only groups and channels whose effective permissions differ from their
+// inherited parent permissions.
+func snapshotScopedPermissions(userID int64, serverPerms []string, groups []Group, channels []Channel, version *StateVersion) map[string][]string {
+	scoped := make(map[string][]string)
+	bindings := version.Bindings(userID)
+	serverGroupPerms := filterScopePermissions("group", serverPerms)
+	serverChanPerms := filterScopePermissions("channel", serverPerms)
+	groupEffective := make(map[int64][]string, len(groups))
+
+	for _, group := range groups {
+		scope := Scope{Type: "group", ID: group.ID}
+		perms := resolveScopePermissions(scope, bindings, version)
+		groupEffective[group.ID] = perms
+		if !slices.Equal(perms, serverGroupPerms) {
+			scoped[scope.Key()] = perms
+		}
+	}
+	for _, channel := range channels {
+		scope := Scope{Type: "channel", ID: channel.ID}
+		perms := resolveScopePermissions(scope, bindings, version)
+		parentPerms := serverChanPerms
+		if channel.GroupID != nil {
+			if gp, ok := groupEffective[*channel.GroupID]; ok {
+				parentPerms = filterScopePermissions("channel", gp)
+			} else {
+				parentPerms = filterScopePermissions("channel", resolveScopePermissions(Scope{Type: "group", ID: *channel.GroupID}, bindings, version))
+			}
+		}
+		if !slices.Equal(perms, parentPerms) {
+			scoped[scope.Key()] = perms
+		}
+	}
+	return scoped
+}
+
+// resolveScopePermissions evaluates userID's effective permission union at a
+// group or channel scope against version's nearest local permission config.
+func resolveScopePermissions(target Scope, bindings []RoleBinding, version *StateVersion) []string {
+	config, ok := effectiveScopeConfig(target, version)
+	if !ok {
+		return []string{}
+	}
+	var grants map[string][]string
+	if json.Unmarshal([]byte(config.Config), &grants) != nil || grants == nil {
+		return []string{}
+	}
+	seen := make(map[string]struct{})
+	perms := make([]string, 0)
+	var parentGroupID *int64
+	if target.Type == "channel" {
+		if ch, exists := version.Channel(target.ID); exists {
+			parentGroupID = ch.GroupID
+		}
+	}
+	for _, binding := range bindings {
+		applies := binding.Scope.Type == "server"
+		if !applies && target.Type == "group" {
+			applies = binding.Scope.Type == "group" && binding.Scope.ID == target.ID
+		}
+		if !applies && target.Type == "channel" {
+			applies = (binding.Scope.Type == "channel" && binding.Scope.ID == target.ID) ||
+				(binding.Scope.Type == "group" && parentGroupID != nil && binding.Scope.ID == *parentGroupID)
+		}
+		if !applies {
+			continue
+		}
+		for _, raw := range grants[binding.RoleKey] {
+			p := rbac.Permission(raw)
+			if !rbac.IsKnown(p) || !rbac.AllowedAtScope(target.Type, p) {
+				continue
+			}
+			if _, dup := seen[raw]; dup {
+				continue
+			}
+			seen[raw] = struct{}{}
+			perms = append(perms, raw)
+		}
+	}
+	sort.Strings(perms)
+	return perms
+}
+
+// effectiveScopeConfig finds the nearest local permission config for target.
+func effectiveScopeConfig(target Scope, version *StateVersion) (PermissionConfig, bool) {
+	if config, ok := version.Config(target); ok {
+		return config, true
+	}
+	if target.Type == "channel" {
+		if ch, ok := version.Channel(target.ID); ok && ch.GroupID != nil {
+			if config, ok := version.Config(Scope{Type: "group", ID: *ch.GroupID}); ok {
+				return config, true
+			}
+		}
+	}
+	return version.Config(Scope{Type: "server"})
+}
+
+// filterScopePermissions retains sorted permissions applicable at scopeType.
+func filterScopePermissions(scopeType string, perms []string) []string {
+	filtered := make([]string, 0, len(perms))
+	for _, raw := range perms {
+		p := rbac.Permission(raw)
+		if rbac.IsKnown(p) && rbac.AllowedAtScope(scopeType, p) {
+			filtered = append(filtered, raw)
+		}
+	}
+	sort.Strings(filtered)
+	return filtered
 }
 
 // snapshotVoiceAuthorityFor projects the recipient's own authoritative binding.
@@ -580,26 +793,43 @@ func snapshotVoiceAuthorityValue(authority *VoiceAuthority) *SnapshotVoiceAuthor
 	if authority == nil {
 		return nil
 	}
+	state := authority.State
+	if state == "" {
+		state = VoiceAuthorityAttached
+	}
+	var controlID *string
+	if state == VoiceAuthorityAttached && authority.ControlConnectionID != [16]byte{} {
+		v := hex.EncodeToString(authority.ControlConnectionID[:])
+		controlID = &v
+	}
+	var detachExpiresAt *int64
+	if state == VoiceAuthorityDetached && authority.DetachExpiresAt > 0 {
+		v := authority.DetachExpiresAt
+		detachExpiresAt = &v
+	}
 	return &SnapshotVoiceAuthority{
 		ChannelID:                strconv.FormatInt(authority.ChannelID, 10),
-		ControlConnectionID:      fmt.Sprintf("%x", authority.ControlConnectionID),
-		VoiceSessionID:           fmt.Sprintf("%x", authority.VoiceSessionID),
+		VoiceSessionID:           hex.EncodeToString(authority.VoiceSessionID[:]),
 		VoiceAuthorityGeneration: strconv.FormatUint(authority.VoiceAuthorityGeneration, 10),
+		DeviceID:                 authority.DeviceID,
+		State:                    state,
+		ControlConnectionID:      controlID,
+		DetachExpiresAt:          detachExpiresAt,
 	}
 }
 
 // SnapshotUserPresenceFor exposes the canonical privacy projection used by
-// snapshot serialization, visibility fragments and user/presence event
-// materialization. recipientID receives private activity only for itself.
+// snapshot serialization and user/presence event materialization. recipientID
+// receives private activity and invisible status only for itself.
 func SnapshotUserPresenceFor(recipientID, subjectID int64, version *StateVersion) SnapshotUserPresence {
 	return snapshotUserPresenceFor(recipientID, subjectID, version)
 }
 
 // SnapshotSelfFor returns the complete recipient-owned snapshot subdocument.
-// It is used by targeted self.updated events after permission or profile
+// It is used by targeted self.updated events after permission, mute, or profile
 // mutations, so those events use exactly the snapshot representation.
 func SnapshotSelfFor(userID int64, version *StateVersion) SnapshotSelf {
-	return snapshotStateFor(userID, version, NewVisibilityResolver()).Self
+	return snapshotStateFor(userID, version, NewVisibilityResolver(), time.Now().UnixMilli()).Self
 }
 
 // snapshotUserPresenceFor projects subject's presence for recipient. Invisible
@@ -613,7 +843,7 @@ func snapshotUserPresenceFor(recipientID, subjectID int64, version *StateVersion
 // without retaining the complete StateVersion in the replay ring.
 func snapshotUserPresenceFromState(recipientID int64, state eventSubjectState) SnapshotUserPresence {
 	return SnapshotUserPresence{
-		UserID:   strconv.FormatInt(state.user.ID, 10),
+		ID:       strconv.FormatInt(state.user.ID, 10),
 		Nickname: state.user.Nickname,
 		Avatar:   cloneString(state.user.Avatar),
 		Presence: snapshotPresenceValue(recipientID, state.user.ID, state.presence),
@@ -671,10 +901,9 @@ func snapshotServerPermissions(roleKeys []string, version *StateVersion) []strin
 	return permissions
 }
 
-// encodeEventForRecipient applies v1's recipient-specific user/presence
-// projection before serializing an otherwise immutable ring event.
-func encodeEventForRecipient(event StateEvent, recipientID int64, version *StateVersion, cursor string) ([]byte, error) {
-	data := event.Data
+// projectedEventPayload applies v1's recipient-specific user/presence
+// projection to event's JSON payload.
+func projectedEventPayload(event StateEvent, recipientID int64, version *StateVersion) (json.RawMessage, error) {
 	if event.SubjectUserID > 0 && (event.EventType == "user.created" || event.EventType == "user.updated" || event.EventType == "presence.updated") {
 		var projectedUser SnapshotUserPresence
 		if event.subjectState != nil {
@@ -682,20 +911,30 @@ func encodeEventForRecipient(event StateEvent, recipientID int64, version *State
 		} else {
 			projectedUser = SnapshotUserPresenceFor(recipientID, event.SubjectUserID, version)
 		}
-		projected, err := json.Marshal(struct {
+		return json.Marshal(struct {
 			User SnapshotUserPresence `json:"user"`
 		}{User: projectedUser})
-		if err != nil {
-			return nil, err
-		}
-		data = projected
+	}
+	return event.Data, nil
+}
+
+// encodeEventForRecipient encodes one live state.event wire frame with cursor.
+func encodeEventForRecipient(event StateEvent, recipientID int64, version *StateVersion, cursor string) ([]byte, error) {
+	data, err := projectedEventPayload(event, recipientID, version)
+	if err != nil {
+		return nil, err
 	}
 	return event.EncodedWithDataAndCursor(data, cursor)
 }
 
-// snapshotUser converts the store projection's credential-free user DTO.
-func snapshotUser(user User) SnapshotUser {
-	return SnapshotUser{ID: strconv.FormatInt(user.ID, 10), Username: user.Username, Nickname: user.Nickname, Avatar: user.Avatar}
+// encodeReplayEventForRecipient encodes one cursor-free element for
+// sync.replay.data.events[].
+func encodeReplayEventForRecipient(event StateEvent, recipientID int64, version *StateVersion) ([]byte, error) {
+	data, err := projectedEventPayload(event, recipientID, version)
+	if err != nil {
+		return nil, err
+	}
+	return event.EncodedReplayItem(data)
 }
 
 // eventsAfterCapture mirrors StateRing.EventsAfter for an immutable publication
@@ -722,7 +961,7 @@ func eventsAfterCapture(events []StateEvent, highWater, geid uint64) ([]StateEve
 
 // eventVisibleTo applies the same immutable resolver used by snapshots.
 func eventVisibleTo(userID int64, event StateEvent, version *StateVersion, visibility *VisibilityResolver) bool {
-	if event.DeliveryPolicy == StateDeliveryDirectTransition || event.DeliveryPolicy == StateDeliveryUserTargeted {
+	if event.DeliveryPolicy == StateDeliveryUserTargeted {
 		return event.RecipientUserID == userID
 	}
 	if event.DeliveryPolicy == StateDeliveryVisibleBefore {

@@ -20,9 +20,16 @@ var (
 	// ErrSyncAttemptClosed is returned when disconnect or shutdown invalidated a
 	// sync attempt before its replay batch reached the connection queue.
 	ErrSyncAttemptClosed = errors.New("realtime: sync attempt closed")
-	// ErrEventConsumerSlow is returned after one connection cannot admit its
-	// bounded replay/live handoff. The global publication remains committed.
+	// ErrEventConsumerSlow is returned after a dead or completely unavailable
+	// connection cannot admit its bounded handoff.
 	ErrEventConsumerSlow = errors.New("realtime: event consumer slow")
+	// ErrReplayTooLarge signals that a replay/live handoff exceeded the bounded
+	// state-lane budget and should soft-downgrade to sync.required rather than
+	// killing the WebSocket connection.
+	ErrReplayTooLarge = errors.New("realtime: replay too large")
+	// ErrVisibilityChangedDuringSync signals that the user's visible scope set
+	// changed while replay was being encoded and requires a fresh snapshot.
+	ErrVisibilityChangedDuringSync = errors.New("realtime: visibility changed during sync")
 )
 
 // StateDeliveryPolicy controls final queue handling for one state item.
@@ -38,19 +45,12 @@ const (
 	// StateDeliveryVisibleBefore identifies sanitized delete tombstones selected
 	// from the resource's pre-mutation visible recipient set.
 	StateDeliveryVisibleBefore
-	// StateDeliveryDirectTransition identifies sanitized visibility transition
-	// events addressed directly to one user rather than resolved by scope ACL.
-	StateDeliveryDirectTransition
-	// StateDeliveryUserTargeted identifies a non-transition event addressed to
-	// exactly one user. It uses ordinary cursor semantics and is never pruned as
-	// a visibility replacement control item.
+	// StateDeliveryUserTargeted identifies an event addressed to exactly one
+	// user (such as self.updated or voice.authority.updated).
 	StateDeliveryUserTargeted
 )
 
-// StateQueueItem is one immutable connection-local delivery unit. Scope and
-// policy let a visibility revoke prune unclaimed private payload atomically;
-// recipient, generation and cursor epoch retain the final-delivery proof needed
-// by direct transitions in the next visibility layer.
+// StateQueueItem is one immutable connection-local delivery unit.
 type StateQueueItem struct {
 	Frame                 []byte
 	Scope                 Scope
@@ -62,18 +62,22 @@ type StateQueueItem struct {
 }
 
 // StateSyncConnection is one exact control-connection generation's bounded
-// state delivery sink. ApplyStateBatch must prune revoked scopes and append the
-// full item batch under one non-blocking queue gate; DisconnectSlowConsumer must
-// converge on ConnectionCoordinator.BeginDisconnect rather than writing a
-// socket directly.
+// state delivery sink. Implementations must never block or perform socket I/O
+// inside EventBus callbacks.
 type StateSyncConnection interface {
 	// ControlRef returns the immutable connection identity for this sink.
 	ControlRef() ControlConnectionRef
 	// ApplyStateBatch prunes unclaimed visible-after items for revoked scopes,
-	// then atomically admits items in slice order. A false result may retain the
-	// privacy-preserving prune but must not retain a partial append.
+	// then atomically admits items in slice order.
 	ApplyStateBatch(revoked []Scope, items []StateQueueItem) bool
-	// DisconnectSlowConsumer requests this connection's terminal 4006 close.
+	// ClearStateLane empties unclaimed frames in the state lane without touching
+	// response, ping/pong, or terminal lanes (TCP FIFO barrier for resync).
+	ClearStateLane()
+	// RequireResync transitions a Live connection into ResyncRequired and
+	// enqueues sync.required { sync_id, reason, jitter_ms? }.
+	RequireResync(syncID uint64, reason string, jitterMS int)
+	// DisconnectSlowConsumer requests this connection's terminal 4006 close when
+	// the write pump itself is unavailable.
 	DisconnectSlowConsumer()
 }
 
@@ -83,6 +87,13 @@ const (
 	eventSubscriptionSyncing eventSubscriptionPhase = iota + 1
 	eventSubscriptionLive
 )
+
+type eventResyncTarget struct {
+	connection StateSyncConnection
+	syncID     uint64
+	reason     string
+	jitterMS   int
+}
 
 // EventBus owns process-local state subscriptions and their replay-to-live
 // delivery gates. StatePublication calls fanout while holding its publication
@@ -99,13 +110,16 @@ type EventBus struct {
 type eventSubscription struct {
 	connection StateSyncConnection
 	ref        ControlConnectionRef
+	syncID     uint64
 
-	gate            sync.Mutex
-	active          bool
-	phase           eventSubscriptionPhase
-	pending         []StateQueueItem
-	pendingBytes    int
-	visibilityEpoch uint64
+	gate              sync.Mutex
+	active            bool
+	phase             eventSubscriptionPhase
+	pending           []StateQueueItem
+	pendingBytes      int
+	visibilityEpoch   uint64
+	softOverflow      bool
+	visibilityChanged bool
 }
 
 type eventSyncAttempt struct {
@@ -144,11 +158,12 @@ func (b *EventBus) Close() {
 	}
 }
 
-// beginSync registers connection in syncing state before StatePublication
-// releases the capture lock. Later publications therefore append to pending
-// delivery instead of escaping between replay capture and live registration.
-func (b *EventBus) beginSync(connection StateSyncConnection, version *StateVersion) (*eventSyncAttempt, error) {
-	if b == nil || connection == nil || version == nil {
+// beginSync registers connection in syncing state for syncID before
+// StatePublication releases the capture lock. Any previous subscription on the
+// same ControlConnectionRef is atomically replaced to support Live in-place
+// resync without dropping the WebSocket or voice session.
+func (b *EventBus) beginSync(connection StateSyncConnection, syncID uint64, version *StateVersion) (*eventSyncAttempt, error) {
+	if b == nil || connection == nil || version == nil || syncID == 0 {
 		return nil, ErrInvalidEventBus
 	}
 	ref := connection.ControlRef()
@@ -158,38 +173,73 @@ func (b *EventBus) beginSync(connection StateSyncConnection, version *StateVersi
 	subscription := &eventSubscription{
 		connection:      connection,
 		ref:             ref,
+		syncID:          syncID,
 		active:          true,
 		phase:           eventSubscriptionSyncing,
 		visibilityEpoch: version.VisibilityEpoch(ref.UserID),
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return nil, ErrEventBusClosed
 	}
-	if _, exists := b.subscriptions[ref]; exists {
-		return nil, ErrSyncConnectionExists
-	}
+	previous := b.subscriptions[ref]
 	b.subscriptions[ref] = subscription
+	b.mu.Unlock()
+	if previous != nil {
+		previous.gate.Lock()
+		previous.active = false
+		previous.pending = nil
+		previous.pendingBytes = 0
+		previous.gate.Unlock()
+	}
 	return &eventSyncAttempt{bus: b, subscription: subscription}, nil
 }
 
 // completeSync atomically places replay frames and sync.complete before every
-// state event published after the captured high-water mark, then changes the
-// subscription to live. Any capacity failure removes only this connection.
+// state event published after the captured high-water mark, then transitions
+// the subscription to live. Budget overflow returns ErrReplayTooLarge so the
+// connection can soft-downgrade to sync.required instead of closing with 4006.
 func (b *EventBus) completeSync(attempt *eventSyncAttempt, handoff [][]byte) error {
 	if b == nil || attempt == nil || attempt.bus != b || attempt.subscription == nil {
 		return ErrInvalidEventBus
 	}
 	subscription := attempt.subscription
 	subscription.gate.Lock()
+	if subscription.visibilityChanged {
+		subscription.active = false
+		subscription.pending = nil
+		subscription.pendingBytes = 0
+		subscription.gate.Unlock()
+		b.remove(subscription)
+		return ErrVisibilityChangedDuringSync
+	}
+	if subscription.softOverflow {
+		subscription.active = false
+		subscription.pending = nil
+		subscription.pendingBytes = 0
+		subscription.gate.Unlock()
+		b.remove(subscription)
+		return ErrReplayTooLarge
+	}
 	if !subscription.active || subscription.phase != eventSubscriptionSyncing {
 		subscription.gate.Unlock()
 		return ErrSyncAttemptClosed
 	}
 	combined := controlQueueItems(handoff, subscription.ref, subscription.visibilityEpoch)
 	combined = append(combined, cloneStateQueueItems(subscription.pending)...)
-	if !stateItemBatchWithinLimits(combined) || !subscription.connection.ApplyStateBatch(nil, combined) {
+	if !stateItemBatchWithinLimits(combined) {
+		subscription.active = false
+		subscription.pending = nil
+		subscription.pendingBytes = 0
+		subscription.gate.Unlock()
+		b.remove(subscription)
+		return ErrReplayTooLarge
+	}
+	// TCP FIFO barrier: clear any leftover unclaimed state-lane frames from a
+	// previous sync generation right before inserting the new handoff batch.
+	subscription.connection.ClearStateLane()
+	if !subscription.connection.ApplyStateBatch(nil, combined) {
 		subscription.active = false
 		subscription.pending = nil
 		subscription.pendingBytes = 0
@@ -245,7 +295,7 @@ func (b *EventBus) unsubscribe(ref ControlConnectionRef) {
 	subscription.gate.Unlock()
 }
 
-// userFanoutCache caches pre-encoded frames per recipient userID within one
+// userFanoutBatch caches pre-encoded frames per recipient userID within one
 // publication so multi-device users only sign cursors and marshal frames once,
 // outside any per-subscription gate lock.
 type userFanoutBatch struct {
@@ -254,48 +304,88 @@ type userFanoutBatch struct {
 }
 
 // fanout materializes one committed publication for every registered
-// connection. The caller holds StatePublication's write lock. Encoding and
-// cursor signing run once per unique userID outside subscription gates, and
-// each subscription gate is acquired only for its own non-blocking handoff.
-// Slow consumers are returned for teardown after the publication lock releases.
-func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibilityChanges map[int64]VisibilityChange) ([]StateSyncConnection, error) {
+// connection. The caller holds StatePublication's write lock. Connections whose
+// visibility epoch changed or whose live state lane overflowed are removed from
+// the bus and returned for non-blocking sync.required downgrade after the
+// publication lock releases.
+func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibilityChanges map[int64]VisibilityChange) ([]eventResyncTarget, error) {
 	if b == nil || version == nil {
 		return nil, ErrInvalidEventBus
 	}
 	subscriptions := b.snapshotSubscriptions()
 	userBatches := make(map[int64]userFanoutBatch, len(subscriptions))
-	var slowSubscriptions []*eventSubscription
+	var resyncSubs []*eventSubscription
+	var resyncTargets []eventResyncTarget
+	visSpread := len(visibilityChanges) > 10
+	visIndex := 0
 	for _, subscription := range subscriptions {
 		userID := subscription.ref.UserID
 		visibilityChange := visibilityChanges[userID]
+		if visibilityChange.Changed() {
+			jitterMS := 0
+			if visSpread {
+				jitterMS = (visIndex * 15) % 2000
+				visIndex++
+			}
+			subscription.gate.Lock()
+			if !subscription.active {
+				subscription.gate.Unlock()
+				continue
+			}
+			subscription.active = false
+			subscription.pending = nil
+			subscription.pendingBytes = 0
+			wasLive := subscription.phase == eventSubscriptionLive
+			if !wasLive {
+				subscription.visibilityChanged = true
+			}
+			subscription.gate.Unlock()
+			resyncSubs = append(resyncSubs, subscription)
+			if wasLive {
+				resyncTargets = append(resyncTargets, eventResyncTarget{
+					connection: subscription.connection,
+					syncID:     subscription.syncID,
+					reason:     "visibility_changed",
+					jitterMS:   jitterMS,
+				})
+			}
+			continue
+		}
+
 		batch, cached := userBatches[userID]
 		if !cached {
-			items, oversized, err := b.liveItems(subscription.ref, version, events, visibilityChange)
+			items, oversized, err := b.liveItems(subscription.ref, version, events)
 			if err != nil {
 				return nil, err
 			}
 			batch = userFanoutBatch{items: items, oversized: oversized}
 			userBatches[userID] = batch
 		}
-		revoked := visibilityChange.Revoked
 		subscription.gate.Lock()
 		if !subscription.active {
 			subscription.gate.Unlock()
 			continue
 		}
-		if visibilityChange.Changed() {
-			subscription.visibilityEpoch = version.VisibilityEpoch(userID)
-		}
 		if batch.oversized {
-			if len(revoked) != 0 {
-				_ = subscription.connection.ApplyStateBatch(revoked, nil)
-			}
 			subscription.active = false
+			subscription.pending = nil
+			subscription.pendingBytes = 0
+			wasLive := subscription.phase == eventSubscriptionLive
+			if !wasLive {
+				subscription.softOverflow = true
+			}
 			subscription.gate.Unlock()
-			slowSubscriptions = append(slowSubscriptions, subscription)
+			resyncSubs = append(resyncSubs, subscription)
+			if wasLive {
+				resyncTargets = append(resyncTargets, eventResyncTarget{
+					connection: subscription.connection,
+					syncID:     subscription.syncID,
+					reason:     "slow_consumer",
+				})
+			}
 			continue
 		}
-		if len(batch.items) == 0 && len(revoked) == 0 {
+		if len(batch.items) == 0 {
 			subscription.gate.Unlock()
 			continue
 		}
@@ -303,14 +393,22 @@ func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibility
 		var deliveryErr error
 		switch subscription.phase {
 		case eventSubscriptionSyncing:
-			if !subscription.appendPending(revoked, items) {
+			if !subscription.appendPending(nil, items) {
 				subscription.active = false
-				slowSubscriptions = append(slowSubscriptions, subscription)
+				subscription.pending = nil
+				subscription.pendingBytes = 0
+				subscription.softOverflow = true
+				resyncSubs = append(resyncSubs, subscription)
 			}
 		case eventSubscriptionLive:
-			if !subscription.connection.ApplyStateBatch(revoked, items) {
+			if !subscription.connection.ApplyStateBatch(nil, items) {
 				subscription.active = false
-				slowSubscriptions = append(slowSubscriptions, subscription)
+				resyncSubs = append(resyncSubs, subscription)
+				resyncTargets = append(resyncTargets, eventResyncTarget{
+					connection: subscription.connection,
+					syncID:     subscription.syncID,
+					reason:     "slow_consumer",
+				})
 			}
 		default:
 			deliveryErr = ErrInvalidEventBus
@@ -321,12 +419,10 @@ func (b *EventBus) fanout(version *StateVersion, events []StateEvent, visibility
 		}
 	}
 
-	slow := make([]StateSyncConnection, 0, len(slowSubscriptions))
-	for _, subscription := range slowSubscriptions {
+	for _, subscription := range resyncSubs {
 		b.remove(subscription)
-		slow = append(slow, subscription.connection)
 	}
-	return slow, nil
+	return resyncTargets, nil
 }
 
 // itemsForConnection returns a slice carrying generation for each pre-encoded
@@ -347,9 +443,9 @@ func itemsForConnection(template []StateQueueItem, generation uint64) []StateQue
 // events against the same immutable visibility resolver used by snapshots and
 // replay. oversized reports connection backpressure without allocating beyond
 // the fixed state queue budget.
-func (b *EventBus) liveItems(ref ControlConnectionRef, version *StateVersion, events []StateEvent, visibilityChange VisibilityChange) ([]StateQueueItem, bool, error) {
+func (b *EventBus) liveItems(ref ControlConnectionRef, version *StateVersion, events []StateEvent) ([]StateQueueItem, bool, error) {
 	items := make([]StateQueueItem, 0, min(len(events), MaxWebSocketStateItems))
-	bytes := 0
+	totalBytes := 0
 	checkpoint := version.Checkpoint()
 	for _, event := range events {
 		if !eventVisibleTo(ref.UserID, event, version, b.visibility) {
@@ -364,15 +460,13 @@ func (b *EventBus) liveItems(ref ControlConnectionRef, version *StateVersion, ev
 		if err != nil {
 			return nil, false, err
 		}
-		if len(items)+1 > MaxWebSocketStateItems || bytes+len(frame) > MaxWebSocketStateBytes {
+		if len(items)+1 > MaxWebSocketStateItems || totalBytes+len(frame) > MaxWebSocketStateBytes {
 			return nil, true, nil
 		}
 		policy := StateDeliveryVisibleAfter
 		switch event.DeliveryPolicy {
 		case StateDeliveryVisibleBefore:
 			policy = StateDeliveryVisibleBefore
-		case StateDeliveryDirectTransition:
-			policy = StateDeliveryDirectTransition
 		case StateDeliveryUserTargeted:
 			policy = StateDeliveryUserTargeted
 		}
@@ -385,15 +479,12 @@ func (b *EventBus) liveItems(ref ControlConnectionRef, version *StateVersion, ev
 			ConnectionGeneration:  ref.Generation,
 			CursorVisibilityEpoch: cursorEpoch,
 		})
-		bytes += len(frame)
+		totalBytes += len(frame)
 	}
 	return items, false, nil
 }
 
-// cursorEpochForEvent returns the persisted proof epoch for one recipient. A
-// direct visibility transition carries its explicit old/new epoch. Ordinary
-// events produced by that same visibility-changing publication retain the
-// recipient's old epoch, so an interrupted replay cannot skip transition parts.
+// cursorEpochForEvent returns the persisted proof epoch for one recipient.
 func cursorEpochForEvent(event StateEvent, userID int64, version *StateVersion) uint64 {
 	if event.HasCursorVisibilityEpoch {
 		return event.CursorVisibilityEpoch
@@ -407,21 +498,8 @@ func cursorEpochForEvent(event StateEvent, userID int64, version *StateVersion) 
 	return version.VisibilityEpoch(userID)
 }
 
-// isVisibilityTransitionEvent reports whether eventType is permitted on the
-// visibility-only direct-transition delivery policy.
-func isVisibilityTransitionEvent(eventType string) bool {
-	switch eventType {
-	case "visibility.tombstone", "visibility.revoked", "visibility.grant.begin", "visibility.fragment", "visibility.granted", "visibility.transition.complete":
-		return true
-	default:
-		return false
-	}
-}
-
 // appendPending prunes revoked private scopes and retains live items published
 // while replay is being encoded.
-// The same item/byte hard limits apply before and after the connection becomes
-// live, preventing a sync attempt from allocating an unbounded side buffer.
 func (s *eventSubscription) appendPending(revoked []Scope, items []StateQueueItem) bool {
 	if s == nil || !s.active || s.phase != eventSubscriptionSyncing {
 		return false
@@ -429,19 +507,19 @@ func (s *eventSubscription) appendPending(revoked []Scope, items []StateQueueIte
 	s.pending = pruneStateQueueItems(s.pending, revoked)
 	s.pendingBytes = stateQueueItemBytes(s.pending)
 	itemCount := len(s.pending)
-	bytes := s.pendingBytes
+	totalBytes := s.pendingBytes
 	for _, item := range items {
 		if len(item.Frame) == 0 {
 			return false
 		}
 		itemCount++
-		bytes += len(item.Frame)
-		if itemCount > MaxWebSocketStateItems || bytes > MaxWebSocketStateBytes {
+		totalBytes += len(item.Frame)
+		if itemCount > MaxWebSocketStateItems || totalBytes > MaxWebSocketStateBytes {
 			return false
 		}
 	}
 	s.pending = append(s.pending, cloneStateQueueItems(items)...)
-	s.pendingBytes = bytes
+	s.pendingBytes = totalBytes
 	return true
 }
 
@@ -479,7 +557,7 @@ func (b *EventBus) snapshotAndClose() []*eventSubscription {
 }
 
 // remove deletes subscription only when the registry still holds that exact
-// attempt, so stale abort and slow-consumer work cannot remove a replacement.
+// attempt, so stale abort and resync work cannot remove a replacement.
 func (b *EventBus) remove(subscription *eventSubscription) {
 	if b == nil || subscription == nil {
 		return
@@ -511,13 +589,13 @@ func stateItemBatchWithinLimits(items []StateQueueItem) bool {
 	if len(items) == 0 || len(items) > MaxWebSocketStateItems {
 		return false
 	}
-	bytes := 0
+	totalBytes := 0
 	for _, item := range items {
 		if len(item.Frame) == 0 || len(item.Frame) > MaxWebSocketStateBytes {
 			return false
 		}
-		bytes += len(item.Frame)
-		if bytes > MaxWebSocketStateBytes {
+		totalBytes += len(item.Frame)
+		if totalBytes > MaxWebSocketStateBytes {
 			return false
 		}
 	}
@@ -551,7 +629,6 @@ func cloneStateQueueItems(items []StateQueueItem) []StateQueueItem {
 }
 
 // pruneStateQueueItems removes unclaimed ordinary payload for revoked scopes.
-// Direct transitions and replay/control frames survive the prune.
 func pruneStateQueueItems(items []StateQueueItem, revoked []Scope) []StateQueueItem {
 	if len(items) == 0 || len(revoked) == 0 {
 		return items
@@ -571,9 +648,9 @@ func pruneStateQueueItems(items []StateQueueItem, revoked []Scope) []StateQueueI
 
 // stateQueueItemBytes totals the retained wire bytes in items.
 func stateQueueItemBytes(items []StateQueueItem) int {
-	bytes := 0
+	total := 0
 	for _, item := range items {
-		bytes += len(item.Frame)
+		total += len(item.Frame)
 	}
-	return bytes
+	return total
 }

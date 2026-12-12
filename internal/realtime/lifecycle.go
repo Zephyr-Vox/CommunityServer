@@ -2,10 +2,12 @@ package realtime
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,13 +29,19 @@ var (
 const (
 	presenceSetRate  = 2.0
 	presenceSetBurst = 4.0
+
+	// DefaultPresenceGrace is the v1 abnormal-disconnect presence grace period
+	// that prevents presence flickering and preserves dnd/afk/activity across
+	// brief network drops.
+	DefaultPresenceGrace = 10 * time.Second
 )
 
 // ControlConnectionPublisher couples ConnectionCoordinator transitions to the
-// ordered StatePublication boundary. WebSocket handlers use this interface so
-// connection.ready is never written before first-active presence is replayable.
+// ordered StatePublication boundary without blocking WebSocket upgrades on
+// Sequencer queues.
 type ControlConnectionPublisher interface {
 	Activate(context.Context, *ConnectionReservation, ConnectionTransport, int64) (ControlConnectionRef, AuthLease, error)
+	OnSyncLive(ControlConnectionRef, *Presence)
 	Disconnect(ControlConnectionRef, int, string) bool
 	SetPresence(context.Context, ControlConnectionRef, string, *PresenceActivity) (PresenceSetResult, error)
 }
@@ -46,22 +54,28 @@ type PresenceSetResult struct {
 }
 
 // ConnectionLeaseValidator reauthorizes a queued command against the current
-// account and login-session state while its principal barrier is held. It is
-// optional only for focused transport tests; application assembly installs one
-// before the WebSocket route becomes reachable.
+// account and login-session state while its principal barrier is held.
 type ConnectionLeaseValidator func(context.Context, ControlConnectionRef) (release func(), err error)
 
 // RuntimeMutationAdmission serializes runtime-only publications with the
-// persistent mutation bridge. Runtime commands acquire it before entering the
-// sequencer so they never block the single writer behind a persistent command
-// that already owns the admission.
+// persistent mutation bridge.
 type RuntimeMutationAdmission interface {
 	Acquire(context.Context) (func(), error)
 }
 
-// ConnectionStatePublisher is the application-owned implementation that keeps
-// runtime control-connection presence and the EventBus ring in one sequenced
-// command stream.
+type onlineIntent struct {
+	presence Presence
+	explicit bool
+}
+
+type presenceGraceEntry struct {
+	gen   uint64
+	timer *time.Timer
+}
+
+// ConnectionStatePublisher keeps runtime control-connection presence (with 10s
+// abnormal-disconnect grace and cold-start initial_presence batching) and voice
+// authority projections in one sequenced command stream.
 type ConnectionStatePublisher struct {
 	state           *StateStore
 	sequencer       *PostCommitSequencer
@@ -69,15 +83,21 @@ type ConnectionStatePublisher struct {
 	validateLease   ConnectionLeaseValidator
 	mutationGate    RuntimeMutationAdmission
 	voiceProjection VoiceAuthorityProjection
+	presenceGrace   atomic.Int64
 
 	rateMu        sync.Mutex
 	rates         map[int64]presenceRateState
+	graceTimers   map[int64]*presenceGraceEntry
+	graceGen      uint64
+	onlinePending map[int64]onlineIntent
+	onlineSignal  chan struct{}
 	offlineDirty  map[int64]struct{}
 	offlineSignal chan struct{}
 	voicePending  map[int64][]voiceAuthorityTransition
 	voiceOrder    []int64
 	voiceSignal   chan struct{}
 	offlineStop   chan struct{}
+	onlineDone    chan struct{}
 	offlineDone   chan struct{}
 	voiceDone     chan struct{}
 	offlineOnce   sync.Once
@@ -92,14 +112,22 @@ type voiceAuthorityTransition struct {
 }
 
 // VoiceAuthorityProjection enriches coordinator-owned terminal teardown with
-// application membership events and runtime timer bookkeeping. It runs while
-// the voice command is building its candidate; the returned callback runs only
-// after StatePublication has made that candidate visible.
+// application membership events and runtime timer bookkeeping.
 type VoiceAuthorityProjection func(candidate *StateCandidate, previous, current *VoiceAuthority, reason string) ([]StateEventTemplate, func(), error)
 
+// SetPresenceGrace overrides the abnormal-disconnect presence grace period.
+// Zero disables grace so abnormal disconnects publish offline immediately.
+func (p *ConnectionStatePublisher) SetPresenceGrace(grace time.Duration) {
+	if p == nil {
+		return
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	p.presenceGrace.Store(grace.Nanoseconds())
+}
+
 // SetConnectionLeaseValidator installs the application auth revalidation hook.
-// It must be configured before websocket admission; replacing it concurrently
-// with command execution is unsupported.
 func (p *ConnectionStatePublisher) SetConnectionLeaseValidator(validator ConnectionLeaseValidator) {
 	if p != nil {
 		p.validateLease = validator
@@ -107,7 +135,7 @@ func (p *ConnectionStatePublisher) SetConnectionLeaseValidator(validator Connect
 }
 
 // SetRuntimeMutationAdmission installs the process-wide runtime publication
-// admission. It must be configured before the WebSocket route is reachable.
+// admission.
 func (p *ConnectionStatePublisher) SetRuntimeMutationAdmission(admission RuntimeMutationAdmission) {
 	if p != nil {
 		p.mutationGate = admission
@@ -115,8 +143,7 @@ func (p *ConnectionStatePublisher) SetRuntimeMutationAdmission(admission Runtime
 }
 
 // SetVoiceAuthorityProjection installs the application hook that extends the
-// generic authority projection with channel membership lifecycle work. It must
-// be configured before the WebSocket route is reachable.
+// generic authority projection with channel membership lifecycle work.
 func (p *ConnectionStatePublisher) SetVoiceAuthorityProjection(projection VoiceAuthorityProjection) {
 	if p != nil {
 		p.voiceProjection = projection
@@ -124,7 +151,6 @@ func (p *ConnectionStatePublisher) SetVoiceAuthorityProjection(projection VoiceA
 	}
 }
 
-// acquireRuntimeMutation returns a no-op release for focused transport tests.
 func (p *ConnectionStatePublisher) acquireRuntimeMutation(ctx context.Context) (func(), error) {
 	if p == nil || p.mutationGate == nil {
 		return func() {}, nil
@@ -138,8 +164,7 @@ type presenceRateState struct {
 }
 
 // NewConnectionStatePublisher creates a lifecycle publisher over one live
-// StateStore, sequencer and coordinator. All dependencies must belong to the
-// same process epoch.
+// StateStore, sequencer and coordinator.
 func NewConnectionStatePublisher(state *StateStore, sequencer *PostCommitSequencer, coordinator *ConnectionCoordinator) (*ConnectionStatePublisher, error) {
 	if state == nil || sequencer == nil || coordinator == nil {
 		return nil, ErrInvalidConnectionPublisher
@@ -150,26 +175,31 @@ func NewConnectionStatePublisher(state *StateStore, sequencer *PostCommitSequenc
 		sequencer:     sequencer,
 		coordinator:   coordinator,
 		rates:         make(map[int64]presenceRateState),
+		graceTimers:   make(map[int64]*presenceGraceEntry),
+		onlinePending: make(map[int64]onlineIntent),
+		onlineSignal:  make(chan struct{}, 1),
 		offlineDirty:  make(map[int64]struct{}),
 		offlineSignal: make(chan struct{}, 1),
 		voicePending:  make(map[int64][]voiceAuthorityTransition),
 		voiceSignal:   make(chan struct{}, 1),
 		offlineStop:   make(chan struct{}),
+		onlineDone:    make(chan struct{}),
 		offlineDone:   make(chan struct{}),
 		voiceDone:     make(chan struct{}),
 		workerCtx:     workerCtx,
 		workerCancel:  workerCancel,
 	}
+	publisher.presenceGrace.Store(DefaultPresenceGrace.Nanoseconds())
 	coordinator.SetCloseObserver(publisher.connectionClosed)
 	coordinator.SetVoiceAuthorityObserver(publisher.voiceAuthorityChanged)
+	go publisher.runOnlineBatches()
 	go publisher.runOfflineBatches()
 	go publisher.runVoiceBatches()
 	return publisher, nil
 }
 
-// Close stops the offline batch producer and waits for it to finish its
-// current bounded submission. It does not close the sequencer; the application
-// owns that later shutdown stage.
+// Close stops all background presence/voice batch producers and cancels any
+// pending presence grace timers.
 func (p *ConnectionStatePublisher) Close(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -178,10 +208,18 @@ func (p *ConnectionStatePublisher) Close(ctx context.Context) error {
 		return ErrInvalidConnectionPublisher
 	}
 	p.offlineOnce.Do(func() {
+		p.rateMu.Lock()
+		for userID, entry := range p.graceTimers {
+			if entry.timer != nil {
+				entry.timer.Stop()
+			}
+			delete(p.graceTimers, userID)
+		}
+		p.rateMu.Unlock()
 		close(p.offlineStop)
 		p.workerCancel()
 	})
-	for _, done := range []<-chan struct{}{p.offlineDone, p.voiceDone} {
+	for _, done := range []<-chan struct{}{p.onlineDone, p.offlineDone, p.voiceDone} {
 		select {
 		case <-done:
 		case <-ctx.Done():
@@ -191,10 +229,19 @@ func (p *ConnectionStatePublisher) Close(ctx context.Context) error {
 	return nil
 }
 
+// cancelPresenceGraceLocked cancels userID's active presence grace timer.
+// Caller must hold p.rateMu.
+func (p *ConnectionStatePublisher) cancelPresenceGraceLocked(userID int64) {
+	if entry, exists := p.graceTimers[userID]; exists {
+		if entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(p.graceTimers, userID)
+	}
+}
+
 // voiceAuthorityChanged records one coordinator voice transition into a
-// per-user coalescing pending set and wakes runVoiceBatches. Because memory is
-// bounded by active users rather than a fixed-capacity channel, simultaneous
-// teardowns across all 4,096 connections can never overflow and fail the server.
+// per-user coalescing pending set and wakes runVoiceBatches.
 func (p *ConnectionStatePublisher) voiceAuthorityChanged(previous, current *VoiceAuthority, reason string) {
 	if p == nil {
 		return
@@ -209,8 +256,6 @@ func (p *ConnectionStatePublisher) voiceAuthorityChanged(previous, current *Voic
 	if len(queue) == 0 {
 		p.voiceOrder = append(p.voiceOrder, userID)
 	}
-	// Deduplicate identical back-to-back transitions and keep intermediate
-	// per-user transitions bounded while preserving ordered nil->A->nil flows.
 	if len(queue) == 0 || !sameVoiceTransition(queue[len(queue)-1], transition) {
 		if len(queue) >= 4 {
 			queue = append(queue[:1], queue[2:]...)
@@ -224,8 +269,6 @@ func (p *ConnectionStatePublisher) voiceAuthorityChanged(previous, current *Voic
 	}
 }
 
-// sameVoiceTransition reports whether two queued voice authority transitions
-// represent the exact same coordinator transition.
 func sameVoiceTransition(left, right voiceAuthorityTransition) bool {
 	if left.reason != right.reason {
 		return false
@@ -239,9 +282,8 @@ func sameVoiceTransition(left, right voiceAuthorityTransition) bool {
 	return sameAuthority(left.previous, right.previous) && sameAuthority(left.current, right.current)
 }
 
-// voiceCommand builds one no-op-safe ordered voice projection command. It
-// acquires runtime mutation admission inside Acquire (at sequencer dequeue) to
-// preserve the process-wide sequencer -> MutationGate lock order.
+// voiceCommand builds one no-op-safe ordered voice projection command.
+// Protocol v1 emits channel.member.* strictly BEFORE voice.authority.updated.
 func (p *ConnectionStatePublisher) voiceCommand(transition voiceAuthorityTransition) PostCommitCommand {
 	previous, current, reason := transition.previous, transition.current, transition.reason
 	return PostCommitCommand{
@@ -280,7 +322,7 @@ func (p *ConnectionStatePublisher) voiceCommand(transition voiceAuthorityTransit
 			if err != nil {
 				return CommandOutput{}, err
 			}
-			events := append(authorityEvents, applicationEvents...)
+			events := append(applicationEvents, authorityEvents...)
 			if _, err := execution.Reserve(PublicationRequest{Candidate: candidate, Events: events}); err != nil {
 				return CommandOutput{}, err
 			}
@@ -298,9 +340,9 @@ func (p *ConnectionStatePublisher) voiceCommand(transition voiceAuthorityTransit
 	}
 }
 
-// voiceAuthorityEventTemplates creates the ordered lifecycle events for one
-// authority transition. Account-wide teardown reuses this builder so its
-// authority revoke is published before user.updated/user.deleted.
+// voiceAuthorityEventTemplates creates the single unified Protocol v1
+// voice.authority.updated event for any authority transition (joined, moved,
+// detached, attached, left, detach_timeout, udp_timeout, replaced, revoked).
 func voiceAuthorityEventTemplates(previous, current *VoiceAuthority, reason string) ([]StateEventTemplate, error) {
 	if previous == nil && current == nil {
 		return nil, nil
@@ -309,106 +351,62 @@ func voiceAuthorityEventTemplates(previous, current *VoiceAuthority, reason stri
 	authority := snapshotVoiceAuthorityValue(current)
 	authorityData, err := json.Marshal(struct {
 		Authority              *SnapshotVoiceAuthority `json:"authority"`
-		PreviousVoiceSessionID string                  `json:"previous_voice_session_id,omitempty"`
-		Reason                 string                  `json:"reason,omitempty"`
+		PreviousVoiceSessionID *string                 `json:"previous_voice_session_id"`
+		Reason                 string                  `json:"reason"`
 	}{
 		Authority:              authority,
-		PreviousVoiceSessionID: previousVoiceSessionID(previous),
+		PreviousVoiceSessionID: previousVoiceSessionIDPtr(previous),
 		Reason:                 authorityReason(previous, current, reason),
 	})
 	if err != nil {
 		return nil, err
 	}
-	events := make([]StateEventTemplate, 0, 2)
-	if previous != nil && current == nil {
-		// Voluntary leave is represented solely by authority.updated(null). It
-		// must not look like a transport revoke or UDP timeout to clients.
-		if reason != "left" {
-			lifecycleType := "voice.revoked"
-			wireReason := voiceRevocationReason(reason)
-			if wireReason == "udp_timeout" {
-				lifecycleType = "voice.disconnected"
-			}
-			data, err := json.Marshal(struct {
-				VoiceSessionID string `json:"voice_session_id"`
-				ChannelID      string `json:"channel_id"`
-				Reason         string `json:"reason"`
-			}{VoiceSessionID: fmt.Sprintf("%x", previous.VoiceSessionID), ChannelID: fmt.Sprint(previous.ChannelID), Reason: wireReason})
-			if err != nil {
-				return nil, err
-			}
-			events = append(events, StateEventTemplate{EventType: lifecycleType, Scope: Scope{Type: "server"}, Data: data, DeliveryPolicy: StateDeliveryUserTargeted, RecipientUserID: userID})
-		}
-	} else if previous != nil && current != nil && previous.VoiceSessionID != current.VoiceSessionID {
-		data, err := json.Marshal(struct {
-			VoiceSessionID string `json:"voice_session_id"`
-			ChannelID      string `json:"channel_id"`
-			Reason         string `json:"reason"`
-		}{VoiceSessionID: fmt.Sprintf("%x", previous.VoiceSessionID), ChannelID: fmt.Sprint(previous.ChannelID), Reason: "session_replaced"})
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, StateEventTemplate{EventType: "voice.revoked", Scope: Scope{Type: "server"}, Data: data, DeliveryPolicy: StateDeliveryUserTargeted, RecipientUserID: userID})
-	}
-	events = append(events, StateEventTemplate{EventType: "voice.authority.updated", Scope: Scope{Type: "server"}, Data: authorityData, DeliveryPolicy: StateDeliveryUserTargeted, RecipientUserID: userID})
-	return events, nil
+	return []StateEventTemplate{{
+		EventType:       "voice.authority.updated",
+		Scope:           Scope{Type: "server"},
+		Data:            authorityData,
+		DeliveryPolicy:  StateDeliveryUserTargeted,
+		RecipientUserID: userID,
+	}}, nil
 }
 
-// VoiceAuthorityEventTemplates exposes the canonical authority event builder
-// to channel and other application adapters that commit the coordinator and
-// immutable runtime projection in one StatePublication.
+// VoiceAuthorityEventTemplates exposes the canonical v1 authority event builder
+// to channel and other application adapters.
 func VoiceAuthorityEventTemplates(previous, current *VoiceAuthority, reason string) ([]StateEventTemplate, error) {
 	return voiceAuthorityEventTemplates(previous, current, reason)
 }
 
-// previousVoiceSessionID returns the prior session ID only for a real
-// authority transition. The empty string keeps initial bind payloads compact.
-func previousVoiceSessionID(previous *VoiceAuthority) string {
+func previousVoiceSessionIDPtr(previous *VoiceAuthority) *string {
 	if previous == nil {
-		return ""
+		return nil
 	}
-	return fmt.Sprintf("%x", previous.VoiceSessionID)
+	v := hex.EncodeToString(previous.VoiceSessionID[:])
+	return &v
 }
 
-// authorityReason normalizes the reason carried by voice.authority.updated.
+// authorityReason normalizes the reason carried by voice.authority.updated to
+// the fixed Protocol v1 vocabulary.
 func authorityReason(previous, current *VoiceAuthority, reason string) string {
-	if reason != "" {
-		if reason == "left" || reason == "channel_moved" || reason == "joined" || reason == "session_replaced" {
-			return reason
-		}
-		return voiceRevocationReason(reason)
-	}
-	if previous != nil && current != nil && previous.VoiceSessionID != current.VoiceSessionID {
-		return "session_replaced"
-	}
-	return ""
-}
-
-// voiceRevocationReason maps internal close reasons to the fixed wire vocabulary.
-func voiceRevocationReason(reason string) string {
 	switch reason {
-	case "udp_timeout":
-		return "udp_timeout"
-	case "eof", "closed", "token expired":
-		return "owner_ws_closed"
-	case "logged_out", "refresh_reused", "password_changed", "password_reset":
+	case "joined", "channel_moved", "attached", "left", "detached", "detach_timeout",
+		"udp_timeout", "session_replaced", "kicked", "banned", "channel_deleted",
+		"channel_access_lost", "logged_out", "account_deleted":
+		return reason
+	case "refresh_reused", "password_changed", "password_reset":
 		return "logged_out"
-	case "kicked":
-		return "kicked"
-	case "banned":
-		return "banned"
-	case "account_deleted":
-		return "account_deleted"
-	case "channel_access_lost":
-		return "channel_access_lost"
-	case "channel_deleted":
-		return "channel_deleted"
+	case "":
+		if previous != nil && current != nil && previous.VoiceSessionID != current.VoiceSessionID {
+			return "session_replaced"
+		}
+		if previous == nil && current != nil {
+			return "joined"
+		}
+		return "left"
 	default:
-		return "owner_ws_closed"
+		return "left"
 	}
 }
 
-// currentUserID returns the shared user ID of a valid authority transition.
 func currentUserID(previous, current *VoiceAuthority) int64 {
 	if current != nil {
 		return current.UserID
@@ -416,72 +414,53 @@ func currentUserID(previous, current *VoiceAuthority) int64 {
 	return previous.UserID
 }
 
-// Activate transitions an opening reservation to active within a runtime
-// publication. The ready frame may be enqueued only after this returns, which
-// makes the initial online presence visible in snapshots and the state ring.
-func (p *ConnectionStatePublisher) Activate(ctx context.Context, reservation *ConnectionReservation, transport ConnectionTransport, accessExpiresAt int64) (ControlConnectionRef, AuthLease, error) {
+// Activate transitions an opening reservation to active directly without
+// contending on the Sequencer write queue during WebSocket upgrade. It also
+// cancels any pending abnormal-disconnect presence grace timer for the user.
+func (p *ConnectionStatePublisher) Activate(_ context.Context, reservation *ConnectionReservation, transport ConnectionTransport, accessExpiresAt int64) (ControlConnectionRef, AuthLease, error) {
 	if p == nil || reservation == nil || transport == nil || accessExpiresAt <= 0 {
 		return ControlConnectionRef{}, AuthLease{}, ErrInvalidConnectionPublisher
 	}
-	ref := reservation.Ref()
-	if !validConnectionRef(ref) {
-		return ControlConnectionRef{}, AuthLease{}, ErrInvalidConnection
-	}
-	var activatedRef ControlConnectionRef
-	var activatedLease AuthLease
-	_, err := p.sequencer.Submit(ctx, PostCommitCommand{
-		QueueBytes: 1,
-		Acquire:    p.acquireRuntimeMutation,
-		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
-			candidate, err := p.state.BuildRuntimeCandidate()
-			if err != nil {
-				return CommandOutput{}, err
-			}
-			firstActive := p.coordinator.UserActiveCount(ref.UserID) == 0
-			previous := candidate.Version().Presence(ref.UserID)
-			next := previous
-			if firstActive {
-				next = Presence{Status: "online"}
-				if err := candidate.SetPresence(ref.UserID, next); err != nil {
-					return CommandOutput{}, err
-				}
-			}
-			events, err := presenceEventTemplates(ref.UserID, previous, next)
-			if err != nil {
-				return CommandOutput{}, err
-			}
-			if _, err := execution.Reserve(PublicationRequest{
-				Candidate: candidate,
-				Events:    events,
-				CommitRuntime: func() (func(), error) {
-					var activateErr error
-					activatedRef, activatedLease, activateErr = reservation.Activate(transport, accessExpiresAt)
-					if errors.Is(activateErr, ErrConnectionNotOpening) {
-						// A concurrent logout/kick/ban revoked the opening
-						// reservation before publication; mark as a cancellable
-						// runtime race rather than failing the sequencer.
-						return nil, fmt.Errorf("%w: %w", context.Canceled, activateErr)
-					}
-					return nil, activateErr
-				},
-			}); err != nil {
-				return CommandOutput{}, err
-			}
-			if err := execution.MarkRuntimeReady(); err != nil {
-				return CommandOutput{}, err
-			}
-			return CommandOutput{}, nil
-		},
-	})
+	ref, lease, err := reservation.Activate(transport, accessExpiresAt)
 	if err != nil {
 		return ControlConnectionRef{}, AuthLease{}, err
 	}
-	return activatedRef, activatedLease, nil
+	p.rateMu.Lock()
+	p.cancelPresenceGraceLocked(ref.UserID)
+	delete(p.offlineDirty, ref.UserID)
+	p.rateMu.Unlock()
+	return ref, lease, nil
 }
 
-// Disconnect claims terminal close immediately, then asynchronously publishes
-// offline only when the user no longer has an active control connection. Socket
-// teardown therefore cannot be blocked behind a slow state queue.
+// OnSyncLive is called when a control connection finishes sync.hello and enters
+// Live. It queues a coalesced online transition so cold-start users honor
+// initial_presence (including invisible with 0ms green-dot leak), while users
+// reconnecting within the 10s presence grace period retain their existing
+// presence/activity unless initial_presence explicitly overrides it.
+func (p *ConnectionStatePublisher) OnSyncLive(ref ControlConnectionRef, initialPresence *Presence) {
+	if p == nil || !validConnectionRef(ref) {
+		return
+	}
+	intent := onlineIntent{presence: Presence{Status: "online"}}
+	if initialPresence != nil && validClientPresence(initialPresence.Status, initialPresence.Activity) {
+		intent.presence = clonePresence(*initialPresence)
+		intent.explicit = true
+	}
+	p.rateMu.Lock()
+	p.cancelPresenceGraceLocked(ref.UserID)
+	delete(p.offlineDirty, ref.UserID)
+	existing, hasExisting := p.onlinePending[ref.UserID]
+	if !hasExisting || intent.explicit || !existing.explicit {
+		p.onlinePending[ref.UserID] = intent
+	}
+	p.rateMu.Unlock()
+	select {
+	case p.onlineSignal <- struct{}{}:
+	default:
+	}
+}
+
+// Disconnect claims terminal close immediately.
 func (p *ConnectionStatePublisher) Disconnect(ref ControlConnectionRef, statusCode int, reason string) bool {
 	if p == nil {
 		return false
@@ -489,8 +468,7 @@ func (p *ConnectionStatePublisher) Disconnect(ref ControlConnectionRef, statusCo
 	return p.coordinator.BeginDisconnect(ref, statusCode, reason)
 }
 
-// DisconnectLoginSession removes every connection for one revoked login
-// session, then converges presence in the ordered runtime projection.
+// DisconnectLoginSession removes every connection for one revoked login session.
 func (p *ConnectionStatePublisher) DisconnectLoginSession(userID, loginSessionID int64, reason string) {
 	if p == nil {
 		return
@@ -498,8 +476,7 @@ func (p *ConnectionStatePublisher) DisconnectLoginSession(userID, loginSessionID
 	p.coordinator.DisconnectLoginSession(userID, loginSessionID, reason)
 }
 
-// DisconnectUser removes every connection for one account-wide revocation,
-// then converges presence in the ordered runtime projection.
+// DisconnectUser removes every connection for one account-wide revocation.
 func (p *ConnectionStatePublisher) DisconnectUser(userID int64, reason string) {
 	if p == nil {
 		return
@@ -507,16 +484,59 @@ func (p *ConnectionStatePublisher) DisconnectUser(userID int64, reason string) {
 	p.coordinator.DisconnectUser(userID, reason)
 }
 
-// connectionClosed observes one successful coordinator transition after its
-// terminal socket work was queued. It marks userID dirty in a coalescing set
-// when the user has zero active control connections so massive disconnect
-// bursts can never overflow a fixed channel or crash the sequencer.
-func (p *ConnectionStatePublisher) connectionClosed(ref ControlConnectionRef) {
+// connectionClosed handles last-WS disconnect presence teardown: voluntary
+// 1000 / revoked 4002 / shutdown 4005 closures go offline at 0ms, while
+// abnormal disconnects arm the 10s presence grace timer.
+func (p *ConnectionStatePublisher) connectionClosed(ref ControlConnectionRef, immediateOffline bool) {
 	if p == nil || p.coordinator.UserActiveCount(ref.UserID) != 0 {
 		return
 	}
+	grace := time.Duration(p.presenceGrace.Load())
+	if immediateOffline || grace <= 0 {
+		p.rateMu.Lock()
+		p.cancelPresenceGraceLocked(ref.UserID)
+		delete(p.onlinePending, ref.UserID)
+		p.offlineDirty[ref.UserID] = struct{}{}
+		p.rateMu.Unlock()
+		select {
+		case p.offlineSignal <- struct{}{}:
+		default:
+		}
+		return
+	}
+
 	p.rateMu.Lock()
-	p.offlineDirty[ref.UserID] = struct{}{}
+	select {
+	case <-p.offlineStop:
+		p.rateMu.Unlock()
+		return
+	default:
+	}
+	p.cancelPresenceGraceLocked(ref.UserID)
+	p.graceGen++
+	gen := p.graceGen
+	userID := ref.UserID
+	entry := &presenceGraceEntry{gen: gen}
+	entry.timer = time.AfterFunc(grace, func() {
+		p.expirePresenceGrace(userID, gen)
+	})
+	p.graceTimers[userID] = entry
+	p.rateMu.Unlock()
+}
+
+func (p *ConnectionStatePublisher) expirePresenceGrace(userID int64, gen uint64) {
+	p.rateMu.Lock()
+	entry, exists := p.graceTimers[userID]
+	if !exists || entry.gen != gen {
+		p.rateMu.Unlock()
+		return
+	}
+	delete(p.graceTimers, userID)
+	if p.coordinator.UserActiveCount(userID) != 0 {
+		p.rateMu.Unlock()
+		return
+	}
+	p.offlineDirty[userID] = struct{}{}
 	p.rateMu.Unlock()
 	select {
 	case p.offlineSignal <- struct{}{}:
@@ -525,8 +545,7 @@ func (p *ConnectionStatePublisher) connectionClosed(ref ControlConnectionRef) {
 }
 
 // SetPresence applies the user-global presence.set command for one active
-// control connection. Calls from different devices serialize through the same
-// sequencer and use a shared 2/s burst-4 user budget.
+// control connection.
 func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlConnectionRef, status string, activity *PresenceActivity) (PresenceSetResult, error) {
 	if p == nil || !validConnectionRef(ref) {
 		return PresenceSetResult{}, ErrInvalidConnectionPublisher
@@ -542,9 +561,6 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 	}
 	completion, err := p.sequencer.Submit(ctx, PostCommitCommand{
 		QueueBytes: 1,
-		// Acquire principal read barrier and MutationGate at dequeue (never
-		// before Submit) to match persistent commands' lock order and prevent
-		// AB-BA deadlocks against the single sequencer worker.
 		Acquire: func(commandCtx context.Context) (func(), error) {
 			leaseRelease := func() {}
 			if p.validateLease != nil {
@@ -588,8 +604,6 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 				Events:    events,
 				CommitRuntime: func() (func(), error) {
 					if !p.coordinator.LeaseMatches(ref, expectedLease, time.Now().UnixMilli()) {
-						// Connection closed, expired, or renewed after dequeue;
-						// treat as a cancellable race instead of a fatal error.
 						return nil, fmt.Errorf("%w: %w", context.Canceled, ErrConnectionNotActive)
 					}
 					return nil, nil
@@ -610,10 +624,110 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 	return PresenceSetResult{CommandID: completion.CommandID, Changed: changed}, nil
 }
 
+// runOnlineBatches coalesces cold-start/initial_presence activations across
+// reconnect storms into bounded control batches.
+func (p *ConnectionStatePublisher) runOnlineBatches() {
+	defer close(p.onlineDone)
+	for {
+		select {
+		case <-p.onlineSignal:
+		case <-p.offlineStop:
+			return
+		}
+		timer := time.NewTimer(time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-p.offlineStop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		}
+		for {
+			batch, hasMore := p.drainOnlinePending(MaxControlPlansPerItem)
+			if len(batch) == 0 {
+				break
+			}
+			commands := make([]PostCommitCommand, 0, len(batch))
+			for userID, intent := range batch {
+				commands = append(commands, p.onlineCommand(userID, intent))
+			}
+			_, err := p.sequencer.SubmitControlBatch(p.workerCtx, commands)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrSequencerClosed) {
+					return
+				}
+				p.sequencer.Fail(fmt.Errorf("control presence activation: %w", err))
+				return
+			}
+			if !hasMore {
+				break
+			}
+		}
+	}
+}
+
+func (p *ConnectionStatePublisher) drainOnlinePending(limit int) (map[int64]onlineIntent, bool) {
+	p.rateMu.Lock()
+	defer p.rateMu.Unlock()
+	if len(p.onlinePending) == 0 {
+		return nil, false
+	}
+	batch := make(map[int64]onlineIntent, min(limit, len(p.onlinePending)))
+	for userID, intent := range p.onlinePending {
+		delete(p.onlinePending, userID)
+		batch[userID] = intent
+		if len(batch) >= limit {
+			break
+		}
+	}
+	return batch, len(p.onlinePending) > 0
+}
+
+func (p *ConnectionStatePublisher) onlineCommand(userID int64, intent onlineIntent) PostCommitCommand {
+	return PostCommitCommand{
+		QueueBytes: 1,
+		Acquire:    p.acquireRuntimeMutation,
+		Execute: func(_ context.Context, _ int64, execution *CommandExecution) (CommandOutput, error) {
+			candidate, err := p.state.BuildRuntimeCandidate()
+			if err != nil {
+				return CommandOutput{}, err
+			}
+			if _, exists := candidate.Version().User(userID); exists && p.coordinator.UserActiveCount(userID) > 0 {
+				previous := candidate.Version().Presence(userID)
+				next := previous
+				if previous.Status == "offline" {
+					next = intent.presence
+				} else if intent.explicit {
+					next = intent.presence
+				}
+				if !samePresence(previous, next) {
+					if err := candidate.SetPresence(userID, next); err != nil {
+						return CommandOutput{}, err
+					}
+				}
+				events, err := presenceEventTemplates(userID, previous, next)
+				if err != nil {
+					return CommandOutput{}, err
+				}
+				if _, err := execution.Reserve(PublicationRequest{Candidate: candidate, Events: events}); err != nil {
+					return CommandOutput{}, err
+				}
+				return CommandOutput{}, execution.MarkRuntimeReady()
+			}
+			if _, err := execution.Reserve(PublicationRequest{Candidate: candidate}); err != nil {
+				return CommandOutput{}, err
+			}
+			return CommandOutput{}, execution.MarkRuntimeReady()
+		},
+	}
+}
+
 // runOfflineBatches drains dirty offline user IDs in batches of at most
-// MaxControlPlansPerItem. Entries are removed from offlineDirty before
-// submission so a concurrent reconnect-and-disconnect marks the user dirty
-// again without losing the wakeup.
+// MaxControlPlansPerItem.
 func (p *ConnectionStatePublisher) runOfflineBatches() {
 	defer close(p.offlineDone)
 	for {
@@ -622,7 +736,6 @@ func (p *ConnectionStatePublisher) runOfflineBatches() {
 		case <-p.offlineStop:
 			return
 		}
-		// Briefly coalesce bursts arriving in the same millisecond.
 		timer := time.NewTimer(time.Millisecond)
 		select {
 		case <-timer.C:
@@ -659,8 +772,6 @@ func (p *ConnectionStatePublisher) runOfflineBatches() {
 	}
 }
 
-// drainOfflineDirty removes up to limit pending offline user IDs from
-// offlineDirty and reports whether additional users remain queued.
 func (p *ConnectionStatePublisher) drainOfflineDirty(limit int) ([]int64, bool) {
 	p.rateMu.Lock()
 	defer p.rateMu.Unlock()
@@ -678,9 +789,7 @@ func (p *ConnectionStatePublisher) drainOfflineDirty(limit int) ([]int64, bool) 
 	return batch, len(p.offlineDirty) > 0
 }
 
-// runVoiceBatches drains per-user pending voice authority transitions in order
-// and submits at most MaxControlPlansPerItem per control item without a fixed
-// channel cap that could overflow during mass disconnects.
+// runVoiceBatches drains per-user pending voice authority transitions in order.
 func (p *ConnectionStatePublisher) runVoiceBatches() {
 	defer close(p.voiceDone)
 	for {
@@ -725,8 +834,6 @@ func (p *ConnectionStatePublisher) runVoiceBatches() {
 	}
 }
 
-// drainVoicePending pops up to limit pending voice transitions while preserving
-// per-user FIFO order and reporting whether more transitions remain queued.
 func (p *ConnectionStatePublisher) drainVoicePending(limit int) ([]voiceAuthorityTransition, bool) {
 	p.rateMu.Lock()
 	defer p.rateMu.Unlock()
@@ -757,7 +864,6 @@ func (p *ConnectionStatePublisher) drainVoicePending(limit int) ([]voiceAuthorit
 	return batch, len(p.voiceOrder) > 0
 }
 
-// offlineCommand builds one bounded no-op-safe offline projection command.
 func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitCommand {
 	return PostCommitCommand{
 		QueueBytes: 1,
@@ -793,11 +899,6 @@ func (p *ConnectionStatePublisher) offlineCommand(userID int64) PostCommitComman
 	}
 }
 
-// presenceEventTemplates creates one presence.updated event when presence
-// changed. When the public projection seen by other users is unchanged (for
-// example updating a private activity, changing activity while invisible, or
-// going offline from invisible), delivery is restricted to the subject's own
-// connections so other users cannot observe a timing side-channel.
 func presenceEventTemplates(userID int64, previous, next Presence) ([]StateEventTemplate, error) {
 	if samePresence(previous, next) {
 		return nil, nil
@@ -821,8 +922,6 @@ func presenceEventTemplates(userID int64, previous, next Presence) ([]StateEvent
 	return []StateEventTemplate{template}, nil
 }
 
-// publicPresenceEqual reports whether two presence values project identically
-// for recipients other than the subject user.
 func publicPresenceEqual(before, after Presence) bool {
 	pubBefore := snapshotPresenceValue(0, 1, before)
 	pubAfter := snapshotPresenceValue(0, 1, after)
@@ -835,8 +934,6 @@ func publicPresenceEqual(before, after Presence) bool {
 	return *pubBefore.Activity == *pubAfter.Activity
 }
 
-// validClientPresence accepts user-settable states while reserving offline for
-// server lifecycle aggregation.
 func validClientPresence(status string, activity *PresenceActivity) bool {
 	if status != "online" && status != "dnd" && status != "afk" && status != "invisible" {
 		return false
@@ -844,7 +941,6 @@ func validClientPresence(status string, activity *PresenceActivity) bool {
 	return validPresence(Presence{Status: status, Activity: activity})
 }
 
-// allowPresence consumes one user-global token from the fixed presence budget.
 func (p *ConnectionStatePublisher) allowPresence(userID int64, now time.Time) bool {
 	p.rateMu.Lock()
 	defer p.rateMu.Unlock()
@@ -865,7 +961,6 @@ func (p *ConnectionStatePublisher) allowPresence(userID int64, now time.Time) bo
 	return true
 }
 
-// samePresence compares optional activities by value for idempotent commands.
 func samePresence(left, right Presence) bool {
 	if left.Status != right.Status {
 		return false
@@ -876,8 +971,6 @@ func samePresence(left, right Presence) bool {
 	return *left.Activity == *right.Activity
 }
 
-// clonePresenceActivity copies the optional untrusted command payload before it
-// becomes part of an immutable candidate.
 func clonePresenceActivity(activity *PresenceActivity) *PresenceActivity {
 	if activity == nil {
 		return nil

@@ -112,10 +112,14 @@ func TestPrivateAndInvisiblePresenceUpdatesAreUserTargeted(t *testing.T) {
 	}
 	aliceConn := newSyncConnectionRecorder(1, 1)
 	bobConn := newSyncConnectionRecorder(2, 1)
-	if _, err := strategy.OnHello(aliceConn, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnHello(aliceConn, 1, snapAlice.Cursor); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(bobConn, snapBob.Cursor); err != nil {
+	if _, err := strategy.OnHello(bobConn, 1, snapBob.Cursor); err != nil {
+		t.Fatal(err)
+	}
+	// Make Alice online before testing private activity & invisible transitions.
+	if _, err := publisher.SetPresence(context.Background(), refAlice, "online", nil); err != nil {
 		t.Fatal(err)
 	}
 

@@ -87,15 +87,14 @@ type eventSubjectState struct {
 	presence Presence
 }
 
-// Encoded returns the canonical recipient-independent JSON event body. The
+// Encoded returns the canonical recipient-independent JSON event envelope. The
 // returned bytes do not include a cursor and are safe for the caller to retain.
 func (e StateEvent) Encoded() []byte {
 	return append([]byte(nil), e.encoded...)
 }
 
-// EncodedWithCursor returns the final recipient event envelope for cursor. It
-// checks the wire size again after adding the required cursor field, preventing
-// an otherwise valid ring entry from exceeding the protocol event limit.
+// EncodedWithCursor returns the final recipient live state.event frame carrying
+// cursor. It checks the wire size again after adding the cursor field.
 func (e StateEvent) EncodedWithCursor(cursor string) ([]byte, error) {
 	if !validStateEventCursor(cursor) {
 		return nil, ErrInvalidStateEvent
@@ -103,9 +102,8 @@ func (e StateEvent) EncodedWithCursor(cursor string) ([]byte, error) {
 	return e.EncodedWithDataAndCursor(e.Data, cursor)
 }
 
-// EncodedWithDataAndCursor serializes e for one recipient using a
-// privacy-projected data value. Ring entries retain canonical source DTOs while
-// EventBus and replay use this method for user/presence projection.
+// EncodedWithDataAndCursor serializes e for one live recipient using a
+// privacy-projected payload and cursor under the uniform v1 WS envelope.
 func (e StateEvent) EncodedWithDataAndCursor(data json.RawMessage, cursor string) ([]byte, error) {
 	if !validStateEventCursor(cursor) || !json.Valid(data) {
 		return nil, ErrInvalidStateEvent
@@ -113,6 +111,22 @@ func (e StateEvent) EncodedWithDataAndCursor(data json.RawMessage, cursor string
 	encoded, err := json.Marshal(stateEventEnvelopeFromEventWithData(e, data, cursor))
 	if err != nil {
 		return nil, fmt.Errorf("realtime: encode state event: %w", err)
+	}
+	if len(encoded) > MaxStateEventBytes {
+		return nil, ErrStateEventTooLarge
+	}
+	return encoded, nil
+}
+
+// EncodedReplayItem serializes e as one cursor-free element inside
+// sync.replay.data.events[] using a privacy-projected payload.
+func (e StateEvent) EncodedReplayItem(data json.RawMessage) ([]byte, error) {
+	if !json.Valid(data) {
+		return nil, ErrInvalidStateEvent
+	}
+	encoded, err := json.Marshal(stateEventDataFromEventWithData(e, data, ""))
+	if err != nil {
+		return nil, fmt.Errorf("realtime: encode replay event: %w", err)
 	}
 	if len(encoded) > MaxStateEventBytes {
 		return nil, ErrStateEventTooLarge
@@ -339,7 +353,7 @@ func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 	if event.GEID == 0 || event.EventType == "" || !event.Scope.Valid() || event.CausationID < 0 {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
-	if event.DeliveryPolicy != 0 && event.DeliveryPolicy != StateDeliveryVisibleAfter && event.DeliveryPolicy != StateDeliveryVisibleBefore && event.DeliveryPolicy != StateDeliveryDirectTransition && event.DeliveryPolicy != StateDeliveryUserTargeted {
+	if event.DeliveryPolicy != 0 && event.DeliveryPolicy != StateDeliveryVisibleAfter && event.DeliveryPolicy != StateDeliveryVisibleBefore && event.DeliveryPolicy != StateDeliveryUserTargeted {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
 	if event.DeliveryPolicy == StateDeliveryVisibleBefore {
@@ -354,10 +368,7 @@ func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 	} else if len(event.VisibleBeforeUserIDs) != 0 {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
-	if (event.DeliveryPolicy == StateDeliveryDirectTransition || event.DeliveryPolicy == StateDeliveryUserTargeted) && event.RecipientUserID <= 0 {
-		return StateEvent{}, ErrInvalidStateEvent
-	}
-	if event.DeliveryPolicy == StateDeliveryDirectTransition && !isVisibilityTransitionEvent(event.EventType) {
+	if event.DeliveryPolicy == StateDeliveryUserTargeted && event.RecipientUserID <= 0 {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
 	if event.SubjectUserID < 0 {
@@ -378,18 +389,22 @@ func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 	return event, nil
 }
 
-// stateEventEnvelope is the event form retained in the ring without Cursor and
-// serialized for a recipient with Cursor.
-type stateEventEnvelope struct {
-	Type        string          `json:"type"`
+// stateEventData is the canonical v1 event body carried inside live state.event
+// frames (with cursor) and inside sync.replay.data.events[] (without cursor).
+type stateEventData struct {
 	GEID        string          `json:"geid"`
 	Cursor      string          `json:"cursor,omitempty"`
-	Class       string          `json:"class"`
 	Scope       eventScope      `json:"scope"`
 	EventType   string          `json:"event_type"`
 	CausationID string          `json:"causation_id,omitempty"`
 	ServerTime  int64           `json:"server_time"`
-	Data        json.RawMessage `json:"data"`
+	Payload     json.RawMessage `json:"payload"`
+}
+
+// stateEventEnvelope is the uniform v1 WebSocket envelope for live state events.
+type stateEventEnvelope struct {
+	Type string         `json:"type"`
+	Data stateEventData `json:"data"`
 }
 
 // stateEventEnvelopeFromEvent creates the canonical event envelope for event.
@@ -397,19 +412,26 @@ func stateEventEnvelopeFromEvent(event StateEvent, cursor string) stateEventEnve
 	return stateEventEnvelopeFromEventWithData(event, event.Data, cursor)
 }
 
-// stateEventEnvelopeFromEventWithData creates one wire event with the supplied
-// recipient-specific data projection.
+// stateEventEnvelopeFromEventWithData creates one live state.event wire frame
+// with the supplied recipient-specific payload projection.
 func stateEventEnvelopeFromEventWithData(event StateEvent, data json.RawMessage, cursor string) stateEventEnvelope {
 	return stateEventEnvelope{
-		Type:        "state.event",
+		Type: "state.event",
+		Data: stateEventDataFromEventWithData(event, data, cursor),
+	}
+}
+
+// stateEventDataFromEventWithData builds the shared inner event DTO for both
+// live state.event frames and sync.replay items.
+func stateEventDataFromEventWithData(event StateEvent, data json.RawMessage, cursor string) stateEventData {
+	return stateEventData{
 		GEID:        strconv.FormatUint(event.GEID, 10),
 		Cursor:      cursor,
-		Class:       "state",
 		Scope:       stateEventScope(event.Scope),
 		EventType:   event.EventType,
 		CausationID: commandIDText(event.CausationID),
 		ServerTime:  event.ServerTime,
-		Data:        data,
+		Payload:     data,
 	}
 }
 

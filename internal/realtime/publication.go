@@ -2,11 +2,7 @@ package realtime
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -251,9 +247,9 @@ func (r *PublicationReservation) PublishRuntime(ctx context.Context) (Publicatio
 	return result, err
 }
 
-// publishForSequencer completes r while returning any slow-consumer disconnect
-// callbacks for the sequencer to invoke after its command-scoped Acquire locks
-// (including voiceRelayGates) have been released.
+// publishForSequencer completes r while returning any deferred resync
+// notifications for the sequencer to invoke after its command-scoped Acquire
+// locks (including voiceRelayGates) have been released.
 func (r *PublicationReservation) publishForSequencer(runtimeCtx context.Context) (PublicationResult, func(), error) {
 	return r.publish(runtimeCtx, true)
 }
@@ -262,30 +258,30 @@ func (r *PublicationReservation) publishForSequencer(runtimeCtx context.Context)
 // before-append test hook and immediately before any externally observable
 // mutation; persistent publications use a non-cancelable TODO context because
 // their database commit is already final.
-func (r *PublicationReservation) publish(runtimeCtx context.Context, deferSlow bool) (result PublicationResult, slowDisconnect func(), err error) {
+func (r *PublicationReservation) publish(runtimeCtx context.Context, deferResync bool) (result PublicationResult, deferred func(), err error) {
 	if !r.claimCompletion() {
 		return PublicationResult{}, nil, ErrInvalidPublication
 	}
 
 	p := r.publication
 	started := time.Now()
-	var slow []StateSyncConnection
+	var resyncs []eventResyncTarget
 	var cleanup func()
 	defer func() {
 		elapsed := time.Since(started).Nanoseconds()
 		p.lastLatency.Store(elapsed)
 		p.recordIntervalLatency(elapsed)
 		p.mu.Unlock()
-		if len(slow) != 0 {
-			disconnect := func() {
-				for _, connection := range slow {
-					connection.DisconnectSlowConsumer()
+		if len(resyncs) != 0 {
+			notify := func() {
+				for _, target := range resyncs {
+					target.connection.RequireResync(target.syncID, target.reason, target.jitterMS)
 				}
 			}
-			if deferSlow {
-				slowDisconnect = disconnect
+			if deferResync {
+				deferred = notify
 			} else {
-				disconnect()
+				notify()
 			}
 		}
 		if cleanup != nil {
@@ -312,7 +308,7 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context, deferSlow b
 	p.state.current.Store(r.result.Version)
 	p.callHook(PublicationAfterStateSwap)
 	if p.eventBus != nil {
-		slow, err = p.eventBus.fanout(r.result.Version, r.result.Events, r.result.VisibilityChanges)
+		resyncs, err = p.eventBus.fanout(r.result.Version, r.result.Events, r.result.VisibilityChanges)
 		if err != nil {
 			return PublicationResult{}, nil, err
 		}
@@ -371,11 +367,11 @@ func (r *PublicationReservation) claimCompletion() bool {
 	return true
 }
 
-// reserveLocked calculates one final publication while p.mu is held. It leaves
-// the calculated version unpublished so a transaction can atomically persist a
-// response containing its final checkpoint before Publish exposes it.
+// reserveLocked calculates one final publication while p.mu is held. Protocol
+// v1 bumps affected users' visibility epochs without writing per-user
+// visibility.* fragment events into the global ring; live subscribers receive
+// sync.required("visibility_changed") directly from EventBus.fanout.
 func (p *StatePublication) reserveLocked(request PublicationRequest) (PublicationResult, error) {
-
 	if request.Candidate == nil || request.Candidate.base == nil || request.Candidate.version == nil {
 		return PublicationResult{}, ErrInvalidPublication
 	}
@@ -383,9 +379,6 @@ func (p *StatePublication) reserveLocked(request PublicationRequest) (Publicatio
 	if request.Candidate.base != before {
 		return PublicationResult{}, ErrStaleStateCandidate
 	}
-	// Keep the caller-owned candidate immutable. The committed version gets a
-	// fresh runtime map and checkpoint, so a barrier test or future reader that
-	// still inspects the unpublished candidate cannot race this commit.
 	after := &StateVersion{
 		number:     request.Candidate.version.number,
 		checkpoint: request.Candidate.version.checkpoint,
@@ -400,33 +393,13 @@ func (p *StatePublication) reserveLocked(request PublicationRequest) (Publicatio
 	if err != nil {
 		return PublicationResult{}, err
 	}
-	// Transition serialization needs both the old version and the candidate's
-	// final epoch. Updating the unpublished candidate here cannot leak because
-	// the publication lock still excludes every snapshot and subscriber.
 	for userID, epoch := range epochs {
 		after.runtime.visibilityEpochs[userID] = epoch
 	}
-	templates, err := appendVisibilityTransitions(request.Events, before, after, changes)
+	events, err := p.materializeEvents(request.Events, before.checkpoint.GEID, after)
 	if err != nil {
 		return PublicationResult{}, err
 	}
-	events, err := p.materializeEvents(templates, before.checkpoint.GEID, after)
-	if err != nil {
-		return PublicationResult{}, err
-	}
-	overrides := make([]cursorVisibilityEpoch, 0, len(changes))
-	for _, userID := range sortedIntKeys(changes) {
-		overrides = append(overrides, cursorVisibilityEpoch{userID: userID, epoch: before.VisibilityEpoch(userID)})
-	}
-	for index := range events {
-		if events[index].HasCursorVisibilityEpoch || len(changes) == 0 {
-			continue
-		}
-		events[index].cursorVisibilityEpochs = overrides
-	}
-	// Nothing outside this lock can observe after until the ring has accepted all
-	// event refs. The candidate itself is unpublished, so updating its runtime
-	// epochs and checkpoint here cannot leak a half-committed view.
 	if len(events) != 0 {
 		after.checkpoint.GEID = events[len(events)-1].GEID
 	}
@@ -439,249 +412,6 @@ func (p *StatePublication) reserveLocked(request PublicationRequest) (Publicatio
 		Events:            cloneStateEvents(events),
 		VisibilityChanges: cloneVisibilityChanges(changes),
 	}, nil
-}
-
-const maxVisibilityFragmentBytes = 128 << 10
-
-// appendVisibilityTransitions adds recipient-targeted revoke/grant control
-// events after caller-supplied mutation events. All transition scope events use
-// the old epoch; exactly one complete event per affected user uses the new
-// epoch, making persistence of that cursor proof that every fragment arrived.
-func appendVisibilityTransitions(templates []StateEventTemplate, before, after *StateVersion, changes map[int64]VisibilityChange) ([]StateEventTemplate, error) {
-	combined := append([]StateEventTemplate(nil), templates...)
-	causationID := int64(0)
-	for _, template := range templates {
-		if template.CausationID != 0 {
-			causationID = template.CausationID
-			break
-		}
-	}
-	userIDs := sortedIntKeys(changes)
-	for _, userID := range userIDs {
-		change := changes[userID]
-		oldEpoch := before.VisibilityEpoch(userID)
-		newEpoch := after.VisibilityEpoch(userID)
-		for _, scope := range change.Revoked {
-			data, err := marshalVisibilityScope(scope)
-			if err != nil {
-				return nil, err
-			}
-			combined = append(combined,
-				directTransitionTemplate("visibility.tombstone", scope, userID, oldEpoch, causationID, data),
-				directTransitionTemplate("visibility.revoked", scope, userID, oldEpoch, causationID, data),
-			)
-		}
-		for _, scope := range change.Granted {
-			data, err := marshalVisibilityScope(scope)
-			if err != nil {
-				return nil, err
-			}
-			combined = append(combined, directTransitionTemplate("visibility.grant.begin", scope, userID, oldEpoch, causationID, data))
-			fragments, err := visibilityFragmentPayloads(userID, scope, after)
-			if err != nil {
-				return nil, err
-			}
-			fragmentID := fmt.Sprintf("%d-%d-%s", userID, after.Number(), scope.Key())
-			for index, fragment := range fragments {
-				data, err := json.Marshal(struct {
-					FragmentID string          `json:"fragment_id"`
-					Scope      eventScope      `json:"scope"`
-					PartIndex  int             `json:"part_index"`
-					PartCount  int             `json:"part_count"`
-					Data       json.RawMessage `json:"data"`
-				}{
-					FragmentID: fragmentID,
-					Scope:      stateEventScope(scope),
-					PartIndex:  index,
-					PartCount:  len(fragments),
-					Data:       fragment,
-				})
-				if err != nil || len(data) > maxVisibilityFragmentBytes {
-					return nil, ErrStateEventTooLarge
-				}
-				combined = append(combined, directTransitionTemplate("visibility.fragment", scope, userID, oldEpoch, causationID, data))
-			}
-			combined = append(combined, directTransitionTemplate("visibility.granted", scope, userID, oldEpoch, causationID, mustMarshalVisibilityScope(scope)))
-		}
-		digest := visibilityChangeDigest(change)
-		data, err := json.Marshal(struct {
-			ChangedScopeIDsDigest string `json:"changed_scope_ids_digest"`
-		}{ChangedScopeIDsDigest: digest})
-		if err != nil {
-			return nil, err
-		}
-		combined = append(combined, directTransitionTemplate("visibility.transition.complete", Scope{Type: "server"}, userID, newEpoch, causationID, data))
-	}
-	return combined, nil
-}
-
-// directTransitionTemplate creates one ring event delivered only to userID.
-func directTransitionTemplate(eventType string, scope Scope, userID int64, epoch uint64, causationID int64, data json.RawMessage) StateEventTemplate {
-	return StateEventTemplate{
-		EventType:                eventType,
-		Scope:                    scope,
-		CausationID:              causationID,
-		Data:                     data,
-		DeliveryPolicy:           StateDeliveryDirectTransition,
-		RecipientUserID:          userID,
-		CursorVisibilityEpoch:    epoch,
-		HasCursorVisibilityEpoch: true,
-	}
-}
-
-// marshalVisibilityScope encodes one sanitized scope reference for transition
-// control events without exposing names, ACLs, or membership data.
-func marshalVisibilityScope(scope Scope) (json.RawMessage, error) {
-	data, err := json.Marshal(struct {
-		Scope eventScope `json:"scope"`
-	}{Scope: stateEventScope(scope)})
-	return data, err
-}
-
-// mustMarshalVisibilityScope is used only after a matching marshal succeeded
-// for the same validated scope in appendVisibilityTransitions.
-func mustMarshalVisibilityScope(scope Scope) json.RawMessage {
-	data, _ := marshalVisibilityScope(scope)
-	return data
-}
-
-// visibilityChangeDigest produces the fixed SHA-256 digest of all scopes
-// changed for one user by one mutation.
-func visibilityChangeDigest(change VisibilityChange) string {
-	lines := make([]string, 0, len(change.Granted)+len(change.Revoked))
-	for _, scope := range change.Granted {
-		lines = append(lines, scope.Key()+"\n")
-	}
-	for _, scope := range change.Revoked {
-		lines = append(lines, scope.Key()+"\n")
-	}
-	sort.Strings(lines)
-	hash := sha256.Sum256([]byte(joinStrings(lines)))
-	return hex.EncodeToString(hash[:])
-}
-
-// joinStrings avoids allocating a formatting buffer for the deterministic
-// visibility digest input.
-func joinStrings(values []string) string {
-	length := 0
-	for _, value := range values {
-		length += len(value)
-	}
-	buffer := make([]byte, 0, length)
-	for _, value := range values {
-		buffer = append(buffer, value...)
-	}
-	return string(buffer)
-}
-
-// visibilityFragmentPayloads returns replace-style scope subsets split so each
-// embedded data field remains within the 128 KiB fragment hard limit.
-func visibilityFragmentPayloads(userID int64, scope Scope, version *StateVersion) ([]json.RawMessage, error) {
-	state := snapshotStateFor(userID, version, NewVisibilityResolver())
-	switch scope.Type {
-	case "group":
-		var group SnapshotGroup
-		found := false
-		for _, candidate := range state.Groups {
-			if candidate.ID == fmt.Sprint(scope.ID) {
-				group, found = candidate, true
-				break
-			}
-		}
-		if !found {
-			return nil, ErrInvalidPublication
-		}
-		childIDs := make([]string, 0)
-		for _, channel := range state.Channels {
-			if channel.GroupID != nil && *channel.GroupID == group.ID {
-				childIDs = append(childIDs, channel.ID)
-			}
-		}
-		// state.Channels is already sorted by numeric channel ID inside
-		// snapshotStateFor, so preserving its order keeps numeric snapshot
-		// ordering without lexicographic string sorting.
-		return splitGroupFragment(group, childIDs)
-	case "channel":
-		for _, channel := range state.Channels {
-			if channel.ID != fmt.Sprint(scope.ID) {
-				continue
-			}
-			var parent *SnapshotGroup
-			if channel.GroupID != nil {
-				for _, group := range state.Groups {
-					if group.ID == *channel.GroupID {
-						copy := group
-						parent = &copy
-						break
-					}
-				}
-			}
-			members := make([]SnapshotVoiceMembership, 0)
-			for _, membership := range state.VoiceMemberships {
-				if membership.ChannelID == channel.ID {
-					members = append(members, membership)
-				}
-			}
-			data, err := json.Marshal(struct {
-				ParentShell *SnapshotGroup            `json:"parent_shell,omitempty"`
-				Channel     SnapshotChannel           `json:"channel"`
-				Members     []SnapshotVoiceMembership `json:"members"`
-			}{ParentShell: parent, Channel: channel, Members: members})
-			if err != nil || len(data) > maxVisibilityFragmentBytes {
-				return nil, ErrStateEventTooLarge
-			}
-			return []json.RawMessage{data}, nil
-		}
-	}
-	return nil, ErrInvalidPublication
-}
-
-// splitGroupFragment creates one or more independently valid group fragments.
-func splitGroupFragment(group SnapshotGroup, childIDs []string) ([]json.RawMessage, error) {
-	encode := func(ids []string) (json.RawMessage, error) {
-		return json.Marshal(struct {
-			Group           SnapshotGroup `json:"group"`
-			VisibleChildIDs []string      `json:"visible_child_ids"`
-		}{Group: group, VisibleChildIDs: ids})
-	}
-	if len(childIDs) == 0 {
-		data, err := encode([]string{})
-		if err != nil || len(data) > maxVisibilityFragmentBytes {
-			return nil, ErrStateEventTooLarge
-		}
-		return []json.RawMessage{data}, nil
-	}
-	parts := make([]json.RawMessage, 0, 1)
-	start := 0
-	for start < len(childIDs) {
-		end := start + 1
-		for end <= len(childIDs) {
-			data, err := encode(childIDs[start:end])
-			if err != nil {
-				return nil, err
-			}
-			if len(data) > maxVisibilityFragmentBytes {
-				if end == start+1 {
-					return nil, ErrStateEventTooLarge
-				}
-				end--
-				data, err = encode(childIDs[start:end])
-				if err != nil {
-					return nil, err
-				}
-				parts = append(parts, data)
-				start = end
-				break
-			}
-			if end == len(childIDs) {
-				parts = append(parts, data)
-				start = end
-				break
-			}
-			end++
-		}
-	}
-	return parts, nil
 }
 
 // Capture returns one version/ring pair while excluding a concurrent commit.
@@ -768,10 +498,6 @@ func (p *StatePublication) materializeEvents(templates []StateEventTemplate, bas
 				event.subjectState = &eventSubjectState{user: user, presence: version.Presence(template.SubjectUserID)}
 			}
 			if event.EventType == "user.created" || event.EventType == "user.updated" || event.EventType == "presence.updated" {
-				// Validate the subject's own projected wire size (which includes
-				// private activity and JSON HTML-escaping expansion) alongside a
-				// max-length cursor so EventBus.fanout cannot fail post-commit
-				// with ErrStateEventTooLarge.
 				if _, err := encodeEventForRecipient(event, template.SubjectUserID, version, maxCursorPlaceholder); err != nil {
 					return nil, err
 				}

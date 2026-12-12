@@ -64,9 +64,8 @@ type App struct {
 	connectionState      *realtime.ConnectionStatePublisher
 	mutationGate         *realtime.MutationGate
 	deadlines            *realtime.DeadlineScheduler
-	commands             *requestAdmission
-	durableCommands      *realtime.DurableIdempotency
-	voiceIdempotencyStop func()
+	commands        *requestAdmission
+	durableCommands *realtime.DurableIdempotency
 
 	lifecycleMu sync.Mutex
 	running     *appRun
@@ -172,6 +171,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	}
 	// Metadata advertises only application surfaces that are mounted and
 	// usable. The UDP transport is paired with channel join/leave below.
+	metadata.Auth.RegistrationMode = auth.WireRegistrationMode(cfg.RegistrationMode)
 	metadata.Features = []string{"voice", "temporary_channels"}
 	app := &App{
 		cfg:             cfg,
@@ -252,6 +252,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	activate.SetStateCommandRuntime(accountRuntime)
 	users.SetStateMutationGate(app.mutationGate)
 	users.SetStateCommandRuntime(accountRuntime)
+	invites.SetStateCommandRuntime(accountRuntime)
 	authSvc.SetStateMutationGate(app.mutationGate)
 	authSvc.SetStateCommandRuntime(accountRuntime)
 	avatarSvc.SetStateMutationGate(app.mutationGate)
@@ -273,9 +274,6 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	channels.SetStateCommandRuntime(app.state, app.sequencer)
 	channels.SetDeadlineScheduler(app.deadlines)
 	channels.SetVoiceRuntime(voice.Manager(), connections, cfg.Server.TLSMode != "off")
-	voiceIdempotency := realtime.NewRuntimeIdempotencyCache()
-	app.voiceIdempotencyStop = voiceIdempotency.StartJanitor(context.Background(), realtime.RuntimeIdempotencyTTL/2)
-	channels.SetVoiceIdempotency(voiceIdempotency, requestSigner)
 	app.connectionState.SetVoiceAuthorityProjection(channels.VoiceAuthorityProjection())
 	moderationSvc.SetStateMutationGate(app.mutationGate)
 	moderationSvc.SetVoiceRelayCoordinator(connections)

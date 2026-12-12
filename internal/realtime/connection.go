@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"zephyr.vox/server/ce/internal/protocol"
 )
@@ -22,6 +23,18 @@ const (
 	// MaxControlConnectionsPerSource is the fixed v1 cap for one source IP's
 	// opening and active WebSocket control connections.
 	MaxControlConnectionsPerSource = 64
+
+	// VoiceAuthorityAttached identifies a voice session owned by a live WS.
+	VoiceAuthorityAttached = "attached"
+	// VoiceAuthorityDetached identifies a voice session surviving an abnormal
+	// WS disconnect during its detach grace window.
+	VoiceAuthorityDetached = "detached"
+
+	// DefaultVoiceDetachGrace is the v1 grace window during which a live UDP
+	// session survives an abnormal WS disconnect awaiting same-device voice.attach.
+	DefaultVoiceDetachGrace = 15 * time.Second
+
+	maxRecentVoiceOutcomes = 8
 )
 
 var (
@@ -70,6 +83,7 @@ type ControlConnectionRef struct {
 	UserID              int64
 	Generation          uint64
 	LoginSessionID      int64
+	DeviceID            string
 }
 
 // IDHex returns the protocol representation of ControlConnectionID.
@@ -86,21 +100,36 @@ type AuthLease struct {
 
 // VoiceAuthority is the complete ephemeral authority tuple for a user's one
 // voice membership. Every teardown must match all fields, including both
-// generations, so a stale WS/UDP callback cannot remove a newer replacement or
-// move.
+// generations, so a stale WS/UDP callback cannot remove a newer replacement,
+// attach, or move.
 type VoiceAuthority struct {
 	UserID                   int64
 	ChannelID                int64
+	LoginSessionID           int64
+	DeviceID                 string
+	State                    string
 	ControlConnectionID      [16]byte
 	ConnectionGeneration     uint64
 	VoiceSessionID           [16]byte
 	VoiceAuthorityGeneration uint64
 	JoinedAt                 int64
+	DetachExpiresAt          int64
 }
 
-// Valid reports whether a voice authority has every required identity field.
+// Valid reports whether a voice authority has every required identity field
+// for its current attached or detached state.
 func (a VoiceAuthority) Valid() bool {
-	return a.UserID > 0 && a.ChannelID > 0 && a.ControlConnectionID != [16]byte{} && a.ConnectionGeneration > 0 && a.VoiceSessionID != [16]byte{} && a.VoiceAuthorityGeneration > 0 && a.JoinedAt >= 0
+	if a.UserID <= 0 || a.ChannelID <= 0 || a.VoiceSessionID == [16]byte{} || a.VoiceAuthorityGeneration == 0 || a.JoinedAt < 0 {
+		return false
+	}
+	switch a.State {
+	case VoiceAuthorityDetached:
+		return a.ControlConnectionID == [16]byte{} && a.ConnectionGeneration == 0 && a.DetachExpiresAt > 0
+	case "", VoiceAuthorityAttached:
+		return a.ControlConnectionID != [16]byte{} && a.ConnectionGeneration > 0 && a.DetachExpiresAt == 0
+	default:
+		return false
+	}
 }
 
 // VoiceAuthorityStage is an unpublished replacement or move. Stage creation
@@ -116,6 +145,15 @@ type VoiceAuthorityStage struct {
 	joinedAt    int64
 }
 
+// VoiceAuthorityAttachStage is an unpublished same-device voice.attach claim
+// transitioning a detached authority back to attached on owner.
+type VoiceAuthorityAttachStage struct {
+	coordinator *ConnectionCoordinator
+	owner       ControlConnectionRef
+	expected    VoiceAuthority
+	generation  uint64
+}
+
 // VoiceAuthorityCommit is the immutable work returned by a successful staged
 // transition. Drain must run after the coordinator lock is released but before
 // StatePublication; Cleanup is the best-effort notification work that may run
@@ -125,10 +163,7 @@ type VoiceAuthorityCommit struct {
 	Current  VoiceAuthority
 	Drain    protocol.SessionSendDrain
 	Cleanup  protocol.ActivationCleanup
-	// Release closes the fixed per-user relay gate after Drain and before the
-	// enclosing StatePublication becomes visible. It is nil only for an invalid
-	// or pre-existing commit.
-	Release func()
+	Release  func()
 }
 
 // AccountTeardownPlan contains the state events and lifecycle actions needed
@@ -159,10 +194,7 @@ type AuthRevocationTransport interface {
 }
 
 // VoiceAuthorityDeactivator receives the complete immutable authority tuple
-// when its owning control connection closes. It performs the synchronous
-// exact-session inactive/index removal; sendMu draining and best-effort UDP
-// notification are returned as deferred work so control-plane teardown never
-// waits for network I/O.
+// when its owning control connection closes or its detach timer expires.
 type VoiceAuthorityDeactivator func(authority VoiceAuthority, reason string)
 
 // VoiceAuthorityObserver receives a completed coordinator authority transition
@@ -220,6 +252,7 @@ type ConnectionCoordinator struct {
 	admitted           int
 	sources            map[netip.Addr]int
 	wg                 sync.WaitGroup
+	voiceDetachGrace   atomic.Int64
 	voiceAuthorityStop atomic.Pointer[voiceAuthorityStopValue]
 	voiceObserver      atomic.Pointer[voiceAuthorityObserverValue]
 	voiceProjection    atomic.Pointer[voiceAuthorityProjectionValue]
@@ -240,35 +273,65 @@ type voiceAuthorityProjectionValue struct {
 }
 
 type connectionCloseObserver struct {
-	observe func(ControlConnectionRef)
+	observe func(ControlConnectionRef, bool)
 }
 
 type connectionUser struct {
-	userID         int64
-	mu             sync.Mutex
-	refs           int
-	connections    map[[16]byte]*connectionRecord
-	nextGen        uint64
-	admitted       int
-	live           atomic.Int64
-	voicePinned    atomic.Bool
-	voice          *VoiceAuthority
-	voiceTombstone *voiceAuthorityTombstone
-	nextVoice      uint64
+	userID            int64
+	mu                sync.Mutex
+	refs              int
+	connections       map[[16]byte]*connectionRecord
+	nextGen           uint64
+	admitted          int
+	live              atomic.Int64
+	voicePinned       atomic.Bool
+	voice             *VoiceAuthority
+	voiceTombstone    *voiceAuthorityTombstone
+	voiceDetachTimer  *time.Timer
+	voiceOutcomes     map[[16]byte]string
+	voiceOutcomeOrder [][16]byte
+	nextVoice         uint64
 }
 
 // updateVoicePinLocked keeps connectionUser pinned in the coordinator index
-// while either a live voice authority or an unpublished teardown tombstone is
-// retained, preventing rapid disconnect/reconnect from losing tombstone state.
-// Caller must hold u.mu.
+// while either a live/detached voice authority, an unpublished tombstone, or
+// recent outcome history is retained. Caller must hold u.mu.
 func (u *connectionUser) updateVoicePinLocked() {
 	u.voicePinned.Store(u.voice != nil || u.voiceTombstone != nil)
 }
 
+// stopDetachTimerLocked cancels any armed detached-voice grace timer. Caller
+// must hold u.mu.
+func (u *connectionUser) stopDetachTimerLocked() {
+	if u.voiceDetachTimer != nil {
+		u.voiceDetachTimer.Stop()
+		u.voiceDetachTimer = nil
+	}
+}
+
+// recordVoiceOutcomeLocked stores a bounded recent terminal outcome ("expired"
+// or "revoked") so a subsequent voice.attach can return the exact wire error.
+// Caller must hold u.mu.
+func (u *connectionUser) recordVoiceOutcomeLocked(sessionID [16]byte, outcome string) {
+	if sessionID == [16]byte{} || outcome == "" {
+		return
+	}
+	if u.voiceOutcomes == nil {
+		u.voiceOutcomes = make(map[[16]byte]string, maxRecentVoiceOutcomes)
+	}
+	if _, exists := u.voiceOutcomes[sessionID]; !exists {
+		if len(u.voiceOutcomeOrder) >= maxRecentVoiceOutcomes {
+			oldest := u.voiceOutcomeOrder[0]
+			u.voiceOutcomeOrder = u.voiceOutcomeOrder[1:]
+			delete(u.voiceOutcomes, oldest)
+		}
+		u.voiceOutcomeOrder = append(u.voiceOutcomeOrder, sessionID)
+	}
+	u.voiceOutcomes[sessionID] = outcome
+}
+
 // voiceAuthorityTombstone records a coordinator teardown that has not yet
-// necessarily reached the immutable StateStore projection. A subsequent join
-// can fold this exact terminal transition into its own publication instead of
-// allowing an asynchronously queued observer callback to become stale.
+// necessarily reached the immutable StateStore projection.
 type voiceAuthorityTombstone struct {
 	authority VoiceAuthority
 	reason    string
@@ -288,6 +351,7 @@ type connectionClosePlan struct {
 	status             int
 	reason             string
 	voiceAuthority     *VoiceAuthority
+	voiceNext          *VoiceAuthority
 	voiceAuthorityStop VoiceAuthorityDeactivator
 	voiceObserver      VoiceAuthorityObserver
 	voiceReason        string
@@ -295,14 +359,36 @@ type connectionClosePlan struct {
 }
 
 // NewConnectionCoordinator returns an empty connection lifecycle owner with
-// admission enabled.
+// admission enabled and the v1 15-second voice detach grace window.
 func NewConnectionCoordinator() *ConnectionCoordinator {
-	return &ConnectionCoordinator{
+	c := &ConnectionCoordinator{
 		accepting:       true,
 		users:           make(map[int64]*connectionUser),
 		sources:         make(map[netip.Addr]int),
 		voiceRelayGates: newVoiceRelayGateSet(),
 	}
+	c.voiceDetachGrace.Store(DefaultVoiceDetachGrace.Nanoseconds())
+	return c
+}
+
+// SetVoiceDetachGrace overrides the detached voice grace duration. A zero or
+// negative value disables detach grace and revokes immediately on disconnect.
+func (c *ConnectionCoordinator) SetVoiceDetachGrace(grace time.Duration) {
+	if c == nil {
+		return
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	c.voiceDetachGrace.Store(grace.Nanoseconds())
+}
+
+// VoiceDetachGrace returns the currently configured detached voice grace window.
+func (c *ConnectionCoordinator) VoiceDetachGrace() time.Duration {
+	if c == nil {
+		return 0
+	}
+	return time.Duration(c.voiceDetachGrace.Load())
 }
 
 // SetVoiceAuthorityDeactivator installs the exact-tuple teardown callback used
@@ -347,9 +433,10 @@ func (c *ConnectionCoordinator) SetVoiceAuthorityProjection(projection VoiceAuth
 
 // SetCloseObserver installs the runtime state callback invoked after a control
 // connection is atomically marked closing and its terminal socket request has
-// been queued. The callback runs without coordinator locks and must not perform
-// socket I/O. Supplying nil stops later lifecycle publication during shutdown.
-func (c *ConnectionCoordinator) SetCloseObserver(observer func(ControlConnectionRef)) {
+// been queued. immediateOffline is true for voluntary 1000 / revoked 4002 /
+// shutdown 4005 closures and false for abnormal disconnects that use presence
+// grace.
+func (c *ConnectionCoordinator) SetCloseObserver(observer func(ControlConnectionRef, bool)) {
 	if c == nil {
 		return
 	}
@@ -361,17 +448,24 @@ func (c *ConnectionCoordinator) SetCloseObserver(observer func(ControlConnection
 }
 
 // ReserveConnect creates an opening connection reservation without source-IP
-// accounting. It exists for internal deterministic tests; WebSocket handlers
-// must call ReserveConnectFrom after parsing the actual peer address.
+// accounting.
 func (c *ConnectionCoordinator) ReserveConnect(userID, loginSessionID int64) (*ConnectionReservation, error) {
-	return c.ReserveConnectFrom(userID, loginSessionID, netip.Addr{})
+	return c.ReserveConnectWithOptions(userID, loginSessionID, "", netip.Addr{}, [16]byte{})
 }
 
 // ReserveConnectFrom creates an opening connection reservation under userID
-// and sourceIP. The caller invokes it inside the authenticated principal read
-// barrier, ensuring an account/session revoke either precedes the reservation
-// or sees it in the opening set and marks it closing.
+// and sourceIP without replacing a prior connection.
 func (c *ConnectionCoordinator) ReserveConnectFrom(userID, loginSessionID int64, sourceIP netip.Addr) (*ConnectionReservation, error) {
+	return c.ReserveConnectWithOptions(userID, loginSessionID, "", sourceIP, [16]byte{})
+}
+
+// ReserveConnectWithOptions creates an opening connection reservation under
+// userID, loginSessionID, deviceID, and sourceIP. When replacesID names an
+// existing non-closing connection belonging to the exact same (userID,
+// loginSessionID), that half-open connection is atomically marked closing, its
+// admission slot is freed immediately (so reconnect succeeds even at 8/8), and
+// any voice authority it owned moves into detached grace awaiting voice.attach.
+func (c *ConnectionCoordinator) ReserveConnectWithOptions(userID, loginSessionID int64, deviceID string, sourceIP netip.Addr, replacesID [16]byte) (*ConnectionReservation, error) {
 	if c == nil || userID <= 0 || loginSessionID <= 0 {
 		return nil, ErrInvalidConnection
 	}
@@ -385,12 +479,30 @@ func (c *ConnectionCoordinator) ReserveConnectFrom(userID, loginSessionID int64,
 	user := c.acquireUser(userID)
 	defer c.releaseUser(userID, user)
 
+	var replacePlan connectionClosePlan
+	var hasReplacePlan bool
+
 	user.mu.Lock()
-	defer user.mu.Unlock()
+	if replacesID != [16]byte{} {
+		if old := user.connections[replacesID]; old != nil && old.ref.UserID == userID && old.ref.LoginSessionID == loginSessionID && old.state != ConnectionClosing {
+			replacePlan, hasReplacePlan = c.beginDisconnectLocked(user, old.ref, websocketCloseLiveness, "replaced", false)
+			if hasReplacePlan {
+				c.releaseAdmissionLocked(user, old)
+			}
+		}
+	}
 	if user.admitted >= MaxControlConnectionsPerUser {
+		user.mu.Unlock()
+		if hasReplacePlan {
+			c.runClosePlan(replacePlan)
+		}
 		return nil, ErrControlConnectionLimit
 	}
 	if err := c.reserveAdmission(sourceIP); err != nil {
+		user.mu.Unlock()
+		if hasReplacePlan {
+			c.runClosePlan(replacePlan)
+		}
 		return nil, err
 	}
 	user.admitted++
@@ -400,6 +512,7 @@ func (c *ConnectionCoordinator) ReserveConnectFrom(userID, loginSessionID int64,
 		UserID:              userID,
 		Generation:          user.nextGen,
 		LoginSessionID:      loginSessionID,
+		DeviceID:            deviceID,
 	}
 	user.connections[id] = &connectionRecord{
 		ref:      ref,
@@ -408,12 +521,16 @@ func (c *ConnectionCoordinator) ReserveConnectFrom(userID, loginSessionID int64,
 		sourceIP: sourceIP,
 	}
 	user.live.Add(1)
+	user.mu.Unlock()
+
+	if hasReplacePlan {
+		c.runClosePlan(replacePlan)
+	}
 	return &ConnectionReservation{coordinator: c, ref: ref}, nil
 }
 
 // AdmissionOpen reports whether shutdown has stopped new connection
-// reservations. It lets the HTTP upgrade handler reject early before it spends
-// authentication or WebSocket handshake work.
+// reservations.
 func (c *ConnectionCoordinator) AdmissionOpen() bool {
 	if c == nil {
 		return false
@@ -423,9 +540,8 @@ func (c *ConnectionCoordinator) AdmissionOpen() bool {
 	return c.accepting
 }
 
-// StopAdmission prevents every later ReserveConnectFrom call from allocating
-// an opening connection. It is idempotent and linearizes with reservation Add
-// calls, so Wait can safely begin after it returns.
+// StopAdmission prevents every later ReserveConnect call from allocating an
+// opening connection.
 func (c *ConnectionCoordinator) StopAdmission() {
 	if c == nil {
 		return
@@ -436,8 +552,7 @@ func (c *ConnectionCoordinator) StopAdmission() {
 }
 
 // Wait waits for every reservation admitted before StopAdmission to finish its
-// read and write goroutines. Callers must stop admission first; otherwise a
-// concurrent reservation could be added while Wait is in progress.
+// read and write goroutines.
 func (c *ConnectionCoordinator) Wait(ctx context.Context) error {
 	if c == nil || ctx == nil {
 		return ErrInvalidConnection
@@ -456,8 +571,6 @@ func (c *ConnectionCoordinator) Wait(ctx context.Context) error {
 }
 
 // ForceCloseAll closes all remaining transports without a close-frame wait.
-// It is only used after graceful shutdown's deadline expires and therefore is
-// intentionally outside the normal single write-pump path.
 func (c *ConnectionCoordinator) ForceCloseAll() {
 	if c == nil {
 		return
@@ -466,6 +579,7 @@ func (c *ConnectionCoordinator) ForceCloseAll() {
 	for _, user := range users {
 		transports := make([]ConnectionTransport, 0)
 		user.mu.Lock()
+		user.stopDetachTimerLocked()
 		for _, record := range user.connections {
 			if record.transport != nil {
 				transports = append(transports, record.transport)
@@ -516,9 +630,7 @@ func (c *ConnectionCoordinator) AuthLease(ref ControlConnectionRef) (AuthLease, 
 }
 
 // LeaseActive reports whether ref still names an active connection with an
-// unexpired lease at nowMillis. Command workers call it immediately before
-// mutating runtime state so a request queued before expiry cannot execute after
-// that connection's authentication window has ended.
+// unexpired lease at nowMillis.
 func (c *ConnectionCoordinator) LeaseActive(ref ControlConnectionRef, nowMillis int64) bool {
 	if c == nil || !validConnectionRef(ref) || nowMillis <= 0 {
 		return false
@@ -532,8 +644,7 @@ func (c *ConnectionCoordinator) LeaseActive(ref ControlConnectionRef, nowMillis 
 }
 
 // LeaseMatches reports whether expected is still the exact active auth lease
-// for ref and remains unexpired. Runtime commands use it both after dequeue and
-// again at their StatePublication commit point.
+// for ref and remains unexpired.
 func (c *ConnectionCoordinator) LeaseMatches(ref ControlConnectionRef, expected AuthLease, nowMillis int64) bool {
 	if c == nil || !validConnectionRef(ref) || expected.Revision == 0 || expected.ExpiresAt <= nowMillis || nowMillis <= 0 {
 		return false
@@ -547,8 +658,7 @@ func (c *ConnectionCoordinator) LeaseMatches(ref ControlConnectionRef, expected 
 }
 
 // RenewAuthLease replaces ref's expiry after auth.update revalidated the same
-// user and login session. It rejects an already expired current lease, then
-// increments the revision so every older timer becomes a harmless mismatch.
+// user and login session.
 func (c *ConnectionCoordinator) RenewAuthLease(ref ControlConnectionRef, accessExpiresAt, nowMillis int64) (AuthLease, error) {
 	if c == nil || !validConnectionRef(ref) || accessExpiresAt <= 0 || nowMillis <= 0 {
 		return AuthLease{}, ErrInvalidConnection
@@ -566,9 +676,8 @@ func (c *ConnectionCoordinator) RenewAuthLease(ref ControlConnectionRef, accessE
 	return record.lease, nil
 }
 
-// VoiceAuthority returns userID's current voice authority as an independent
-// copy. It is intended for HTTP join/leave adapters and relay validation;
-// callers must use a staged transition or BeginVoiceDisconnect to mutate it.
+// VoiceAuthority returns userID's current attached or detached voice authority
+// as an independent copy.
 func (c *ConnectionCoordinator) VoiceAuthority(userID int64) (VoiceAuthority, bool) {
 	if c == nil || userID <= 0 {
 		return VoiceAuthority{}, false
@@ -583,9 +692,22 @@ func (c *ConnectionCoordinator) VoiceAuthority(userID int64) (VoiceAuthority, bo
 	return *user.voice, true
 }
 
+// RecentVoiceOutcome reports whether sessionID recently ended for userID with
+// "expired" (detach_timeout / udp_timeout) or "revoked".
+func (c *ConnectionCoordinator) RecentVoiceOutcome(userID int64, sessionID [16]byte) string {
+	if c == nil || userID <= 0 || sessionID == [16]byte{} {
+		return ""
+	}
+	user := c.acquireUser(userID)
+	defer c.releaseUser(userID, user)
+	user.mu.Lock()
+	defer user.mu.Unlock()
+	return user.voiceOutcomes[sessionID]
+}
+
 // PendingVoiceAuthorityTombstone returns the exact authority transition that
 // has been removed from the coordinator but may still be queued for immutable
-// state publication. The result is a copy and is safe for callers to retain.
+// state publication.
 func (c *ConnectionCoordinator) PendingVoiceAuthorityTombstone(userID int64) (VoiceAuthority, string, bool) {
 	if c == nil || userID <= 0 {
 		return VoiceAuthority{}, "", false
@@ -607,8 +729,6 @@ func (c *ConnectionCoordinator) ClearPendingVoiceAuthorityTombstone(authority Vo
 	c.clearPendingVoiceAuthorityTombstone(&authority)
 }
 
-// clearPendingVoiceAuthorityTombstone removes only the matching teardown
-// marker, so a stale observer cannot erase a later teardown for the same user.
 func (c *ConnectionCoordinator) clearPendingVoiceAuthorityTombstone(authority *VoiceAuthority) {
 	if c == nil || authority == nil {
 		return
@@ -624,8 +744,7 @@ func (c *ConnectionCoordinator) clearPendingVoiceAuthorityTombstone(authority *V
 }
 
 // ActiveConnection returns the current generation for controlConnectionID only
-// when it belongs to userID and is active. HTTP join/leave adapters use this to
-// resolve X-Zephyr-Control-Connection without trusting a client generation.
+// when it belongs to userID and is active.
 func (c *ConnectionCoordinator) ActiveConnection(userID int64, controlConnectionID [16]byte) (ControlConnectionRef, bool) {
 	if c == nil || userID <= 0 || controlConnectionID == [16]byte{} {
 		return ControlConnectionRef{}, false
@@ -642,9 +761,7 @@ func (c *ConnectionCoordinator) ActiveConnection(userID int64, controlConnection
 }
 
 // StageVoiceReplacement validates a proposed voice replacement or same-owner
-// channel move without changing runtime state. expected must be nil only when
-// no current authority exists. prepared creates/replaces a UDP session; nil
-// reuses the exact expected session and changes only channel authority.
+// channel move without changing runtime state.
 func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef, expected *VoiceAuthority, channelID int64, prepared *protocol.PreparedSession, joinedAt int64) (*VoiceAuthorityStage, error) {
 	if c == nil || !validConnectionRef(owner) || channelID <= 0 || joinedAt < 0 {
 		return nil, ErrVoiceAuthorityPrecondition
@@ -668,7 +785,7 @@ func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef
 	if !user.connectionActiveLocked(owner) || !sameVoiceAuthority(user.voice, expected) {
 		return nil, ErrVoiceAuthorityPrecondition
 	}
-	if prepared == nil && (expected.ControlConnectionID != owner.ControlConnectionID || expected.ConnectionGeneration != owner.Generation) {
+	if prepared == nil && (expected.State == VoiceAuthorityDetached || expected.ControlConnectionID != owner.ControlConnectionID || expected.ConnectionGeneration != owner.Generation) {
 		return nil, ErrVoiceAuthorityPrecondition
 	}
 	return &VoiceAuthorityStage{
@@ -682,10 +799,88 @@ func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef
 	}, nil
 }
 
+// StageVoiceAttach validates a same-device voice.attach claim for a currently
+// detached authority without mutating runtime state.
+func (c *ConnectionCoordinator) StageVoiceAttach(owner ControlConnectionRef, expected VoiceAuthority) (*VoiceAuthorityAttachStage, error) {
+	if c == nil || !validConnectionRef(owner) || !expected.Valid() || expected.UserID != owner.UserID {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	if expected.State != VoiceAuthorityDetached || expected.LoginSessionID != owner.LoginSessionID {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	user := c.acquireUser(owner.UserID)
+	defer c.releaseUser(owner.UserID, user)
+	user.mu.Lock()
+	defer user.mu.Unlock()
+	if !user.connectionActiveLocked(owner) || !sameVoiceAuthority(user.voice, &expected) {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	return &VoiceAuthorityAttachStage{
+		coordinator: c,
+		owner:       owner,
+		expected:    expected,
+		generation:  user.nextVoice + 1,
+	}, nil
+}
+
+// ProposedAuthority returns the exact attached authority tuple that
+// VoiceAuthorityAttachStage.ApplyForPublicationWithGate will install.
+func (s *VoiceAuthorityAttachStage) ProposedAuthority() (VoiceAuthority, error) {
+	if s == nil || s.coordinator == nil || !validConnectionRef(s.owner) || s.generation == 0 {
+		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
+	}
+	proposed := s.expected
+	proposed.State = VoiceAuthorityAttached
+	proposed.ControlConnectionID = s.owner.ControlConnectionID
+	proposed.ConnectionGeneration = s.owner.Generation
+	proposed.VoiceAuthorityGeneration = s.generation
+	proposed.DetachExpiresAt = 0
+	if s.owner.DeviceID != "" {
+		proposed.DeviceID = s.owner.DeviceID
+	}
+	if !proposed.Valid() {
+		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
+	}
+	return proposed, nil
+}
+
+// ApplyForPublicationWithGate atomically transfers a detached authority back to
+// s.owner while canceling its detach grace timer. Caller holds the per-user
+// relay gate before entering StatePublication.
+func (s *VoiceAuthorityAttachStage) ApplyForPublicationWithGate(manager *protocol.Manager) (VoiceAuthorityCommit, error) {
+	if s == nil || s.coordinator == nil || manager == nil || !validConnectionRef(s.owner) {
+		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
+	}
+	user := s.coordinator.acquireUser(s.owner.UserID)
+	defer s.coordinator.releaseUser(s.owner.UserID, user)
+	user.mu.Lock()
+	defer user.mu.Unlock()
+	if !user.connectionActiveLocked(s.owner) || !sameVoiceAuthority(user.voice, &s.expected) || user.nextVoice+1 != s.generation {
+		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
+	}
+	snapshot, ok := manager.Get(s.expected.VoiceSessionID)
+	if !ok || snapshot.UserID != s.owner.UserID {
+		return VoiceAuthorityCommit{}, protocol.ErrSessionExpired
+	}
+	previous := cloneVoiceAuthority(user.voice)
+	user.stopDetachTimerLocked()
+	user.nextVoice = s.generation
+	current := s.expected
+	current.State = VoiceAuthorityAttached
+	current.ControlConnectionID = s.owner.ControlConnectionID
+	current.ConnectionGeneration = s.owner.Generation
+	current.VoiceAuthorityGeneration = s.generation
+	current.DetachExpiresAt = 0
+	if s.owner.DeviceID != "" {
+		current.DeviceID = s.owner.DeviceID
+	}
+	user.voice = &current
+	user.voiceTombstone = nil
+	user.updateVoicePinLocked()
+	return VoiceAuthorityCommit{Previous: previous, Current: current}, nil
+}
+
 // ProposedAuthority returns the exact authority tuple that Apply will install.
-// It performs no mutation and is used by application adapters to build the
-// immutable StateStore candidate and event plan before StatePublication owns
-// the commit boundary.
 func (s *VoiceAuthorityStage) ProposedAuthority() (VoiceAuthority, error) {
 	if s == nil || s.coordinator == nil || !validConnectionRef(s.owner) || s.channelID <= 0 || s.generation == 0 || s.joinedAt < 0 {
 		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
@@ -703,6 +898,9 @@ func (s *VoiceAuthorityStage) ProposedAuthority() (VoiceAuthority, error) {
 	proposed := VoiceAuthority{
 		UserID:                   s.owner.UserID,
 		ChannelID:                s.channelID,
+		LoginSessionID:           s.owner.LoginSessionID,
+		DeviceID:                 s.owner.DeviceID,
+		State:                    VoiceAuthorityAttached,
 		ControlConnectionID:      s.owner.ControlConnectionID,
 		ConnectionGeneration:     s.owner.Generation,
 		VoiceSessionID:           sessionID,
@@ -715,11 +913,7 @@ func (s *VoiceAuthorityStage) ProposedAuthority() (VoiceAuthority, error) {
 	return proposed, nil
 }
 
-// Apply commits the staged authority under the coordinator user lock. When a
-// prepared session is supplied, protocol activation occurs while that lock is
-// held but its UDP cleanup is returned for the caller to execute later. This
-// preserves the required publication -> coordinator -> Manager lock order
-// without allowing network I/O or sendMu waiting under coordinator ownership.
+// Apply commits the staged authority under the coordinator user lock.
 func (s *VoiceAuthorityStage) Apply(manager *protocol.Manager) (VoiceAuthorityCommit, error) {
 	commit, err := s.apply(manager, true, true)
 	if err != nil {
@@ -736,30 +930,17 @@ func (s *VoiceAuthorityStage) Apply(manager *protocol.Manager) (VoiceAuthorityCo
 }
 
 // ApplyForPublication commits the staged authority without enqueueing the
-// coordinator's asynchronous observer. The caller must include the resulting
-// authority transition in the same StatePublication request; doing both would
-// publish duplicate or stale runtime projections. On success, the caller owns
-// the returned Drain and Release callbacks: it must call Drain before Release,
-// call both even when a later publication reservation fails, and call Release
-// exactly once when the enclosing publication is ready to become visible.
-// allowNaturalExpiry is true only when the caller already observed the
-// expected Manager session missing.
+// coordinator's asynchronous observer.
 func (s *VoiceAuthorityStage) ApplyForPublication(manager *protocol.Manager, allowNaturalExpiry bool) (VoiceAuthorityCommit, error) {
 	return s.apply(manager, allowNaturalExpiry, true)
 }
 
 // ApplyForPublicationWithGate commits the staged authority while the caller's
-// per-user relay gate is already held. It is the publication-safe variant used
-// by sequenced channel commands; no lock is reacquired under StatePublication
-// and the returned commit has no Release callback. The caller still owns and
-// must run any returned Drain before the enclosing publication becomes visible.
+// per-user relay gate is already held.
 func (s *VoiceAuthorityStage) ApplyForPublicationWithGate(manager *protocol.Manager, allowNaturalExpiry bool) (VoiceAuthorityCommit, error) {
 	return s.apply(manager, allowNaturalExpiry, false)
 }
 
-// apply performs the single coordinator/Manager runtime commit point. Apply
-// publishes the observer transition after draining, while ApplyForPublication
-// leaves that transition for the enclosing StatePublication.
 func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpiry, acquireRelay bool) (VoiceAuthorityCommit, error) {
 	if s == nil || s.coordinator == nil || !validConnectionRef(s.owner) {
 		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
@@ -805,9 +986,6 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 		var stagedCleanup protocol.ActivationCleanup
 		var err error
 		if allowNaturalExpiry {
-			// UDP natural expiry removes the Manager index before its asynchronous
-			// coordinator cleanup. Allow only that already-observed missing index;
-			// a different current session still fails the exact precondition.
 			info, stagedDrain, stagedCleanup, err = manager.ActivatePreparedStagedAfterNaturalExpiry(s.prepared, expectedSessionID)
 		} else {
 			info, stagedDrain, stagedCleanup, err = manager.ActivatePreparedStaged(s.prepared, expectedSessionID)
@@ -818,6 +996,13 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 		sessionID = info.ID
 		drain = stagedDrain
 		cleanup = stagedCleanup
+		if previous != nil && previous.VoiceSessionID != sessionID {
+			if allowNaturalExpiry {
+				user.recordVoiceOutcomeLocked(previous.VoiceSessionID, "expired")
+			} else {
+				user.recordVoiceOutcomeLocked(previous.VoiceSessionID, "revoked")
+			}
+		}
 	} else {
 		snapshot, ok := manager.Get(s.expected.VoiceSessionID)
 		if !ok || snapshot.UserID != s.owner.UserID {
@@ -825,10 +1010,14 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 		}
 		sessionID = s.expected.VoiceSessionID
 	}
+	user.stopDetachTimerLocked()
 	user.nextVoice = s.generation
 	current := VoiceAuthority{
 		UserID:                   s.owner.UserID,
 		ChannelID:                s.channelID,
+		LoginSessionID:           s.owner.LoginSessionID,
+		DeviceID:                 s.owner.DeviceID,
+		State:                    VoiceAuthorityAttached,
 		ControlConnectionID:      s.owner.ControlConnectionID,
 		ConnectionGeneration:     s.owner.Generation,
 		VoiceSessionID:           sessionID,
@@ -847,8 +1036,7 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 }
 
 // BeginVoiceDisconnect conditionally clears expected authority and deactivates
-// its UDP session. Missing protocol sessions are treated as already inactive so
-// UDP expiry can converge the binding after the transport removed it first.
+// its UDP session.
 func (c *ConnectionCoordinator) BeginVoiceDisconnect(expected VoiceAuthority, manager *protocol.Manager) (VoiceAuthority, bool, error) {
 	return c.BeginVoiceDisconnectReason(expected, manager, "revoked")
 }
@@ -860,27 +1048,17 @@ func (c *ConnectionCoordinator) BeginVoiceDisconnectReason(expected VoiceAuthori
 }
 
 // BeginVoiceDisconnectForPublication clears one exact authority and suppresses
-// the asynchronous observer. Application commands use it when their candidate
-// and lifecycle events are already reserved in the same StatePublication. If
-// removed is true, the returned drain must be called exactly once after the
-// caller no longer needs the publication/coordinator lock; it drains claimed
-// UDP sends and releases the relay gate acquired by this method.
+// the asynchronous observer.
 func (c *ConnectionCoordinator) BeginVoiceDisconnectForPublication(expected VoiceAuthority, manager *protocol.Manager, reason string) (VoiceAuthority, bool, protocol.SessionSendDrain, error) {
 	return c.beginVoiceDisconnectForPublication(expected, manager, reason, true)
 }
 
 // BeginVoiceDisconnectForPublicationWithGate clears one exact authority while
-// the caller's relay gate is already held before StatePublication. It avoids a
-// publication -> relay lock inversion and returns only deferred send draining.
-// If removed is true, the returned drain must be called exactly once; the
-// caller retains ownership of the relay gate.
+// the caller's relay gate is already held before StatePublication.
 func (c *ConnectionCoordinator) BeginVoiceDisconnectForPublicationWithGate(expected VoiceAuthority, manager *protocol.Manager, reason string) (VoiceAuthority, bool, protocol.SessionSendDrain, error) {
 	return c.beginVoiceDisconnectForPublication(expected, manager, reason, false)
 }
 
-// beginVoiceDisconnectForPublication clears one authority for a publication;
-// acquireRelay is true for standalone callers and false for sequenced commands
-// whose Acquire callback established the gate before reserving publication.
 func (c *ConnectionCoordinator) beginVoiceDisconnectForPublication(expected VoiceAuthority, manager *protocol.Manager, reason string, acquireRelay bool) (VoiceAuthority, bool, protocol.SessionSendDrain, error) {
 	if c == nil || !expected.Valid() {
 		return VoiceAuthority{}, false, nil, ErrVoiceAuthorityPrecondition
@@ -912,7 +1090,11 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectForPublication(expected Voic
 		}
 		drain = stagedDrain
 	}
+	user.stopDetachTimerLocked()
 	removed := *user.voice
+	if outcome := outcomeForReason(reason); outcome != "" {
+		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, outcome)
+	}
 	user.voice = nil
 	user.updateVoicePinLocked()
 	returnDrain := func() {
@@ -929,29 +1111,19 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectForPublication(expected Voic
 }
 
 // BeginVoiceRevokeForPublication clears one exact authority without the
-// observer and returns staged UDP revocation cleanup for the caller to run
-// after StatePublication releases its locks. If removed is true, the returned
-// drain must be called exactly once after the caller no longer needs the
-// publication/coordinator lock; it also releases the relay gate acquired by
-// this method. The returned cleanup is best-effort notification work and must
-// run after the publication locks are released. This method is used for
-// access-loss and forced teardown paths; voluntary leave deliberately uses
-// Delete instead.
+// observer and returns staged UDP revocation cleanup.
 func (c *ConnectionCoordinator) BeginVoiceRevokeForPublication(expected VoiceAuthority, manager *protocol.Manager, reason string) (VoiceAuthority, bool, protocol.SessionSendDrain, protocol.RevocationCleanup, error) {
 	return c.beginVoiceRevokeForPublication(expected, manager, reason, true)
 }
 
 // BeginVoiceRevokeForPublicationWithGate clears one exact authority while the
-// caller's relay gate is already held before StatePublication. It is used for
-// ACL/role/channel access-loss cleanup. If removed is true, the returned drain
-// must be called exactly once; the caller retains ownership of the relay gate.
-// The returned cleanup must run after StatePublication releases its locks.
+// caller's relay gate is already held before StatePublication. Works for both
+// attached and detached authorities so channel deletion and access loss revoke
+// UDP at 0ms even during detach grace.
 func (c *ConnectionCoordinator) BeginVoiceRevokeForPublicationWithGate(expected VoiceAuthority, manager *protocol.Manager, reason string) (VoiceAuthority, bool, protocol.SessionSendDrain, protocol.RevocationCleanup, error) {
 	return c.beginVoiceRevokeForPublication(expected, manager, reason, false)
 }
 
-// beginVoiceRevokeForPublication clears one authority and stages Manager
-// revocation cleanup. acquireRelay selects standalone or gate-held operation.
 func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAuthority, manager *protocol.Manager, reason string, acquireRelay bool) (VoiceAuthority, bool, protocol.SessionSendDrain, protocol.RevocationCleanup, error) {
 	if c == nil || !expected.Valid() || manager == nil {
 		return VoiceAuthority{}, false, nil, nil, ErrVoiceAuthorityPrecondition
@@ -972,11 +1144,10 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	defer c.releaseUser(expected.UserID, user)
 	user.mu.Lock()
 	defer user.mu.Unlock()
-	if !sameVoiceAuthority(user.voice, &expected) {
-		// A concurrent BeginDisconnect may have already moved user.voice into
-		// user.voiceTombstone before runClosePlan deactivated the UDP session.
-		// Revoke and drain the matching tombstone session here so access-loss
-		// publication cannot overtake an active UDP session.
+	sameSessionInChannel := user.voice != nil &&
+		user.voice.VoiceSessionID == expected.VoiceSessionID &&
+		user.voice.ChannelID == expected.ChannelID
+	if !sameVoiceAuthority(user.voice, &expected) && !sameSessionInChannel {
 		if user.voiceTombstone == nil || user.voiceTombstone.authority != expected {
 			return VoiceAuthority{}, false, nil, nil, nil
 		}
@@ -985,6 +1156,7 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 			return VoiceAuthority{}, false, nil, nil, err
 		}
 		removed := user.voiceTombstone.authority
+		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
 		user.voiceTombstone = nil
 		user.updateVoicePinLocked()
 		returnDrain := func() {
@@ -1003,7 +1175,9 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 		return VoiceAuthority{}, false, nil, nil, err
 	}
+	user.stopDetachTimerLocked()
 	removed := *user.voice
+	user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
 	user.voice = nil
 	user.updateVoicePinLocked()
 	returnDrain := func() {
@@ -1019,9 +1193,6 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	return removed, true, returnDrain, cleanup, nil
 }
 
-// beginVoiceDisconnectReason conditionally clears one exact authority and
-// optionally emits the legacy observer callback after coordinator ownership is
-// released.
 func (c *ConnectionCoordinator) beginVoiceDisconnectReason(expected VoiceAuthority, manager *protocol.Manager, reason string, notify bool) (VoiceAuthority, bool, error) {
 	if c == nil || !expected.Valid() {
 		return VoiceAuthority{}, false, ErrVoiceAuthorityPrecondition
@@ -1045,7 +1216,11 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectReason(expected VoiceAuthori
 		}
 		drain = stagedDrain
 	}
+	user.stopDetachTimerLocked()
 	removed := *user.voice
+	if outcome := outcomeForReason(reason); outcome != "" {
+		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, outcome)
+	}
 	user.voice = nil
 	user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: reason}
 	user.updateVoicePinLocked()
@@ -1060,9 +1235,43 @@ func (c *ConnectionCoordinator) beginVoiceDisconnectReason(expected VoiceAuthori
 	return removed, true, nil
 }
 
+// expireDetachedVoice runs when a detached authority's grace window elapses
+// without a matching voice.attach. It matches the exact detached generation so
+// an intervening attach, leave, or revoke makes the timer a harmless no-op.
+func (c *ConnectionCoordinator) expireDetachedVoice(expected VoiceAuthority) {
+	if c == nil || !expected.Valid() || expected.State != VoiceAuthorityDetached {
+		return
+	}
+	user := c.acquireUser(expected.UserID)
+	defer c.releaseUser(expected.UserID, user)
+	user.mu.Lock()
+	if !sameVoiceAuthority(user.voice, &expected) {
+		user.mu.Unlock()
+		return
+	}
+	removed := *user.voice
+	user.voice = nil
+	user.voiceDetachTimer = nil
+	user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: "detach_timeout"}
+	user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "expired")
+	user.updateVoicePinLocked()
+	plan := connectionClosePlan{
+		reason:         "detach_timeout",
+		voiceAuthority: &removed,
+		voiceReason:    "detach_timeout",
+	}
+	if stop := c.voiceAuthorityStop.Load(); stop != nil {
+		plan.voiceAuthorityStop = stop.stop
+	}
+	if observer := c.voiceObserver.Load(); observer != nil {
+		plan.voiceObserver = observer.observe
+	}
+	user.mu.Unlock()
+	c.runClosePlan(plan)
+}
+
 // ExpireAuthLease conditionally begins a 4001 close when expected is still the
-// current lease and nowMillis has reached its expiry. An auth.update racing the
-// timer increments Revision first, so the timer loses without side effects.
+// current lease and nowMillis has reached its expiry.
 func (c *ConnectionCoordinator) ExpireAuthLease(ref ControlConnectionRef, expected AuthLease, nowMillis int64) bool {
 	if c == nil || !validConnectionRef(ref) || expected.Revision == 0 || expected.ExpiresAt <= 0 || nowMillis < expected.ExpiresAt {
 		return false
@@ -1075,11 +1284,11 @@ func (c *ConnectionCoordinator) ExpireAuthLease(ref ControlConnectionRef, expect
 		user.mu.Unlock()
 		return false
 	}
-	plan, ok := c.beginDisconnectLocked(user, ref, 4001, "token expired", false)
+	plan, ok := c.beginDisconnectLocked(user, ref, websocketCloseExpired, "token_expired", false)
 	user.mu.Unlock()
 	c.runClosePlan(plan)
 	if ok {
-		c.notifyClosed(ref)
+		c.notifyClosed(ref, false)
 	}
 	return ok
 }
@@ -1098,13 +1307,12 @@ func (c *ConnectionCoordinator) BeginDisconnect(ref ControlConnectionRef, status
 	user.mu.Unlock()
 	c.runClosePlan(plan)
 	if ok {
-		c.notifyClosed(ref)
+		c.notifyClosed(ref, isImmediateOfflineClose(statusCode, reason))
 	}
 	return ok
 }
 
-// FinishDisconnect removes a connection already placed in closing. It is safe
-// after EOF, failed activation, duplicate callbacks, and old generations.
+// FinishDisconnect removes a connection already placed in closing.
 func (c *ConnectionCoordinator) FinishDisconnect(ref ControlConnectionRef) {
 	if c == nil || !validConnectionRef(ref) {
 		return
@@ -1113,44 +1321,58 @@ func (c *ConnectionCoordinator) FinishDisconnect(ref ControlConnectionRef) {
 }
 
 // DisconnectLoginSession marks every opening or active connection for one
-// login session closing. Auth services call it while their user mutation
-// barrier remains held after the persisted session is revoked.
+// login session closing AND immediately revokes any detached voice authority
+// belonging to that login session.
 func (c *ConnectionCoordinator) DisconnectLoginSession(userID, loginSessionID int64, reason string) {
 	if c == nil || userID <= 0 || loginSessionID <= 0 {
 		return
 	}
-	c.disconnectMatching(userID, reason, func(ref ControlConnectionRef) bool {
-		return ref.LoginSessionID == loginSessionID
-	})
+	c.disconnectMatchingWithGate(
+		userID,
+		reason,
+		func(ref ControlConnectionRef) bool { return ref.LoginSessionID == loginSessionID },
+		func(voiceLoginSessionID int64) bool { return voiceLoginSessionID == loginSessionID },
+		false,
+		false,
+	)
 }
 
 // DisconnectUser marks every opening or active control connection of userID
-// closing. Account-wide auth mutations call it while the target user's
-// principal mutation barrier remains held.
+// closing AND immediately revokes any detached voice authority.
 func (c *ConnectionCoordinator) DisconnectUser(userID int64, reason string) {
 	if c == nil || userID <= 0 {
 		return
 	}
-	c.disconnectMatching(userID, reason, func(ControlConnectionRef) bool { return true })
+	c.disconnectMatchingWithGate(
+		userID,
+		reason,
+		func(ControlConnectionRef) bool { return true },
+		func(int64) bool { return true },
+		false,
+		false,
+	)
 }
 
 // DisconnectUserForPublication marks every opening or active control
-// connection of userID closing while assuming that the caller already holds
-// userID's relay gate. It suppresses the asynchronous voice observer because
-// PrepareAccountTeardown publishes the authority removal in the same
-// StatePublication.
+// connection of userID closing and revokes any detached voice authority while
+// assuming that the caller already holds userID's relay gate.
 func (c *ConnectionCoordinator) DisconnectUserForPublication(userID int64, reason string) {
 	if c == nil || userID <= 0 {
 		return
 	}
-	c.disconnectMatchingWithGate(userID, reason, func(ControlConnectionRef) bool { return true }, true, true)
+	c.disconnectMatchingWithGate(
+		userID,
+		reason,
+		func(ControlConnectionRef) bool { return true },
+		func(int64) bool { return true },
+		true,
+		true,
+	)
 }
 
 // PrepareAccountTeardown removes the target user's runtime presence and voice
-// authority from candidate, then returns a lifecycle action that revokes every
-// current control connection after the database transaction commits. The caller
-// must hold the target principal mutation barrier and relay gate until
-// BeforePublish returns.
+// authority from candidate, emitting channel.member.left strictly before
+// voice.authority.updated per Protocol v1.
 func (c *ConnectionCoordinator) PrepareAccountTeardown(userID int64, reason string, candidate *StateCandidate) (AccountTeardownPlan, error) {
 	if c == nil || userID <= 0 || candidate == nil || candidate.Version() == nil {
 		return AccountTeardownPlan{}, ErrInvalidConnection
@@ -1167,10 +1389,7 @@ func (c *ConnectionCoordinator) PrepareAccountTeardown(userID int64, reason stri
 	if err := candidate.SetVoiceAuthority(userID, nil); err != nil {
 		return AccountTeardownPlan{}, err
 	}
-	events, err := voiceAuthorityEventTemplates(previous, nil, reason)
-	if err != nil {
-		return AccountTeardownPlan{}, err
-	}
+	var events []StateEventTemplate
 	var afterPublish func()
 	if previous != nil {
 		if projection := c.voiceProjection.Load(); projection != nil && projection.project != nil {
@@ -1182,6 +1401,11 @@ func (c *ConnectionCoordinator) PrepareAccountTeardown(userID int64, reason stri
 			afterPublish = cleanup
 		}
 	}
+	authorityEvents, err := voiceAuthorityEventTemplates(previous, nil, reason)
+	if err != nil {
+		return AccountTeardownPlan{}, err
+	}
+	events = append(events, authorityEvents...)
 	return AccountTeardownPlan{
 		Events: events,
 		AfterPublish: func(context.Context) error {
@@ -1197,9 +1421,8 @@ func (c *ConnectionCoordinator) PrepareAccountTeardown(userID int64, reason stri
 	}, nil
 }
 
-// DisconnectAll marks every opening or active control connection closing. It
-// must follow StopAdmission during graceful shutdown so no later reservation
-// can escape this pass.
+// DisconnectAll marks every opening or active control connection closing and
+// cancels any detached voice grace timers during graceful shutdown.
 func (c *ConnectionCoordinator) DisconnectAll(statusCode int, reason string) {
 	if c == nil {
 		return
@@ -1216,19 +1439,29 @@ func (c *ConnectionCoordinator) DisconnectAll(statusCode int, reason string) {
 				refs = append(refs, record.ref)
 			}
 		}
+		if user.voice != nil && user.voice.State == VoiceAuthorityDetached {
+			user.stopDetachTimerLocked()
+			removed := *user.voice
+			user.voice = nil
+			user.updateVoicePinLocked()
+			plan := connectionClosePlan{reason: reason, voiceAuthority: &removed, voiceReason: reason}
+			if stop := c.voiceAuthorityStop.Load(); stop != nil {
+				plan.voiceAuthorityStop = stop.stop
+			}
+			plans = append(plans, plan)
+		}
 		user.mu.Unlock()
 		for _, plan := range plans {
 			c.runClosePlan(plan)
 		}
 		for _, ref := range refs {
-			c.notifyClosed(ref)
+			c.notifyClosed(ref, true)
 		}
 		c.releaseUser(user.userID, user)
 	}
 }
 
-// State returns ref's current lifecycle state. It is primarily diagnostics and
-// deterministic tests; callers must still use BeginDisconnect for mutations.
+// State returns ref's current lifecycle state.
 func (c *ConnectionCoordinator) State(ref ControlConnectionRef) (ConnectionState, bool) {
 	if c == nil || !validConnectionRef(ref) {
 		return 0, false
@@ -1244,10 +1477,7 @@ func (c *ConnectionCoordinator) State(ref ControlConnectionRef) (ConnectionState
 	return record.state, true
 }
 
-// ActiveCount returns the number of admitted control sockets, including records
-// that are closing but whose read/write goroutines have not exited yet. Capacity
-// is released only by FinishDisconnect or Abort, preventing close-frame churn
-// from exceeding the process, user, or source hard limits.
+// ActiveCount returns the number of admitted control sockets.
 func (c *ConnectionCoordinator) ActiveCount() int {
 	if c == nil {
 		return 0
@@ -1258,9 +1488,7 @@ func (c *ConnectionCoordinator) ActiveCount() int {
 }
 
 // UserActiveCount returns the number of active, non-closing control
-// connections for userID. Opening reservations do not make presence online;
-// callers use this after BeginDisconnect to decide whether an offline runtime
-// publication is still required.
+// connections for userID.
 func (c *ConnectionCoordinator) UserActiveCount(userID int64) int {
 	if c == nil || userID <= 0 {
 		return 0
@@ -1278,8 +1506,7 @@ func (c *ConnectionCoordinator) UserActiveCount(userID int64) int {
 	return count
 }
 
-// SourceCount returns sourceIP's opening and active admission count. It is
-// intended for metrics and deterministic admission tests.
+// SourceCount returns sourceIP's opening and active admission count.
 func (c *ConnectionCoordinator) SourceCount(sourceIP netip.Addr) int {
 	if c == nil || !sourceIP.IsValid() {
 		return 0
@@ -1289,11 +1516,50 @@ func (c *ConnectionCoordinator) SourceCount(sourceIP netip.Addr) int {
 	return c.sources[sourceIP.Unmap()]
 }
 
+// shouldDetachVoice reports whether closing the owning WS should move its live
+// voice authority into the 15s detached grace window rather than revoking UDP.
+func (c *ConnectionCoordinator) shouldDetachVoice(statusCode int, reason string, suppressVoiceObserver bool) bool {
+	if suppressVoiceObserver || c.voiceDetachGrace.Load() <= 0 {
+		return false
+	}
+	switch statusCode {
+	case websocketCloseExpired, websocketCloseSync, websocketCloseSlow, websocketCloseOverloaded, websocketCloseLiveness:
+		return reason != "normal_closure"
+	default:
+		return false
+	}
+}
+
+// isImmediateOfflineClose reports whether a close code/reason represents an
+// intentional logout/close/revocation/shutdown that bypasses presence grace.
+func isImmediateOfflineClose(statusCode int, reason string) bool {
+	if reason == "normal_closure" {
+		return true
+	}
+	switch statusCode {
+	case 1000, websocketCloseRevoked, websocketCloseShutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+// outcomeForReason classifies terminal voice reasons for voice.attach feedback.
+func outcomeForReason(reason string) string {
+	switch reason {
+	case "left":
+		return ""
+	case "udp_timeout", "detach_timeout":
+		return "expired"
+	default:
+		return "revoked"
+	}
+}
+
 // beginDisconnectLocked claims one connection's teardown. Caller must hold
-// user.mu. Socket close is returned as work so it always happens after this
-// coordinator lock has been released. When suppressVoiceObserver is true,
-// UDP deactivation still runs while async StateStore projection and tombstone
-// creation are omitted because the enclosing publication owns them.
+// user.mu. Abnormal disconnects detach the owned voice authority into the 15s
+// grace window instead of destroying its live UDP session; voluntary closures,
+// revocations, and shutdowns revoke UDP at 0ms.
 func (c *ConnectionCoordinator) beginDisconnectLocked(user *connectionUser, ref ControlConnectionRef, statusCode int, reason string, suppressVoiceObserver bool) (connectionClosePlan, bool) {
 	record := user.connections[ref.ControlConnectionID]
 	if record == nil || record.ref != ref || record.state == ConnectionClosing {
@@ -1301,34 +1567,57 @@ func (c *ConnectionCoordinator) beginDisconnectLocked(user *connectionUser, ref 
 	}
 	record.state = ConnectionClosing
 	plan := connectionClosePlan{transport: record.transport, status: statusCode, reason: reason}
-	if user.voice != nil && user.voice.ControlConnectionID == ref.ControlConnectionID && user.voice.ConnectionGeneration == ref.Generation {
-		plan.voiceAuthority = cloneVoiceAuthority(user.voice)
-		plan.voiceReason = reason
-		if stop := c.voiceAuthorityStop.Load(); stop != nil {
-			plan.voiceAuthorityStop = stop.stop
-		}
-		if !suppressVoiceObserver {
-			user.voiceTombstone = &voiceAuthorityTombstone{authority: *user.voice, reason: reason}
+	if user.voice != nil && user.voice.State != VoiceAuthorityDetached && user.voice.ControlConnectionID == ref.ControlConnectionID && user.voice.ConnectionGeneration == ref.Generation {
+		if c.shouldDetachVoice(statusCode, reason, suppressVoiceObserver) {
+			user.stopDetachTimerLocked()
+			previous := cloneVoiceAuthority(user.voice)
+			user.nextVoice++
+			grace := time.Duration(c.voiceDetachGrace.Load())
+			detached := *user.voice
+			detached.State = VoiceAuthorityDetached
+			detached.ControlConnectionID = [16]byte{}
+			detached.ConnectionGeneration = 0
+			detached.VoiceAuthorityGeneration = user.nextVoice
+			detached.DetachExpiresAt = time.Now().Add(grace).UnixMilli()
+			user.voice = &detached
+			user.voiceDetachTimer = time.AfterFunc(grace, func() {
+				c.expireDetachedVoice(detached)
+			})
+			user.updateVoicePinLocked()
+			plan.voiceAuthority = previous
+			plan.voiceNext = cloneVoiceAuthority(&detached)
+			plan.voiceReason = "detached"
 			if observer := c.voiceObserver.Load(); observer != nil {
 				plan.voiceObserver = observer.observe
 			}
+		} else {
+			user.stopDetachTimerLocked()
+			removed := *user.voice
+			if outcome := outcomeForReason(reason); outcome != "" {
+				user.recordVoiceOutcomeLocked(removed.VoiceSessionID, outcome)
+			}
+			plan.voiceAuthority = cloneVoiceAuthority(&removed)
+			plan.voiceReason = reason
+			if stop := c.voiceAuthorityStop.Load(); stop != nil {
+				plan.voiceAuthorityStop = stop.stop
+			}
+			if !suppressVoiceObserver {
+				user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: reason}
+				if observer := c.voiceObserver.Load(); observer != nil {
+					plan.voiceObserver = observer.observe
+				}
+			}
+			user.voice = nil
+			user.updateVoicePinLocked()
 		}
-		user.voice = nil
-		user.updateVoicePinLocked()
 	}
 	return plan, true
 }
 
-// runClosePlan executes socket and immediate UDP side effects after all
-// coordinator locks have been released. Sequenced membership/presence cleanup
-// is deliberately outside this low-level lifecycle callback.
 func (c *ConnectionCoordinator) runClosePlan(plan connectionClosePlan) {
 	c.runClosePlanWithGate(plan, false)
 }
 
-// runClosePlanWithGate executes one close plan, optionally reusing a relay gate
-// held by the enclosing sequenced mutation. It never performs socket I/O while
-// holding coordinator user locks.
 func (c *ConnectionCoordinator) runClosePlanWithGate(plan connectionClosePlan, relayGateHeld bool) {
 	if plan.voiceAuthorityStop != nil && plan.voiceAuthority != nil {
 		releaseRelay := func() {}
@@ -1339,7 +1628,7 @@ func (c *ConnectionCoordinator) runClosePlanWithGate(plan connectionClosePlan, r
 		releaseRelay()
 	}
 	if plan.voiceObserver != nil {
-		plan.voiceObserver(plan.voiceAuthority, nil, plan.voiceReason)
+		plan.voiceObserver(plan.voiceAuthority, plan.voiceNext, plan.voiceReason)
 	}
 	if plan.authRevoked {
 		if transport, ok := plan.transport.(AuthRevocationTransport); ok {
@@ -1352,8 +1641,6 @@ func (c *ConnectionCoordinator) runClosePlanWithGate(plan connectionClosePlan, r
 	}
 }
 
-// notifyVoiceAuthority dispatches an immutable tuple transition after the
-// caller has released coordinator ownership.
 func (c *ConnectionCoordinator) notifyVoiceAuthority(previous, current *VoiceAuthority, reason string) {
 	if c == nil {
 		return
@@ -1363,29 +1650,16 @@ func (c *ConnectionCoordinator) notifyVoiceAuthority(previous, current *VoiceAut
 	}
 }
 
-// notifyClosed invokes the current runtime observer after a successful
-// once-only lifecycle transition. Loading its immutable wrapper keeps observer
-// replacement lock-free for shutdown.
-func (c *ConnectionCoordinator) notifyClosed(ref ControlConnectionRef) {
+func (c *ConnectionCoordinator) notifyClosed(ref ControlConnectionRef, immediateOffline bool) {
 	if c == nil {
 		return
 	}
 	if observer := c.closeObserver.Load(); observer != nil && observer.observe != nil {
-		observer.observe(ref)
+		observer.observe(ref, immediateOffline)
 	}
 }
 
-// disconnectMatching applies the same conditional transition to one user's
-// matching records, then submits all terminal close requests without holding
-// the coordinator's user lock.
-func (c *ConnectionCoordinator) disconnectMatching(userID int64, reason string, match func(ControlConnectionRef) bool) {
-	c.disconnectMatchingWithGate(userID, reason, match, false, false)
-}
-
-// disconnectMatchingWithGate applies one user's conditional close transition
-// and selects whether its voice side effect may reuse an enclosing relay gate
-// or suppress the async voice observer.
-func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason string, match func(ControlConnectionRef) bool, relayGateHeld, suppressVoiceObserver bool) {
+func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason string, match func(ControlConnectionRef) bool, matchDetachedVoice func(int64) bool, relayGateHeld, suppressVoiceObserver bool) {
 	user := c.acquireUser(userID)
 	defer c.releaseUser(userID, user)
 	plans := make([]connectionClosePlan, 0)
@@ -1393,7 +1667,7 @@ func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason 
 	user.mu.Lock()
 	for _, record := range user.connections {
 		if match(record.ref) {
-			plan, ok := c.beginDisconnectLocked(user, record.ref, 4002, reason, suppressVoiceObserver)
+			plan, ok := c.beginDisconnectLocked(user, record.ref, websocketCloseRevoked, reason, suppressVoiceObserver)
 			if ok {
 				plan.authRevoked = true
 				plans = append(plans, plan)
@@ -1401,17 +1675,39 @@ func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason 
 			}
 		}
 	}
+	// Security redline: revocation (logout/kick/ban/password_changed/delete)
+	// must also revoke any matching detached voice session at 0ms.
+	if user.voice != nil && user.voice.State == VoiceAuthorityDetached && matchDetachedVoice != nil && matchDetachedVoice(user.voice.LoginSessionID) {
+		user.stopDetachTimerLocked()
+		removed := *user.voice
+		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
+		plan := connectionClosePlan{
+			reason:         reason,
+			voiceAuthority: cloneVoiceAuthority(&removed),
+			voiceReason:    reason,
+		}
+		if stop := c.voiceAuthorityStop.Load(); stop != nil {
+			plan.voiceAuthorityStop = stop.stop
+		}
+		if !suppressVoiceObserver {
+			user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: reason}
+			if observer := c.voiceObserver.Load(); observer != nil {
+				plan.voiceObserver = observer.observe
+			}
+		}
+		user.voice = nil
+		user.updateVoicePinLocked()
+		plans = append(plans, plan)
+	}
 	user.mu.Unlock()
 	for _, plan := range plans {
 		c.runClosePlanWithGate(plan, relayGateHeld)
 	}
 	for _, ref := range refs {
-		c.notifyClosed(ref)
+		c.notifyClosed(ref, true)
 	}
 }
 
-// finish removes ref after its write pump has exited. Only a closing record is
-// eligible, so an accidental late caller cannot remove a still-active socket.
 func (c *ConnectionCoordinator) finish(ref ControlConnectionRef) {
 	user := c.acquireUser(ref.UserID)
 	defer c.releaseUser(ref.UserID, user)
@@ -1423,23 +1719,22 @@ func (c *ConnectionCoordinator) finish(ref ControlConnectionRef) {
 	user.mu.Unlock()
 }
 
-// abort removes an opening reservation that never acquired a transport. It
-// also removes a revoked opening record, but never removes an active record: a
-// caller that accidentally retains a reservation cannot tear down a live
-// connection behind its write pump.
 func (c *ConnectionCoordinator) abort(ref ControlConnectionRef) {
 	user := c.acquireUser(ref.UserID)
 	defer c.releaseUser(ref.UserID, user)
 	user.mu.Lock()
 	record := user.connections[ref.ControlConnectionID]
+	removed := false
 	if record != nil && record.ref == ref && record.transport == nil {
 		c.removeLocked(user, record)
+		removed = true
 	}
 	user.mu.Unlock()
+	if removed {
+		c.notifyClosed(ref, false)
+	}
 }
 
-// removeLocked deletes a record and releases its WaitGroup slot. Caller must
-// hold user.mu and must have established that no read/write goroutine remains.
 func (c *ConnectionCoordinator) removeLocked(user *connectionUser, record *connectionRecord) {
 	c.releaseAdmissionLocked(user, record)
 	delete(user.connections, record.ref.ControlConnectionID)
@@ -1447,8 +1742,6 @@ func (c *ConnectionCoordinator) removeLocked(user *connectionUser, record *conne
 	c.wg.Done()
 }
 
-// reserveAdmission reserves global and source caps while holding admissionMu.
-// It also adds the lifecycle WaitGroup slot before StopAdmission can return.
 func (c *ConnectionCoordinator) reserveAdmission(sourceIP netip.Addr) error {
 	c.admissionMu.Lock()
 	defer c.admissionMu.Unlock()
@@ -1469,9 +1762,6 @@ func (c *ConnectionCoordinator) reserveAdmission(sourceIP netip.Addr) error {
 	return nil
 }
 
-// releaseAdmissionLocked releases a record's global/source counters once. It
-// may run during closing or final removal; the admitted flag makes both paths
-// idempotent. Caller must hold user.mu.
 func (c *ConnectionCoordinator) releaseAdmissionLocked(user *connectionUser, record *connectionRecord) {
 	if !record.admitted {
 		return
@@ -1489,7 +1779,6 @@ func (c *ConnectionCoordinator) releaseAdmissionLocked(user *connectionUser, rec
 	c.admissionMu.Unlock()
 }
 
-// acquireUser returns a stable per-user registry until releaseUser is called.
 func (c *ConnectionCoordinator) acquireUser(userID int64) *connectionUser {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
@@ -1502,8 +1791,6 @@ func (c *ConnectionCoordinator) acquireUser(userID int64) *connectionUser {
 	return user
 }
 
-// acquireAllUsers retains every current user registry for a process-wide close
-// pass. Each returned registry must be paired with releaseUser.
 func (c *ConnectionCoordinator) acquireAllUsers() []*connectionUser {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
@@ -1515,9 +1802,6 @@ func (c *ConnectionCoordinator) acquireAllUsers() []*connectionUser {
 	return users
 }
 
-// releaseUser drops a retained registry reference and prunes an empty entry.
-// Entries with active voice state or an unpublished voice tombstone stay
-// pinned until the tombstone is cleared.
 func (c *ConnectionCoordinator) releaseUser(userID int64, user *connectionUser) {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
@@ -1527,16 +1811,11 @@ func (c *ConnectionCoordinator) releaseUser(userID int64, user *connectionUser) 
 	}
 }
 
-// connectionActiveLocked reports whether ref names the currently active record.
-// Caller must hold user.mu.
 func (u *connectionUser) connectionActiveLocked(ref ControlConnectionRef) bool {
 	record := u.connections[ref.ControlConnectionID]
 	return record != nil && record.ref == ref && record.state == ConnectionActive
 }
 
-// sameVoiceAuthority compares the complete authority tuple. Nil represents no
-// authority and only matches nil, which lets stages distinguish first join from
-// a replacement that raced a new binding.
 func sameVoiceAuthority(left, right *VoiceAuthority) bool {
 	if left == nil || right == nil {
 		return left == right
@@ -1544,8 +1823,6 @@ func sameVoiceAuthority(left, right *VoiceAuthority) bool {
 	return *left == *right
 }
 
-// cloneVoiceAuthority copies an optional authority so an unpublished stage
-// cannot retain a pointer into a mutable coordinator user record.
 func cloneVoiceAuthority(authority *VoiceAuthority) *VoiceAuthority {
 	if authority == nil {
 		return nil
@@ -1554,13 +1831,10 @@ func cloneVoiceAuthority(authority *VoiceAuthority) *VoiceAuthority {
 	return &copy
 }
 
-// validConnectionRef rejects zero fields before an operation can reach a user
-// registry and accidentally create a permanent empty entry.
 func validConnectionRef(ref ControlConnectionRef) bool {
 	return ref.UserID > 0 && ref.Generation > 0 && ref.LoginSessionID > 0 && ref.ControlConnectionID != [16]byte{}
 }
 
-// randomControlConnectionID returns a cryptographically random 128-bit ID.
 func randomControlConnectionID() ([16]byte, error) {
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {

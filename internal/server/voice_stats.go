@@ -88,7 +88,9 @@ type voiceDiagnosticWindow struct {
 	lastMediaAt      time.Time
 	lastInterArrival time.Duration
 	jitterMS         float64
+	hasJitter        bool
 	rtt              time.Duration
+	hasRTT           bool
 }
 
 type voiceDiagnosticBucket struct {
@@ -154,7 +156,12 @@ func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
 			if delta > 0 && delta < voiceStatsTalkspurtGap {
 				if window.lastInterArrival > 0 {
 					variationMS := math.Abs(float64(delta-window.lastInterArrival)) / float64(time.Millisecond)
-					window.jitterMS += (variationMS - window.jitterMS) / 16.0
+					if !window.hasJitter {
+						window.jitterMS = variationMS
+						window.hasJitter = true
+					} else {
+						window.jitterMS += (variationMS - window.jitterMS) / 16.0
+					}
 				}
 				window.lastInterArrival = delta
 			} else {
@@ -164,8 +171,9 @@ func (d *voiceDiagnostics) observe(sample protocol.StatsSample) {
 		window.lastMediaAt = now
 	case protocol.StatsPathValidated:
 		if sample.RTT > 0 {
-			if window.rtt == 0 {
+			if !window.hasRTT {
 				window.rtt = sample.RTT
+				window.hasRTT = true
 			} else {
 				window.rtt = (window.rtt*3 + sample.RTT) / 4
 			}
@@ -228,14 +236,23 @@ func (w *voiceDiagnosticWindow) bucketFor(now time.Time) *voiceDiagnosticBucket 
 
 // snapshot calculates latest-only voice diagnostics for one session.
 func (d *voiceDiagnostics) snapshot(sessionID [16]byte, now time.Time, congestion string) realtime.VoiceStatsData {
+	var congestionPtr *string
+	if congestion != "" {
+		c := congestion
+		congestionPtr = &c
+	}
+	base := realtime.VoiceStatsData{
+		ServerTime:      now.UnixMilli(),
+		CongestionLevel: congestionPtr,
+	}
 	if d == nil || sessionID == [16]byte{} {
-		return realtime.VoiceStatsData{CongestionLevel: congestion}
+		return base
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	window := d.sessions[sessionID]
 	if window == nil {
-		return realtime.VoiceStatsData{CongestionLevel: congestion}
+		return base
 	}
 	var received, expected, relayDropped, bytes uint64
 	cutoff := now.Add(-voiceStatsWindow)
@@ -257,12 +274,16 @@ func (d *voiceDiagnostics) snapshot(sessionID [16]byte, now time.Time, congestio
 	if received > total {
 		total = received
 	}
-	data := realtime.VoiceStatsData{
-		PacketsReceived: received,
-		PacketsDropped:  dropped,
-		JitterMS:        int64(math.Round(window.jitterMS)),
-		LatencyMS:       window.rtt.Milliseconds(),
-		CongestionLevel: congestion,
+	data := base
+	data.PacketsReceived = received
+	data.PacketsDropped = dropped
+	if window.hasJitter {
+		j := int64(math.Round(window.jitterMS))
+		data.JitterMS = &j
+	}
+	if window.hasRTT {
+		l := window.rtt.Milliseconds()
+		data.LatencyMS = &l
 	}
 	if total != 0 {
 		loss := float64(dropped) * 100 / float64(total)
