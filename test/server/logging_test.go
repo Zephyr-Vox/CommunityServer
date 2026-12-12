@@ -47,7 +47,7 @@ func TestServerLogsToConfiguredFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live log missing after server.New: %v", err)
 	}
-	if !strings.Contains(string(data), "registered 60 routes") {
+	if !strings.Contains(string(data), "registered 57 routes") {
 		t.Fatalf("live log does not contain the route summary:\n%s", data)
 	}
 }
@@ -89,13 +89,13 @@ func TestRequestLogging(t *testing.T) {
 	}
 	defer app.Close()
 
-	get(t, app, "/api/v0/auth/status")
+	get(t, app, "/api/v1/metadata")
 	if !strings.Contains(buf.String(), "[http]") || !strings.Contains(buf.String(), "-> 200") {
 		t.Fatalf("missing request log for 200: %q", buf.String())
 	}
 
 	buf.Reset()
-	get(t, app, "/api/v0/nope")
+	get(t, app, "/api/v1/nope")
 	if !strings.Contains(buf.String(), "[WARN]") || !strings.Contains(buf.String(), "-> 404") {
 		t.Fatalf("missing warn log for 404: %q", buf.String())
 	}

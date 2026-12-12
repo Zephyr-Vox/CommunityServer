@@ -85,28 +85,30 @@ func get(t *testing.T, app *server.App, path string) *httptest.ResponseRecorder 
 
 func TestStatusRoute(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v0/auth/status")
+	rec := get(t, app, "/api/v1/metadata")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 		Data struct {
-			RegistrationMode   string `json:"registration_mode"`
-			ActivationRequired bool   `json:"activation_required"`
+			Auth struct {
+				RegistrationMode   string `json:"registration_mode"`
+				ActivationRequired bool   `json:"activation_required"`
+			} `json:"auth"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code != 0 || resp.Data.RegistrationMode != "open" || !resp.Data.ActivationRequired {
+	if resp.Code != "ok" || resp.Data.Auth.RegistrationMode != "open" || !resp.Data.Auth.ActivationRequired {
 		t.Fatalf("envelope = %+v, want open registration with activation required", resp)
 	}
 }
 
 func TestProtectedRouteRequiresToken(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v0/auth/me")
+	rec := get(t, app, "/api/v1/me")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
@@ -114,18 +116,18 @@ func TestProtectedRouteRequiresToken(t *testing.T) {
 
 func TestUnknownRouteIsEnvelope404(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v0/nope")
+	rec := get(t, app, "/api/v1/nope")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
 	var resp struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code != 1004 {
-		t.Fatalf("code = %d, want 1004 (not found)", resp.Code)
+	if resp.Code != "request.not_found" {
+		t.Fatalf("code = %q, want request.not_found", resp.Code)
 	}
 }
 
@@ -133,10 +135,10 @@ func TestUnknownRouteIsEnvelope404(t *testing.T) {
 // is public while snapshot and WebSocket upgrade require an access token.
 func TestRealtimeRoutesRequireTheirDocumentedAuthentication(t *testing.T) {
 	app := newTestApp(t)
-	if rec := get(t, app, "/api/v0/metadata"); rec.Code != http.StatusOK {
+	if rec := get(t, app, "/api/v1/metadata"); rec.Code != http.StatusOK {
 		t.Fatalf("metadata status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	for _, path := range []string{"/api/v0/ws", "/api/v0/state/snapshot"} {
+	for _, path := range []string{"/api/v1/ws", "/api/v1/state/snapshot"} {
 		rec := get(t, app, path)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s status = %d, want 401", path, rec.Code)

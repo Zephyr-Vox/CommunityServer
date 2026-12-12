@@ -88,7 +88,7 @@ func TestServerRestartCursorReturnsEpochChangedNotInvalidCursor(t *testing.T) {
 
 	if err := conn.WriteJSON(map[string]any{
 		"type": "sync.hello",
-		"data": map[string]string{"cursor": preRestartCursor},
+		"data": map[string]any{"sync_id": 1, "cursor": preRestartCursor},
 	}); err != nil {
 		t.Fatal(err)
 	}

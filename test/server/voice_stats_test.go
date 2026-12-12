@@ -19,15 +19,16 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 	channelID := createLiveVoiceChannel(t, run, owner)
 
 	cursor := snapshotCursor(t, run, owner)
-	conn, controlID := openLiveWS(t, run, owner)
+	conn, _ := openLiveWS(t, run, owner)
 	defer conn.Close()
 	syncLiveWS(t, conn, cursor)
 
-	session := joinLiveVoice(t, run, owner, channelID, controlID, "live-stats-join-0001", "stats-dev")
+	session := joinLiveVoice(t, conn, channelID, "live-stats-join-0001")
 	udpConn := openVoiceClient(t, run)
 	defer udpConn.Close()
 
-	// Complete PATH_CHALLENGE / PATH_RESPONSE (consumes TransportSeq 1 and 2).
+	// Complete PING -> PATH_CHALLENGE -> PATH_RESPONSE -> PATH_CONFIRMED
+	// (consumes TransportSeq 1 and 2).
 	sendVoiceHeartbeat(t, udpConn, session)
 
 	// Send 4 media frames with a 2-packet TransportSeq gap: seq 3, 4, 7, 8 (5 & 6 missing).
@@ -36,10 +37,7 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 		payload[i] = byte(i + 1)
 	}
 	for idx, seq := range []uint64{3, 4, 7, 8} {
-		pkt, err := protocol.EncodePacket(session.id, seq, session.encrypted, nil, protocol.ChannelHeader{
-			ChannelType: 1,
-			ChannelSeq:  uint16(idx + 1),
-		}, payload)
+		pkt, err := protocol.EncodeC2SMediaPacket(session.id, seq, session.encrypted, nil, 1, uint16(idx+1), 0, payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,8 +72,8 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 			if stats.BitrateBPS == 0 {
 				t.Fatalf("voice.stats bitrate_bps = 0, want > 0; full=%+v", stats)
 			}
-			if stats.CongestionLevel != "normal" {
-				t.Fatalf("voice.stats congestion_level = %q, want normal", stats.CongestionLevel)
+			if stats.CongestionLevel == nil || *stats.CongestionLevel != "normal" {
+				t.Fatalf("voice.stats congestion_level = %v, want normal", stats.CongestionLevel)
 			}
 			return
 		}

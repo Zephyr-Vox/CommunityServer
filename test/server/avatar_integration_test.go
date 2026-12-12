@@ -57,7 +57,7 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v0/me/avatar", &buf)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/me/avatar", &buf)
 	req.Header.Set(echo.HeaderContentType, w.FormDataContentType())
 	req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
 	req.Header.Set("Idempotency-Key", "avatar-upload-0001")
@@ -74,7 +74,7 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 		t.Fatalf("avatar = %q, want .jpg suffix", name)
 	}
 
-	prec := get(t, app, "/avatar/"+name)
+	prec := get(t, app, "/api/v1/avatars/"+name)
 	if prec.Code != http.StatusOK {
 		t.Fatalf("public read status = %d", prec.Code)
 	}

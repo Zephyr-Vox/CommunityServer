@@ -37,13 +37,13 @@ func TestEnsureActivationCode(t *testing.T) {
 	}
 
 	// Redeem the code through the API, then no code may be pending anymore.
-	req := httptest.NewRequest(http.MethodPost, "/api/v0/admin/activate",
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/activate",
 		strings.NewReader(`{"code":"`+code+`","username":"boss","password":"secret123"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req.Header.Set("Idempotency-Key", "activate-owner-0001")
 	rec := httptest.NewRecorder()
 	app.Echo().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusCreated {
 		t.Fatalf("activate status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
@@ -62,15 +62,15 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 	}
 	const key = "activate-replay-0001"
 	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v0/admin/activate", key, body)
-	if first.Code != http.StatusOK {
+	first := postJSONIdempotency(t, app, "/api/v1/admin/activate", key, body)
+	if first.Code != http.StatusCreated {
 		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
 	}
 	firstCommandID := first.Header().Get("X-Zephyr-Command-ID")
 	if firstCommandID == "" {
 		t.Fatal("first activation omitted command ID")
 	}
-	for _, header := range []string{"X-Zephyr-State-Cursor", "X-Zephyr-Stream-Epoch", "X-Zephyr-Geid"} {
+	for _, header := range []string{"X-Zephyr-State-Cursor", "X-Zephyr-State-Epoch", "X-Zephyr-State-GEID"} {
 		if first.Header().Get(header) == "" {
 			t.Fatalf("first activation omitted %s", header)
 		}
@@ -81,21 +81,21 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 	}
 
 	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v0/admin/activate", key, body)
-	if replay.Code != http.StatusOK || replay.Header().Get("X-Zephyr-Command-ID") != firstCommandID || replay.Body.String() != firstBody {
+	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, body)
+	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != firstCommandID || replay.Body.String() != firstBody {
 		t.Fatalf("activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
 	}
-	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-Stream-Epoch") != "" || replay.Header().Get("X-Zephyr-Geid") != "" {
+	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-State-Epoch") != "" || replay.Header().Get("X-Zephyr-State-GEID") != "" {
 		t.Fatalf("activation restart headers = %v", replay.Header())
 	}
-	mismatch := postJSONIdempotency(t, restarted, "/api/v0/admin/activate", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss"}`)
+	mismatch := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss"}`)
 	if mismatch.Code != http.StatusConflict {
 		t.Fatalf("activation mismatch = %d %s", mismatch.Code, mismatch.Body.String())
 	}
 	var mismatchEnvelope struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
-	if err := json.Unmarshal(mismatch.Body.Bytes(), &mismatchEnvelope); err != nil || mismatchEnvelope.Code != 9 {
+	if err := json.Unmarshal(mismatch.Body.Bytes(), &mismatchEnvelope); err != nil || mismatchEnvelope.Code != "request.idempotency_mismatch" {
 		t.Fatalf("activation mismatch envelope = %+v err=%v", mismatchEnvelope, err)
 	}
 
@@ -123,8 +123,8 @@ func TestLegacyActivationReplayRequiresSync(t *testing.T) {
 	}
 	const key = "activate-legacy-0001"
 	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v0/admin/activate", key, body)
-	if first.Code != http.StatusOK {
+	first := postJSONIdempotency(t, app, "/api/v1/admin/activate", key, body)
+	if first.Code != http.StatusCreated {
 		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
 	}
 	commandID := first.Header().Get("X-Zephyr-Command-ID")
@@ -162,11 +162,11 @@ func TestLegacyActivationReplayRequiresSync(t *testing.T) {
 	}
 
 	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v0/admin/activate", key, body)
-	if replay.Code != http.StatusOK || replay.Header().Get("X-Zephyr-Command-ID") != commandID {
+	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, body)
+	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != commandID {
 		t.Fatalf("legacy activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
 	}
-	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-Stream-Epoch") != "" || replay.Header().Get("X-Zephyr-Geid") != "" {
+	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-State-Epoch") != "" || replay.Header().Get("X-Zephyr-State-GEID") != "" {
 		t.Fatalf("legacy activation replay headers = %v", replay.Header())
 	}
 }
@@ -177,8 +177,8 @@ func TestActivationRequiresIdempotencyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := postJSON(t, app, "/api/v0/admin/activate", `{"code":"`+code+`","username":"boss","password":"secret123"}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":1000`) || !strings.Contains(rec.Body.String(), `"header.Idempotency-Key"`) {
+	rec := postJSON(t, app, "/api/v1/admin/activate", `{"code":"`+code+`","username":"boss","password":"secret123"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"request.invalid_parameters"`) || !strings.Contains(rec.Body.String(), `"Idempotency-Key"`) {
 		t.Fatalf("missing activation idempotency key = %d %s", rec.Code, rec.Body.String())
 	}
 }

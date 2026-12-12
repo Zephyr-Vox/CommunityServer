@@ -77,7 +77,7 @@ func waitReady(t *testing.T, client *http.Client, addr string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		req, _ := http.NewRequest(http.MethodGet, addr+"/api/v0/auth/status", nil)
+		req, _ := http.NewRequest(http.MethodGet, addr+"/api/v1/metadata", nil)
 		resp, err := client.Do(req)
 		if err == nil {
 			resp.Body.Close()
@@ -143,7 +143,7 @@ func TestRunReadTimeoutClosesSlowBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := fmt.Fprintf(conn, "POST /api/v0/auth/register HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nIdempotency-Key: run-register-0001\r\nContent-Length: 64\r\n\r\n{\"username\":\"alice\"", addr); err != nil {
+	if _, err := fmt.Fprintf(conn, "POST /api/v1/auth/register HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nIdempotency-Key: run-register-0001\r\nContent-Length: 64\r\n\r\n{\"username\":\"alice\"", addr); err != nil {
 		t.Fatal(err)
 	}
 
@@ -174,7 +174,7 @@ func TestRunForceClosesConnectionAfterShutdownDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if _, err := fmt.Fprintf(conn, "POST /api/v0/auth/register HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nIdempotency-Key: run-register-0002\r\nContent-Length: 64\r\n\r\n{\"username\":\"alice\"", addr); err != nil {
+	if _, err := fmt.Fprintf(conn, "POST /api/v1/auth/register HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nIdempotency-Key: run-register-0002\r\nContent-Length: 64\r\n\r\n{\"username\":\"alice\"", addr); err != nil {
 		cancel()
 		<-done
 		t.Fatal(err)
@@ -217,7 +217,7 @@ func TestRunServesAndShutsDownGracefully(t *testing.T) {
 	addr := "127.0.0.1:" + strconv.Itoa(port)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v0/auth/status", nil)
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/api/v1/metadata", nil)
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil {
 			resp.Body.Close()
@@ -253,7 +253,7 @@ func TestRunRequiredRejectsPlaintextAndServesHTTPS(t *testing.T) {
 	waitReady(t, insecureHTTPSClient(2*time.Second), "https://"+addr)
 
 	plain := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := plain.Get("http://" + addr + "/api/v0/auth/status")
+	resp, err := plain.Get("http://" + addr + "/api/v1/metadata")
 	if err == nil {
 		// Go's TLS server answers a plaintext request with its own 400
 		// "client sent an HTTP request to an HTTPS server"; the application
@@ -295,7 +295,7 @@ func TestRunRequiredRoutesTLSHandshakeErrorsThroughSlog(t *testing.T) {
 	// A plaintext request to the TLS listener makes net/http log a handshake
 	// error. It must go through slog as module=http instead of stderr.
 	plain := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, _ := plain.Get("http://" + addr + "/api/v0/auth/status")
+	resp, _ := plain.Get("http://" + addr + "/api/v1/metadata")
 	if resp != nil {
 		resp.Body.Close()
 	}
@@ -327,7 +327,7 @@ func TestRunRequiredServesHTTP2(t *testing.T) {
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 	}}
 	waitReady(t, client, "https://"+addr)
-	resp, err := client.Get("https://" + addr + "/api/v0/auth/status")
+	resp, err := client.Get("https://" + addr + "/api/v1/metadata")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestRunOffRejectsTLS(t *testing.T) {
 	waitReady(t, &http.Client{Timeout: 2 * time.Second}, "http://"+addr)
 
 	https := insecureHTTPSClient(500 * time.Millisecond)
-	resp, err := https.Get("https://" + addr + "/api/v0/auth/status")
+	resp, err := https.Get("https://" + addr + "/api/v1/metadata")
 	if err == nil {
 		resp.Body.Close()
 		t.Fatalf("TLS request must fail in off mode, got status %d", resp.StatusCode)
@@ -657,7 +657,7 @@ func TestCloseStopsRunBeforeClosingDatabase(t *testing.T) {
 	}
 
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	response, err := client.Get(addr + "/api/v0/auth/status")
+	response, err := client.Get(addr + "/api/v1/metadata")
 	if err == nil {
 		response.Body.Close()
 		t.Fatal("HTTP server remained reachable after Close")

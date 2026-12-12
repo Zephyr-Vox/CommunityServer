@@ -21,7 +21,7 @@ func TestLivePublicChannelCreateDeleteDoesNotEmitVisibilityChurn(t *testing.T) {
 	syncLiveWS(t, conn, cursor)
 
 	channelID := createLiveVoiceChannel(t, run, owner)
-	status, hdr, body := liveRequest(t, run, http.MethodGet, "/api/v0/channels/"+channelID, owner.token, "", "", "", nil)
+	status, hdr, body := liveRequest(t, run, http.MethodGet, "/api/v1/channels/"+channelID, owner.token, "", "", "", nil)
 	if status != http.StatusOK {
 		t.Fatalf("get channel status = %d, body = %s", status, body)
 	}
@@ -29,7 +29,7 @@ func TestLivePublicChannelCreateDeleteDoesNotEmitVisibilityChurn(t *testing.T) {
 	if etag == "" {
 		t.Fatalf("get channel missing ETag header")
 	}
-	status, _, body = liveRequest(t, run, http.MethodDelete, "/api/v0/channels/"+channelID, owner.token, "live-delete-ch-0001", "", "", http.Header{"If-Match": []string{etag}})
+	status, _, body = liveRequest(t, run, http.MethodDelete, "/api/v1/channels/"+channelID, owner.token, "live-delete-ch-0001", "", "", http.Header{"If-Match": []string{etag}})
 	if status != http.StatusNoContent {
 		t.Fatalf("delete channel status = %d, body = %s", status, body)
 	}
@@ -41,12 +41,13 @@ func TestLivePublicChannelCreateDeleteDoesNotEmitVisibilityChurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if frame.Type == "sync.required" {
+			t.Fatalf("unexpected sync.required on public channel create/delete: %s", frame.Data)
+		}
 		if frame.Type != "state.event" {
 			continue
 		}
-		switch frame.EventType {
-		case "visibility.channel.gained", "visibility.channel.lost", "visibility.group.gained", "visibility.group.lost":
-			t.Fatalf("unexpected visibility churn event %q on public channel create/delete", frame.EventType)
+		switch frame.stateEventType() {
 		case "channel.created":
 			sawCreated = true
 		case "channel.deleted":
@@ -65,7 +66,7 @@ func TestLivePublicChannelCreateDeleteDoesNotEmitVisibilityChurn(t *testing.T) {
 // snapshotVisibilityEpoch fetches the member's current snapshot visibility_epoch.
 func snapshotVisibilityEpoch(t *testing.T, run *liveRun, user liveUser) uint64 {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodGet, "/api/v0/state/snapshot", user.token, "", "", "", nil)
+	status, _, body := liveRequest(t, run, http.MethodGet, "/api/v1/state/snapshot", user.token, "", "", "", nil)
 	if status != http.StatusOK {
 		t.Fatalf("snapshot status = %d, body = %s", status, body)
 	}
