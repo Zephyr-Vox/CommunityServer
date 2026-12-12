@@ -231,22 +231,22 @@ func TestAdminPasswordResetRejectsOwner(t *testing.T) {
 	app.POST("/api/v0/users/:id/password", auth.ResetUserPasswordHandler(e.svc), rbacecho.Require(authz, rbac.PermUserUpdate))
 
 	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v0/users/"+strconv.FormatInt(owner.ID, 10)+"/password", loginToken(t, e, admin.Username, "secret123"), `{"password":"Newsecret1"}`)
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":3`) {
-		t.Fatalf("owner reset response = %d %s, want 400 code 3", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"code":"rbac.protected_target"`) {
+		t.Fatalf("owner reset response = %d %s, want 403 rbac.protected_target", rec.Code, rec.Body.String())
 	}
 }
 
-func TestManagedProfileEmptyPatchReturnsCurrentUser(t *testing.T) {
+func TestManagedProfileEmptyPatchRejected(t *testing.T) {
 	e := newEnv(t)
 	admin := e.createUser(t, "admin", "secret123", "admin")
 	target := e.createUser(t, "target", "secret123", "member")
 	users := newUserService(t, e)
 	app, authz := newAuthedEcho(t, e)
-	app.PATCH("/api/v0/users/:id", auth.UpdateUserHandler(users), rbacecho.Require(authz, rbac.PermUserUpdate))
+	app.PATCH("/api/v1/users/:id", auth.UpdateUserHandler(users), rbacecho.Require(authz, rbac.PermUserUpdate))
 
-	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v0/users/"+strconv.FormatInt(target.ID, 10), loginToken(t, e, admin.Username, "secret123"), `{}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"nickname":"target"`) {
-		t.Fatalf("empty managed profile patch = %d %s, want 200 current user", rec.Code, rec.Body.String())
+	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v1/users/"+strconv.FormatInt(target.ID, 10), loginToken(t, e, admin.Username, "secret123"), `{}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"request.invalid_parameters"`) {
+		t.Fatalf("empty managed profile patch = %d %s, want 400 request.invalid_parameters", rec.Code, rec.Body.String())
 	}
 }
 

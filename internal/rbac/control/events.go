@@ -27,11 +27,17 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 		if !ok {
 			return nil, errors.New("rbac control: role missing from state projection")
 		}
+		etag, err := realtime.EntityETag("role", role.Key, role.Version)
+		if err != nil {
+			return nil, err
+		}
 		data, err := json.Marshal(realtime.SnapshotRole{
 			Key:         role.Key,
 			DisplayName: role.DisplayName,
 			Rank:        role.Rank,
 			Builtin:     role.Builtin,
+			Version:     strconv.FormatInt(role.Version, 10),
+			ETag:        etag,
 		})
 		if err != nil {
 			return nil, err
@@ -39,8 +45,8 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 		events = append(events, realtime.StateEventTemplate{EventType: change.EventType, Scope: realtime.Scope{Type: "server"}, Data: data})
 	case "rbac.role.deleted":
 		data, err := json.Marshal(struct {
-			RoleKey string `json:"role_key"`
-		}{RoleKey: change.RoleKey})
+			Key string `json:"key"`
+		}{Key: change.RoleKey})
 		if err != nil {
 			return nil, err
 		}

@@ -88,7 +88,7 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pair, err := e.svc.Refresh(ctx, firstRefresh)
+	pair, err := e.svc.Refresh(ctx, firstRefresh, "refresh-rotate-key-01")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,17 +103,25 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatalf("refresh access sid = %d, want %d", refreshedClaims.LoginSessionID, initialClaims.LoginSessionID)
 	}
 
+	// Same token + same Idempotency-Key within 30s grace replays the exact pair.
+	replayed, err := e.svc.Refresh(ctx, firstRefresh, "refresh-rotate-key-01")
+	if err != nil {
+		t.Fatalf("grace replay failed: %v", err)
+	}
+	if replayed.RefreshToken != pair.RefreshToken || replayed.AccessToken != pair.AccessToken {
+		t.Fatalf("grace replay did not return identical token pair")
+	}
+
 	// Before any reuse, the new token rotates again normally.
-	if _, err := e.svc.Refresh(ctx, pair.RefreshToken); err != nil {
+	if _, err := e.svc.Refresh(ctx, pair.RefreshToken, "refresh-rotate-key-02"); err != nil {
 		t.Fatalf("new refresh token must work: %v", err)
 	}
 
-	// Presenting the pre-rotation token is reuse: the session is revoked, so
-	// every token of this session (including the newest) is now dead.
-	if _, err := e.svc.Refresh(ctx, firstRefresh); !errors.Is(err, auth.ErrInvalidRefresh) {
+	// Presenting a pre-rotation token with a different key is reuse: the session is revoked.
+	if _, err := e.svc.Refresh(ctx, firstRefresh, "refresh-rotate-key-03"); !errors.Is(err, auth.ErrInvalidRefresh) && !errors.Is(err, auth.ErrRefreshReused) {
 		t.Fatalf("old refresh must be rejected, got %v", err)
 	}
-	if _, err := e.svc.Refresh(ctx, pair.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
+	if _, err := e.svc.Refresh(ctx, pair.RefreshToken, "refresh-rotate-key-04"); !errors.Is(err, auth.ErrRefreshReused) && !errors.Is(err, auth.ErrInvalidRefresh) {
 		t.Fatalf("newest refresh must also be rejected after reuse, got %v", err)
 	}
 }
@@ -127,13 +135,12 @@ func TestRefreshReuseRevokesSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.Refresh(ctx, login.RefreshToken); err != nil {
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-reuse-key-001"); err != nil {
 		t.Fatal(err)
 	}
-	// Reusing the pre-rotation token triggers reuse detection: the session is
-	// revoked and the refresh is rejected.
-	if _, err := e.svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
-		t.Fatalf("want ErrInvalidRefresh on reuse, got %v", err)
+	// Reusing the pre-rotation token with a different Idempotency-Key triggers reuse detection.
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-reuse-key-002"); !errors.Is(err, auth.ErrRefreshReused) {
+		t.Fatalf("want ErrRefreshReused on reuse, got %v", err)
 	}
 	sessions, err := e.stores.Sessions.ListByUser(ctx, u.ID)
 	if err != nil {
@@ -141,6 +148,39 @@ func TestRefreshReuseRevokesSession(t *testing.T) {
 	}
 	if len(sessions) != 0 {
 		t.Fatalf("session should be revoked, got %d", len(sessions))
+	}
+}
+
+func TestReloginClearsPrevTokenHash(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.createUser(t, "alice", "secret123", "member")
+
+	first, err := e.svc.Login(ctx, "alice", "secret123", "dev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Refresh(ctx, first.RefreshToken, "refresh-relogin-key-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Same device logs in again -> prev_token_hash must be cleared so a late
+	// in-flight request carrying first.RefreshToken cannot revoke the new session.
+	relogin, err := e.svc.Login(ctx, "alice", "secret123", "dev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.Refresh(ctx, first.RefreshToken, "refresh-relogin-key-2"); !errors.Is(err, auth.ErrInvalidRefresh) {
+		t.Fatalf("stale pre-relogin token err = %v, want ErrInvalidRefresh (not reuse)", err)
+	}
+	sessions, err := e.stores.Sessions.ListByUser(ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("new relogin session must stay alive, got %d sessions", len(sessions))
+	}
+	if _, err := e.svc.Refresh(ctx, relogin.RefreshToken, "refresh-relogin-key-3"); err != nil {
+		t.Fatalf("relogin refresh token must still work: %v", err)
 	}
 }
 
@@ -190,7 +230,7 @@ func TestChangePasswordRevokesAllTokens(t *testing.T) {
 	}
 
 	// Old refresh token is dead.
-	if _, err := e.svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-pw-change-001"); !errors.Is(err, auth.ErrInvalidRefresh) {
 		t.Fatalf("old refresh must be rejected, got %v", err)
 	}
 	// Old password is dead, new password works.
@@ -214,7 +254,7 @@ func TestRefreshRejectsExpiredSession(t *testing.T) {
 
 	// Advance past the 30-day refresh lifetime.
 	e.clock.set(e.clock.get() + int64((30*24*time.Hour+time.Minute)/time.Millisecond))
-	if _, err := e.svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-expired-00001"); !errors.Is(err, auth.ErrInvalidRefresh) {
 		t.Fatalf("expired refresh must be rejected, got %v", err)
 	}
 }
@@ -233,8 +273,8 @@ func TestRefreshRejectsBannedUser(t *testing.T) {
 	}
 	e.principals.Invalidate(u.ID)
 
-	if _, err := e.svc.Refresh(ctx, login.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
-		t.Fatalf("banned user refresh must be rejected, got %v", err)
+	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-banned-000001"); !errors.Is(err, auth.ErrUserBanned) {
+		t.Fatalf("banned user refresh must return ErrUserBanned, got %v", err)
 	}
 	sessions, err := e.stores.Sessions.ListByUser(ctx, u.ID)
 	if err != nil {

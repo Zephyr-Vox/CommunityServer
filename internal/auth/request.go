@@ -5,7 +5,7 @@ package auth
 type loginRequest struct {
 	Username string `json:"username" validate:"required,username"`
 	Password string `json:"password" validate:"required"`
-	DeviceID string `json:"device_id" validate:"required,max=128"`
+	DeviceID string `json:"device_id" validate:"required,device_id"`
 }
 
 type refreshRequest struct {
@@ -13,7 +13,7 @@ type refreshRequest struct {
 }
 
 type logoutRequest struct {
-	RefreshToken string `json:"refresh_token" validate:"required"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 type registerRequest struct {
@@ -46,7 +46,7 @@ type inviteCreateRequest struct {
 }
 
 type updateProfileRequest struct {
-	Nickname string `json:"nickname" validate:"omitempty,max=32"`
+	Nickname *string `json:"nickname" validate:"omitempty,min=1,max=32"`
 }
 
 type resetPasswordRequest struct {

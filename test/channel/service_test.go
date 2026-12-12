@@ -424,7 +424,7 @@ func TestResourceHandlersVerifyETagsAndCheckpointHeaders(t *testing.T) {
 	groupID := mustID(t, group.ID)
 	app := newChannelEcho(fixture.service, fixture.adminID)
 
-	get := httptest.NewRequest(http.MethodGet, "/api/v0/groups/"+strconv.FormatInt(groupID, 10), nil)
+	get := httptest.NewRequest(http.MethodGet, "/api/v1/groups/"+strconv.FormatInt(groupID, 10), nil)
 	getRec := httptest.NewRecorder()
 	app.ServeHTTP(getRec, get)
 	if getRec.Code != http.StatusOK {
@@ -438,17 +438,17 @@ func TestResourceHandlersVerifyETagsAndCheckpointHeaders(t *testing.T) {
 		t.Fatalf("GET ETag = %q, want %q", got, etag)
 	}
 
-	missing := httptest.NewRequest(http.MethodPatch, "/api/v0/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Renamed"}`))
+	missing := httptest.NewRequest(http.MethodPatch, "/api/v1/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Renamed"}`))
 	missing.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	missing.Header.Set("Idempotency-Key", "handler-missing-0001")
 	missingRec := httptest.NewRecorder()
 	app.ServeHTTP(missingRec, missing)
-	if missingRec.Code != http.StatusBadRequest {
+	if missingRec.Code != http.StatusPreconditionRequired {
 		t.Fatalf("missing If-Match status = %d, body = %s", missingRec.Code, missingRec.Body.String())
 	}
-	assertEnvelopeCode(t, missingRec, 1000)
+	assertEnvelopeCode(t, missingRec, api.CodePreconditionRequired)
 
-	combined := httptest.NewRequest(http.MethodPatch, "/api/v0/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Combined"}`))
+	combined := httptest.NewRequest(http.MethodPatch, "/api/v1/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Combined"}`))
 	combined.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	combined.Header.Set("If-Match", etag+`, "group:other:1"`)
 	combined.Header.Set("Idempotency-Key", "handler-combined-0001")
@@ -457,9 +457,9 @@ func TestResourceHandlersVerifyETagsAndCheckpointHeaders(t *testing.T) {
 	if combinedRec.Code != http.StatusBadRequest {
 		t.Fatalf("combined If-Match status = %d, body = %s", combinedRec.Code, combinedRec.Body.String())
 	}
-	assertEnvelopeCode(t, combinedRec, 1000)
+	assertEnvelopeCode(t, combinedRec, api.CodeInvalidParameters)
 
-	patch := httptest.NewRequest(http.MethodPatch, "/api/v0/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Renamed"}`))
+	patch := httptest.NewRequest(http.MethodPatch, "/api/v1/groups/"+strconv.FormatInt(groupID, 10), strings.NewReader(`{"name":"Renamed"}`))
 	patch.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	patch.Header.Set("If-Match", etag)
 	patch.Header.Set("Idempotency-Key", "handler-patch-00001")
@@ -468,7 +468,7 @@ func TestResourceHandlersVerifyETagsAndCheckpointHeaders(t *testing.T) {
 	if patchRec.Code != http.StatusOK {
 		t.Fatalf("PATCH status = %d, body = %s", patchRec.Code, patchRec.Body.String())
 	}
-	if patchRec.Header().Get("X-Zephyr-Stream-Epoch") != testEpoch || patchRec.Header().Get("X-Zephyr-Geid") == "" {
+	if patchRec.Header().Get("X-Zephyr-State-Epoch") != testEpoch || patchRec.Header().Get("X-Zephyr-State-GEID") == "" {
 		t.Fatalf("checkpoint headers = %+v", patchRec.Header())
 	}
 }
@@ -556,8 +556,8 @@ func newChannelEcho(svc *channel.Service, actorID int64) *echo.Echo {
 	app.Use(rbacecho.AuthN(func(*echo.Context) (*rbac.Principal, error) {
 		return &rbac.Principal{UserID: actorID}, nil
 	}))
-	app.GET("/api/v0/groups/:id", channel.GetGroupHandler(svc))
-	app.PATCH("/api/v0/groups/:id", channel.UpdateGroupHandler(svc))
+	app.GET("/api/v1/groups/:id", channel.GetGroupHandler(svc))
+	app.PATCH("/api/v1/groups/:id", channel.UpdateGroupHandler(svc))
 	return app
 }
 
@@ -604,18 +604,13 @@ func assertDeletedEvent(t *testing.T, publication *realtime.StatePublication, ev
 			t.Fatalf("%s metadata = %+v", eventType, events[index])
 		}
 		var data struct {
-			GroupID   string `json:"group_id"`
-			ChannelID string `json:"channel_id"`
-			Version   string `json:"version"`
+			ID      string `json:"id"`
+			Version string `json:"version"`
 		}
 		if err := json.Unmarshal(events[index].Data, &data); err != nil {
 			t.Fatal(err)
 		}
-		gotID := data.GroupID
-		if idField == "channel_id" {
-			gotID = data.ChannelID
-		}
-		if gotID != strconv.FormatInt(id, 10) || data.Version != strconv.FormatInt(version, 10) {
+		if data.ID != strconv.FormatInt(id, 10) || data.Version != strconv.FormatInt(version, 10) {
 			t.Fatalf("%s data = %s", eventType, events[index].Data)
 		}
 		return
@@ -623,17 +618,17 @@ func assertDeletedEvent(t *testing.T, publication *realtime.StatePublication, ev
 	t.Fatalf("event %q missing from %+v", eventType, events)
 }
 
-// assertEnvelopeCode verifies one endpoint-local response code.
-func assertEnvelopeCode(t *testing.T, response *httptest.ResponseRecorder, want int) {
+// assertEnvelopeCode verifies one global Protocol v1 response error code.
+func assertEnvelopeCode(t *testing.T, response *httptest.ResponseRecorder, want string) {
 	t.Helper()
 	var envelope struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
 	if envelope.Code != want {
-		t.Fatalf("response code = %d, want %d; body = %s", envelope.Code, want, response.Body.String())
+		t.Fatalf("response code = %s, want %s; body = %s", envelope.Code, want, response.Body.String())
 	}
 }
 

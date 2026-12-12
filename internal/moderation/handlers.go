@@ -15,38 +15,30 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// ListHandler handles GET /api/v0/mutes. The route must be mounted behind
+// ListHandler handles GET /api/v1/mutes. The route must be mounted behind
 // AuthN; scope authorization is evaluated by Service from immutable state.
-//
-// Errors:
-//   - 1 scope not found: requested group or channel is absent or inaccessible
-//   - 1000 invalid request parameters: scope, filters, limit, or offset is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: member.mute is not granted at the requested scope
-//   - 1009 internal: immutable state read failed
 func ListHandler(svc *Service) echo.HandlerFunc {
-	const codeNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		scope, err := scopeFromQuery(c)
 		if err != nil {
-			return api.InvalidField("query.scope", "scope_type and scope_id must identify one exact scope")
+			return api.InvalidField("scope_type", "scope_type and scope_id must identify one exact scope")
 		}
 		limit, offset, err := pagination(c)
 		if err != nil {
-			return api.InvalidField("query.pagination", "limit must be 1-100 and offset must be non-negative")
+			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
 		}
 		userID, err := optionalID(c.QueryParam("user_id"))
 		if err != nil {
-			return api.InvalidField("query.user_id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("user_id", "must be a positive decimal snowflake ID")
 		}
 		kind := c.QueryParam("kind")
 		if kind != "" && !validKind(kind) {
-			return api.InvalidField("query.kind", "must be text, voice, or desktop_audio")
+			return api.InvalidField("kind", "must be text, voice, or desktop_audio")
 		}
 		response, err := svc.List(principal.UserID, scope, userID, kind, limit, offset)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "moderation scope not found")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "moderation scope not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -56,27 +48,9 @@ func ListHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateHandler handles POST /api/v0/mutes. The route must be mounted behind
+// CreateHandler handles POST /api/v1/mutes. The route must be mounted behind
 // AuthN; Service rechecks scope authority and rank at sequencer dequeue.
-//
-// Errors:
-//   - 1 target not found: scope or muted user is absent or inaccessible
-//   - 3 invalid mute state: duplicate or expired-at-submit mute request
-//   - 4 resource limit reached: active mute cap is exhausted
-//   - 6 protected target: self, owner, peer, or higher-rank users cannot be muted
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: request fields are invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: member.mute is not granted at the requested scope
-//   - 1009 internal: persistent command or publication failed
 func CreateHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound  = 1
-		codeState     = 3
-		codeLimit     = 4
-		codeProtected = 6
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -101,7 +75,7 @@ func CreateHandler(svc *Service) echo.HandlerFunc {
 			ExpiresAt: req.ExpiresAt,
 			Reason:    req.Reason,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/mutes", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/mutes", nil, nil, input)
 		if err != nil {
 			return err
 		}
@@ -118,44 +92,29 @@ func CreateHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "mute target not found")
-		case errors.Is(err, ErrMuteExists), errors.Is(err, ErrInvalidMute):
-			return api.NewError(codeState, http.StatusConflict, "invalid mute state")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "mute target not found")
+		case errors.Is(err, ErrMuteExists):
+			return api.NewError(api.CodeMuteConflict, http.StatusConflict, "mute already exists")
+		case errors.Is(err, ErrInvalidMute):
+			return api.InvalidField("expires_at", "invalid mute parameters")
 		case errors.Is(err, ErrResourceLimit):
-			return api.NewError(codeLimit, http.StatusConflict, "active mute limit reached")
+			return api.NewError(api.CodeMuteLimitReached, http.StatusConflict, "active mute limit reached")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeProtected, http.StatusConflict, "mute target is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "mute target is protected")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", mute.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, mute)
 	})
 }
 
-// UpdateHandler handles PATCH /api/v0/mutes/:id. The route must be mounted
+// UpdateHandler handles PATCH /api/v1/mutes/:id. The route must be mounted
 // behind AuthN; Service verifies the mute's exact scope and strong ETag.
-//
-// Errors:
-//   - 1 mute or scope not found: resource is absent or inaccessible
-//   - 2 precondition failed: If-Match does not match the mute
-//   - 3 invalid mute state: patch is empty or expiry is not in the future
-//   - 6 protected target: self, owner, peer, or higher-rank users cannot be changed
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, If-Match, or request fields are invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: member.mute is not granted at the mute scope
-//   - 1009 internal: persistent command or publication failed
 func UpdateHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-		codeState        = 3
-		codeProtected    = 6
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -163,18 +122,18 @@ func UpdateHandler(svc *Service) echo.HandlerFunc {
 		}
 		muteID, err := requiredID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
 		}
 		var req updateRequest
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
 		input := UpdateInput{ExpiresAtSet: req.ExpiresAt.Set, ExpiresAt: req.ExpiresAt.Value, Reason: req.Reason}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v0/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
 		if err != nil {
 			return err
 		}
@@ -191,41 +150,27 @@ func UpdateHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "mute not found")
+			return api.NewError(api.CodeMuteNotFound, http.StatusNotFound, "mute not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrInvalidMute):
-			return api.NewError(codeState, http.StatusConflict, "invalid mute state")
+			return api.InvalidField("expires_at", "invalid mute parameters")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeProtected, http.StatusConflict, "mute target is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "mute target is protected")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", mute.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, mute)
 	})
 }
 
-// DeleteHandler handles DELETE /api/v0/mutes/:id. The route must be mounted
+// DeleteHandler handles DELETE /api/v1/mutes/:id. The route must be mounted
 // behind AuthN; Service validates scope authority, rank, and exact mute ETag.
-//
-// Errors:
-//   - 1 mute or scope not found: resource is absent or inaccessible
-//   - 2 precondition failed: If-Match does not match the mute
-//   - 6 protected target: self, owner, peer, or higher-rank users cannot be changed
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id or If-Match is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: member.mute is not granted at the mute scope
-//   - 1009 internal: persistent command or publication failed
 func DeleteHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-		codeProtected    = 6
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -233,13 +178,13 @@ func DeleteHandler(svc *Service) echo.HandlerFunc {
 		}
 		muteID, err := requiredID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -256,11 +201,11 @@ func DeleteHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "mute not found")
+			return api.NewError(api.CodeMuteNotFound, http.StatusNotFound, "mute not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeProtected, http.StatusConflict, "mute target is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "mute target is protected")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -343,12 +288,15 @@ func optionalString(value string) *string {
 	return &value
 }
 
-// exactIfMatch returns one exact mute ETag field value. Missing or repeated
-// fields are request validation errors rather than resource conflicts.
+// exactIfMatch returns one exact mute ETag field value. Missing returns 428
+// request.precondition_required; malformed or repeated headers return 400.
 func exactIfMatch(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("If-Match")
+	if len(values) == 0 {
+		return "", api.NewError(api.CodePreconditionRequired, http.StatusPreconditionRequired, "If-Match header is required")
+	}
 	if len(values) != 1 || !realtime.StrongETagValid(values[0]) {
-		return "", api.InvalidField("header.If-Match", "must contain exactly one strong ETag")
+		return "", api.InvalidField("If-Match", "must contain exactly one strong ETag")
 	}
 	return values[0], nil
 }
@@ -362,7 +310,7 @@ func setStateHeaders(c *echo.Context, state StateCommand) {
 func idempotencyKey(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("Idempotency-Key")
 	if len(values) != 1 || !realtime.IdempotencyKeyValid(values[0]) {
-		return "", api.InvalidField("header.Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
+		return "", api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
 	}
 	return values[0], nil
 }
@@ -376,7 +324,7 @@ func prepareHTTPMutation(c *echo.Context, svc *Service, key string, identity rea
 	}
 	ctx, replay, found, err := svc.PrepareHTTPMutation(c.Request().Context(), command)
 	if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		return nil, false, api.NewError(9, http.StatusConflict, "idempotency key reused with different request")
+		return nil, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
 	}
 	if err != nil {
 		return nil, false, err

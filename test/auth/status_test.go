@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -8,38 +9,58 @@ import (
 	"github.com/labstack/echo/v5"
 
 	"zephyr.vox/server/ce/internal/auth"
+	"zephyr.vox/server/ce/internal/realtime"
 )
 
-func newStatusEcho(e *env, mode auth.RegistrationMode) *echo.Echo {
+func newMetadataEcho(t *testing.T, e *env, mode auth.RegistrationMode) *echo.Echo {
+	t.Helper()
+	base, err := realtime.NewMetadata("127.0.0.1", 8746)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base.Auth.RegistrationMode = auth.WireRegistrationMode(string(mode))
 	app := echo.New()
 	app.HTTPErrorHandler = newErrorHandler()
-	app.GET("/api/v0/auth/status", auth.StatusHandler(e.stores, mode))
+	app.GET("/api/v1/metadata", realtime.MetadataHandlerWithProvider(func(ctx context.Context) (realtime.Metadata, error) {
+		meta := base
+		inst, err := e.stores.Installation.Get(ctx)
+		if err != nil {
+			return realtime.Metadata{}, err
+		}
+		meta.Auth.ActivationRequired = inst.Initialized == 0
+		return meta, nil
+	}))
 	return app
 }
 
-func getStatus(t *testing.T, e *env, mode auth.RegistrationMode) map[string]any {
+func getMetadataAuth(t *testing.T, e *env, mode auth.RegistrationMode) map[string]any {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	newStatusEcho(e, mode).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v0/auth/status", nil))
+	newMetadataEcho(t, e, mode).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/metadata", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	return decodeEnvelopeData(t, rec)
+	data := decodeEnvelopeData(t, rec)
+	authObj, ok := data["auth"].(map[string]any)
+	if !ok {
+		t.Fatalf("auth missing from metadata: %+v", data)
+	}
+	return authObj
 }
 
-func TestStatusHandlerRequiresActivation(t *testing.T) {
+func TestMetadataAuthRequiresActivation(t *testing.T) {
 	e := newEnv(t)
-	resp := getStatus(t, e, auth.RegistrationInvite)
+	resp := getMetadataAuth(t, e, auth.RegistrationInvite)
 
-	if resp["registration_mode"] != "invite" {
-		t.Fatalf("registration_mode = %v, want invite", resp["registration_mode"])
+	if resp["registration_mode"] != "invite_only" {
+		t.Fatalf("registration_mode = %v, want invite_only", resp["registration_mode"])
 	}
 	if resp["activation_required"] != true {
 		t.Fatalf("activation_required = %v, want true", resp["activation_required"])
 	}
 }
 
-func TestStatusHandlerNoActivationAfterOwner(t *testing.T) {
+func TestMetadataAuthNoActivationAfterOwner(t *testing.T) {
 	e := newEnv(t)
 	mgr, err := auth.NewActivationManager(e.stores, e.secret)
 	if err != nil {
@@ -53,15 +74,15 @@ func TestStatusHandlerNoActivationAfterOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp := getStatus(t, e, auth.RegistrationInvite)
+	resp := getMetadataAuth(t, e, auth.RegistrationInvite)
 	if resp["activation_required"] != false {
 		t.Fatalf("activation_required = %v, want false", resp["activation_required"])
 	}
 }
 
-func TestStatusHandlerReportsOpenMode(t *testing.T) {
+func TestMetadataAuthReportsOpenMode(t *testing.T) {
 	e := newEnv(t)
-	resp := getStatus(t, e, auth.RegistrationOpen)
+	resp := getMetadataAuth(t, e, auth.RegistrationOpen)
 
 	if resp["registration_mode"] != "open" {
 		t.Fatalf("registration_mode = %v, want open", resp["registration_mode"])

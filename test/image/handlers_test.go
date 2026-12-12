@@ -35,8 +35,8 @@ func newAvatarEcho(t *testing.T, e *env) *echo.Echo {
 		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
 	}))
 	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
-	app.POST("/api/v0/me/avatar", img.UploadAvatarHandler(e.svc))
-	app.DELETE("/api/v0/me/avatar", img.DeleteAvatarHandler(e.svc))
+	app.POST("/api/v1/me/avatar", img.UploadAvatarHandler(e.svc))
+	app.DELETE("/api/v1/me/avatar", img.DeleteAvatarHandler(e.svc))
 	return app
 }
 
@@ -89,7 +89,7 @@ func TestUploadAvatarHandlerSuccess(t *testing.T) {
 	token := loginToken(t, e, "alice")
 
 	body, ctype := multipartBody(t, "file", pngBytes(t, 100, 50, nrgba(10, 20, 30)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", token, ctype, body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -111,7 +111,7 @@ func TestUploadAvatarHandlerUnauthorized(t *testing.T) {
 	e := newEnv(t, defaultCfg())
 	app := newAvatarEcho(t, e)
 	body, ctype := multipartBody(t, "file", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", "", ctype, body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", "", ctype, body)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
@@ -130,7 +130,7 @@ func TestUploadAvatarHandlerMissingFile(t *testing.T) {
 	}
 	w.Close()
 
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", token, w.FormDataContentType(), &buf)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, w.FormDataContentType(), &buf)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -138,8 +138,8 @@ func TestUploadAvatarHandlerMissingFile(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp["code"] != float64(1) {
-		t.Fatalf("code = %v, want 1 (missing file)", resp["code"])
+	if resp["code"] != api.CodeInvalidParameters {
+		t.Fatalf("code = %v, want %s (missing file)", resp["code"], api.CodeInvalidParameters)
 	}
 }
 
@@ -150,18 +150,18 @@ func TestUploadAvatarHandlerNotImage(t *testing.T) {
 	token := loginToken(t, e, "alice")
 
 	body, ctype := multipartBody(t, "file", []byte("hello, definitely not an image"))
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", token, ctype, body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	var response struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
 	if response.Code != api.CodeUnsupportedMedia {
-		t.Fatalf("code = %d, want %d", response.Code, api.CodeUnsupportedMedia)
+		t.Fatalf("code = %s, want %s", response.Code, api.CodeUnsupportedMedia)
 	}
 }
 
@@ -174,18 +174,18 @@ func TestUploadAvatarHandlerPayloadTooLarge(t *testing.T) {
 	token := loginToken(t, e, "alice")
 
 	body, ctype := multipartBody(t, "file", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", token, ctype, body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	var response struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
 	if response.Code != api.CodePayloadTooLarge {
-		t.Fatalf("code = %d, want %d", response.Code, api.CodePayloadTooLarge)
+		t.Fatalf("code = %s, want %s", response.Code, api.CodePayloadTooLarge)
 	}
 }
 
@@ -213,18 +213,18 @@ func TestUploadAvatarHandlerRejectsOversizedTrailingPartBeforeCommit(t *testing.
 		t.Fatal(err)
 	}
 
-	rec := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", token, writer.FormDataContentType(), &body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, writer.FormDataContentType(), &body)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	var response struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
 	if response.Code != api.CodePayloadTooLarge {
-		t.Fatalf("code = %d, want %d", response.Code, api.CodePayloadTooLarge)
+		t.Fatalf("code = %s, want %s", response.Code, api.CodePayloadTooLarge)
 	}
 	user, err := e.stores.Users.GetUserByID(context.Background(), userID)
 	if err != nil {
@@ -262,23 +262,27 @@ func TestUploadAvatarHandlerTranscodeBusy(t *testing.T) {
 	body, ctype := multipartBody(t, "file", pngBytes(t, 8, 8, nrgba(1, 2, 3)))
 	firstDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		firstDone <- doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", firstToken, ctype, body)
+		firstDone <- doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", firstToken, ctype, body)
 	}()
 	<-started
 
 	secondBody, secondType := multipartBody(t, "file", pngBytes(t, 8, 8, nrgba(4, 5, 6)))
-	second := doRequest(t, app, http.MethodPost, "/api/v0/me/avatar", secondToken, secondType, secondBody)
-	if second.Code != http.StatusTooManyRequests {
+	second := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", secondToken, secondType, secondBody)
+	if second.Code != http.StatusServiceUnavailable {
 		t.Fatalf("second status = %d, body = %s", second.Code, second.Body.String())
 	}
+	if second.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing Retry-After header on transcode busy")
+	}
 	var response struct {
-		Code int `json:"code"`
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
 	}
 	if err := json.Unmarshal(second.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.Code != api.CodeRateLimited {
-		t.Fatalf("second code = %d, want %d", response.Code, api.CodeRateLimited)
+	if response.Code != api.CodeOverloaded || !response.Retryable {
+		t.Fatalf("second response = %+v, want %s retryable=true", response, api.CodeOverloaded)
 	}
 
 	close(release)
@@ -294,7 +298,7 @@ func TestDeleteAvatarHandler(t *testing.T) {
 	token := loginToken(t, e, "alice")
 
 	// Idempotent: deleting without an avatar returns 204.
-	rec := doRequest(t, app, http.MethodDelete, "/api/v0/me/avatar", token, "", nil)
+	rec := doRequest(t, app, http.MethodDelete, "/api/v1/me/avatar", token, "", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}

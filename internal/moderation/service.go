@@ -190,7 +190,7 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 		return muteResponse{}, StateCommand{}, ErrInvalidMute
 	}
 	result, err := s.runMutation(ctx, actorID, input.UserID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusCreated, value.mute, store.IdempotencyHeaders{}
+		return http.StatusCreated, value.mute, store.IdempotencyHeaders{ETag: value.mute.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentState()
 		if err != nil {
@@ -249,7 +249,7 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 		if !exists {
 			return mutationValue{}, ErrRealtimeUnavailable
 		}
-		events, err := muteUpdatedEvents(target, candidate.Version())
+		events, err := muteUpdatedEvents(target, input.UserID, candidate.Version())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -282,7 +282,7 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 		targetID = 0
 	}
 	result, err := s.runMutation(ctx, actorID, targetID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusOK, value.mute, store.IdempotencyHeaders{}
+		return http.StatusOK, value.mute, store.IdempotencyHeaders{ETag: value.mute.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentState()
 		if err != nil {
@@ -349,7 +349,7 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 		if !exists {
 			return mutationValue{}, ErrRealtimeUnavailable
 		}
-		events, err := muteUpdatedEvents(mute.Scope, candidate.Version())
+		events, err := muteUpdatedEvents(mute.Scope, mute.UserID, candidate.Version())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -419,7 +419,7 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 			return mutationValue{}, err
 		}
 		candidate.ClearMuteExpiry(muteID)
-		events, err := muteRemovedEvents(mute.Scope, candidate.Version())
+		events, err := muteRemovedEvents(mute.Scope, mute.UserID, candidate.Version())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -808,7 +808,7 @@ func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, d
 			if err := candidate.IncrementModerationEpoch(); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			events, err := muteRemovedEvents(mute.Scope, candidate.Version())
+			events, err := muteRemovedEvents(mute.Scope, mute.UserID, candidate.Version())
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -947,21 +947,54 @@ func reserveAllUsers(execution *realtime.CommandExecution, candidate *realtime.S
 	return execution.Reserve(realtime.PublicationRequest{Candidate: candidate, Events: events})
 }
 
-// muteUpdatedEvents emits a management invalidation without leaking mute reason
-// or target data to normal visibility subscribers.
-func muteUpdatedEvents(scope realtime.Scope, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
+// muteUpdatedEvents emits a management invalidation plus a targeted self.updated
+// event so the muted user immediately sees their updated active_mutes projection.
+func muteUpdatedEvents(scope realtime.Scope, targetUserID int64, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(muteInvalidation{Scope: scopeResponseFromRealtime(scope), ModerationEpoch: strconv.FormatUint(version.ModerationEpoch(), 10)})
 	if err != nil {
 		return nil, err
 	}
-	return []realtime.StateEventTemplate{{EventType: "moderation.mute.updated", Scope: scope, Data: data}}, nil
+	events := []realtime.StateEventTemplate{{EventType: "moderation.mute.updated", Scope: scope, Data: data}}
+	if _, exists := version.User(targetUserID); exists {
+		selfData, err := json.Marshal(struct {
+			Self realtime.SnapshotSelf `json:"self"`
+		}{Self: realtime.SnapshotSelfFor(targetUserID, version)})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, realtime.StateEventTemplate{
+			EventType:       "self.updated",
+			Scope:           realtime.Scope{Type: "server"},
+			Data:            selfData,
+			DeliveryPolicy:  realtime.StateDeliveryUserTargeted,
+			RecipientUserID: targetUserID,
+		})
+	}
+	return events, nil
 }
 
-// muteRemovedEvents emits a management invalidation after a mute deletion.
-func muteRemovedEvents(scope realtime.Scope, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
+// muteRemovedEvents emits a management invalidation plus a targeted self.updated
+// event after a mute deletion or expiry.
+func muteRemovedEvents(scope realtime.Scope, targetUserID int64, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(muteInvalidation{Scope: scopeResponseFromRealtime(scope), ModerationEpoch: strconv.FormatUint(version.ModerationEpoch(), 10)})
 	if err != nil {
 		return nil, err
 	}
-	return []realtime.StateEventTemplate{{EventType: "moderation.mute.removed", Scope: scope, Data: data}}, nil
+	events := []realtime.StateEventTemplate{{EventType: "moderation.mute.removed", Scope: scope, Data: data}}
+	if _, exists := version.User(targetUserID); exists {
+		selfData, err := json.Marshal(struct {
+			Self realtime.SnapshotSelf `json:"self"`
+		}{Self: realtime.SnapshotSelfFor(targetUserID, version)})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, realtime.StateEventTemplate{
+			EventType:       "self.updated",
+			Scope:           realtime.Scope{Type: "server"},
+			Data:            selfData,
+			DeliveryPolicy:  realtime.StateDeliveryUserTargeted,
+			RecipientUserID: targetUserID,
+		})
+	}
+	return events, nil
 }

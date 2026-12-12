@@ -29,6 +29,7 @@ var (
 type ConnectionAuth struct {
 	UserID          int64
 	LoginSessionID  int64
+	DeviceID        string
 	AccessExpiresAt int64
 }
 
@@ -187,6 +188,7 @@ func (a *ConnectionAuthenticator) validate(ctx context.Context, claims *Claims, 
 		authenticated = ConnectionAuth{
 			UserID:          claims.UserID,
 			LoginSessionID:  claims.LoginSessionID,
+			DeviceID:        session.DeviceID,
 			AccessExpiresAt: claims.ExpiresAt.Time.UnixMilli(),
 		}
 		return action(authenticated)

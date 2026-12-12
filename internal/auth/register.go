@@ -24,9 +24,21 @@ type RegistrationMode string
 const (
 	// RegistrationOpen lets anyone register without an invite.
 	RegistrationOpen RegistrationMode = "open"
-	// RegistrationInvite requires a valid invite code to register.
+	// RegistrationInvite requires a valid invite code to register (config alias).
 	RegistrationInvite RegistrationMode = "invite"
+	// RegistrationInviteOnly is the canonical Protocol v1 wire name for invite-only registration.
+	RegistrationInviteOnly RegistrationMode = "invite_only"
 )
+
+// WireRegistrationMode returns the canonical Protocol v1 string for mode.
+func WireRegistrationMode(mode string) string {
+	switch mode {
+	case string(RegistrationOpen):
+		return string(RegistrationOpen)
+	default:
+		return string(RegistrationInviteOnly)
+	}
+}
 
 // RegisterService creates accounts and redeems invites atomically: user,
 // role binding and invite consumption either all commit or all roll back.
@@ -60,7 +72,7 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 	var invite *db.Invite
 	var inviteErr error
 	roleKey := memberRole
-	if s.mode == RegistrationInvite {
+	if s.mode == RegistrationInvite || s.mode == RegistrationInviteOnly {
 		code := normalizeCode(inviteCode)
 		if code == "" {
 			return nil, ErrInvalidInvite

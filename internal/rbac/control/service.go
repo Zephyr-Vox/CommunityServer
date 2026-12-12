@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
 
 	"zephyr.vox/server/ce/internal/db"
 	"zephyr.vox/server/ce/internal/rbac"
@@ -191,7 +192,9 @@ func (s *Service) CreateRole(ctx context.Context, actorID int64, key, displayNam
 		return nil, StateCommand{}, ErrInvalidRoleKey
 	}
 	completion, err := s.runMutation(ctx, []int64{actorID}, func(value any) (int, any, store.IdempotencyHeaders) {
-		return http.StatusCreated, newRoleResponse(value.(*db.Role)), store.IdempotencyHeaders{}
+		role := value.(*db.Role)
+		dto := newRoleResponse(role)
+		return http.StatusCreated, dto, store.IdempotencyHeaders{ETag: dto.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
 		if err := requireRoleManage(commandCtx, txStores, actorID); err != nil {
 			return mutationResult{}, err
@@ -222,15 +225,17 @@ func (s *Service) CreateRole(ctx context.Context, actorID int64, key, displayNam
 	return role, completion.state, nil
 }
 
-// UpdateRole updates a role's mutable fields while preserving rank hierarchy
-// and owner immutability. An unchanged request returns the existing role.
-func (s *Service) UpdateRole(ctx context.Context, actorID int64, key string, displayName *string, rank *int64) (*db.Role, StateCommand, error) {
+// UpdateRole updates a role's mutable fields while preserving rank hierarchy,
+// owner immutability, and optimistic ETag concurrency.
+func (s *Service) UpdateRole(ctx context.Context, actorID int64, key, expectedETag string, displayName *string, rank *int64) (*db.Role, StateCommand, error) {
 	userIDs, err := s.usersWithBindings(ctx, actorID)
 	if err != nil {
 		return nil, StateCommand{}, err
 	}
 	completion, err := s.runMutation(ctx, userIDs, func(value any) (int, any, store.IdempotencyHeaders) {
-		return http.StatusOK, newRoleResponse(value.(*db.Role)), store.IdempotencyHeaders{}
+		role := value.(*db.Role)
+		dto := newRoleResponse(role)
+		return http.StatusOK, dto, store.IdempotencyHeaders{ETag: dto.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
 		if err := requireRoleManage(commandCtx, txStores, actorID); err != nil {
 			return mutationResult{}, err
@@ -238,6 +243,15 @@ func (s *Service) UpdateRole(ctx context.Context, actorID int64, key string, dis
 		role, err := txStores.Roles.Get(commandCtx, key)
 		if err != nil {
 			return mutationResult{}, err
+		}
+		if expectedETag != "" {
+			currentETag, err := realtime.EntityETag("role", role.Key, role.Version)
+			if err != nil {
+				return mutationResult{}, err
+			}
+			if expectedETag != currentETag {
+				return mutationResult{}, ErrPreconditionFailed
+			}
 		}
 		authority, err := s.authority(commandCtx, txStores, actorID)
 		if err != nil {
@@ -283,8 +297,9 @@ func (s *Service) UpdateRole(ctx context.Context, actorID int64, key string, dis
 	return role, completion.state, nil
 }
 
-// DeleteRole deletes an unreferenced custom role below the actor's rank.
-func (s *Service) DeleteRole(ctx context.Context, actorID int64, key string) (StateCommand, error) {
+// DeleteRole deletes an unreferenced custom role below the actor's rank after
+// verifying its expected strong ETag when supplied.
+func (s *Service) DeleteRole(ctx context.Context, actorID int64, key, expectedETag string) (StateCommand, error) {
 	userIDs, err := s.usersWithBindings(ctx, actorID)
 	if err != nil {
 		return StateCommand{}, err
@@ -298,6 +313,15 @@ func (s *Service) DeleteRole(ctx context.Context, actorID int64, key string) (St
 		role, err := txStores.Roles.Get(commandCtx, key)
 		if err != nil {
 			return mutationResult{}, err
+		}
+		if expectedETag != "" {
+			currentETag, err := realtime.EntityETag("role", role.Key, role.Version)
+			if err != nil {
+				return mutationResult{}, err
+			}
+			if expectedETag != currentETag {
+				return mutationResult{}, ErrPreconditionFailed
+			}
 		}
 		if role.Builtin != 0 {
 			return mutationResult{}, ErrBuiltinRole
@@ -320,42 +344,56 @@ func (s *Service) DeleteRole(ctx context.Context, actorID int64, key string) (St
 	return completion.state, nil
 }
 
-// ListBindings returns bindings the actor may manage. Non-owners do not see
-// peer or higher-rank targets, including the current owner binding.
-func (s *Service) ListBindings(ctx context.Context, actorID, limit, offset int64) ([]db.UserRoleBinding, error) {
+// ListBindings returns one page of bindings the actor may manage along with
+// the total visible binding count. Non-owners do not see peer or higher-rank
+// targets, including the current owner binding.
+func (s *Service) ListBindings(ctx context.Context, actorID, limit, offset int64) ([]db.UserRoleBinding, int64, error) {
 	actor, err := s.authority(ctx, s.stores, actorID)
 	if err != nil {
-		return nil, err
-	}
-	bindings, err := s.stores.Roles.ListAllBindings(ctx, limit, offset)
-	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if actor.owner {
-		return bindings, nil
+		total, err := s.stores.Roles.CountBindings(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		bindings, err := s.stores.Roles.ListAllBindings(ctx, limit, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+		return bindings, total, nil
+	}
+	allBindings, err := s.stores.Roles.ListEveryBinding(ctx)
+	if err != nil {
+		return nil, 0, err
 	}
 	version, err := s.currentState()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	visible := make([]db.UserRoleBinding, 0, len(bindings))
-	for i := range bindings {
-		target, err := s.authority(ctx, s.stores, bindings[i].UserID)
+	visible := make([]db.UserRoleBinding, 0, len(allBindings))
+	for i := range allBindings {
+		target, err := s.authority(ctx, s.stores, allBindings[i].UserID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if actor.rank <= target.rank {
 			continue
 		}
-		if bindings[i].ScopeType == "group" && (!bindings[i].GroupID.Valid || !s.visibility.CanSeeGroup(actorID, bindings[i].GroupID.Int64, version)) {
+		if allBindings[i].ScopeType == "group" && (!allBindings[i].GroupID.Valid || !s.visibility.CanSeeGroup(actorID, allBindings[i].GroupID.Int64, version)) {
 			continue
 		}
-		if bindings[i].ScopeType == "channel" && (!bindings[i].ChannelID.Valid || !s.visibility.CanAccessChannel(actorID, bindings[i].ChannelID.Int64, version)) {
+		if allBindings[i].ScopeType == "channel" && (!allBindings[i].ChannelID.Valid || !s.visibility.CanAccessChannel(actorID, allBindings[i].ChannelID.Int64, version)) {
 			continue
 		}
-		visible = append(visible, bindings[i])
+		visible = append(visible, allBindings[i])
 	}
-	return visible, nil
+	total := int64(len(visible))
+	if offset >= total {
+		return []db.UserRoleBinding{}, total, nil
+	}
+	end := min(offset+limit, total)
+	return visible[offset:end], total, nil
 }
 
 // CreateBinding adds one non-owner binding after checking server rank against
@@ -508,7 +546,10 @@ func (s *Service) DeleteBinding(ctx context.Context, actorID, bindingID int64) (
 // barrier covers both users. The store performs the atomic server-binding swap.
 func (s *Service) TransferOwner(ctx context.Context, currentUserID, targetUserID int64) (StateCommand, error) {
 	completion, err := s.runMutationWithVoiceGate(ctx, []int64{currentUserID, targetUserID}, []int64{currentUserID}, func(any) (int, any, store.IdempotencyHeaders) {
-		return http.StatusOK, ownerTransferResponse{PreviousOwnerID: currentUserID, NewOwnerID: targetUserID}, store.IdempotencyHeaders{}
+		return http.StatusOK, ownerTransferResponse{
+			PreviousOwnerID: strconv.FormatInt(currentUserID, 10),
+			NewOwnerID:      strconv.FormatInt(targetUserID, 10),
+		}, store.IdempotencyHeaders{}
 	}, func(commandCtx context.Context, txStores *store.Stores) (mutationResult, error) {
 		version, err := s.currentState()
 		if err != nil {
@@ -592,7 +633,7 @@ func (s *Service) UpdateConfig(ctx context.Context, actorID int64, expectedETag 
 	}
 	completion, err := s.runMutation(ctx, userIDs, func(value any) (int, any, store.IdempotencyHeaders) {
 		result := value.(configMutation)
-		response, err := newPermissionConfigResponse(result.config)
+		response, err := newPermissionConfigResponse(result.config, result.etag)
 		if err != nil {
 			return http.StatusInternalServerError, nil, store.IdempotencyHeaders{}
 		}
@@ -671,7 +712,7 @@ func (s *Service) ResetConfig(ctx context.Context, actorID int64, expectedETag s
 	}
 	completion, err := s.runMutation(ctx, userIDs, func(value any) (int, any, store.IdempotencyHeaders) {
 		result := value.(configMutation)
-		response, err := newPermissionConfigResponse(result.config)
+		response, err := newPermissionConfigResponse(result.config, result.etag)
 		if err != nil {
 			return http.StatusInternalServerError, nil, store.IdempotencyHeaders{}
 		}

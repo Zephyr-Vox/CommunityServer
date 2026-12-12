@@ -43,14 +43,9 @@ func TestLeaveVoiceFoldsPendingTombstoneIntoPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.service.SetVoiceRuntime(manager, coordinator, true)
-	signer, err := realtime.NewRequestIdentitySigner([]byte("0123456789abcdef0123456789abcdef"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture.service.SetVoiceIdempotency(realtime.NewRuntimeIdempotencyCache(), signer)
 	fixture.service.SetVoiceClock(func() int64 { return 1_000 })
 
-	if _, err := fixture.service.JoinVoice(ctx, fixture.adminID, channelID, ref.ControlConnectionID, "leave-tombstone-join-01", channel.VoiceJoinInput{}, "127.0.0.1"); err != nil {
+	if _, err := fixture.service.JoinVoiceWS(ctx, ref, "127.0.0.1", realtime.VoiceJoinRequest{ChannelID: channelID}); err != nil {
 		t.Fatal(err)
 	}
 	authority, ok := coordinator.VoiceAuthority(fixture.adminID)
@@ -70,10 +65,10 @@ func TestLeaveVoiceFoldsPendingTombstoneIntoPublication(t *testing.T) {
 		t.Fatal("expected stale StateStore voice authority before LeaveVoice")
 	}
 
-	if _, err := fixture.service.LeaveVoice(ctx, fixture.adminID, ref.ControlConnectionID, "leave-tombstone-leave-01", channel.VoiceLeaveInput{
+	if err := fixture.service.LeaveVoiceWS(ctx, ref, realtime.VoiceLeaveRequest{
 		VoiceSessionID: fmt.Sprintf("%x", authority.VoiceSessionID),
 	}); err != nil {
-		t.Fatalf("LeaveVoice = %v", err)
+		t.Fatalf("LeaveVoiceWS = %v", err)
 	}
 	if _, stillInState := fixture.state.Current().VoiceAuthority(fixture.adminID); stillInState {
 		t.Fatal("LeaveVoice left stale voice authority in StateStore")

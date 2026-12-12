@@ -78,22 +78,25 @@ func NewUserService(stores *store.Stores, principals *PrincipalCache, avatarClea
 }
 
 // List returns users ordered by creation time descending with
-// limit/offset pagination. Roles are resolved per user (N+1); acceptable at
-// single-server scale.
-func (s *UserService) List(ctx context.Context, limit, offset int64) ([]UserWithRoles, error) {
+// limit/offset pagination and the total user count.
+func (s *UserService) List(ctx context.Context, limit, offset int64) ([]UserWithRoles, int64, error) {
+	total, err := s.users.Count(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	users, err := s.users.ListUsers(ctx, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]UserWithRoles, 0, len(users))
 	for i := range users {
 		roles, err := s.serverRoles(ctx, users[i].ID)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		out = append(out, UserWithRoles{User: &users[i], Roles: roles})
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // Get returns one user with its roles, or ErrNotFound.
@@ -318,7 +321,7 @@ func (s *UserService) Kick(ctx context.Context, actorID, userID int64) error {
 				return AccountMutationResult{}, err
 			}
 			return AccountMutationResult{
-				Change:             StateChange{EventType: "user.updated", UserID: userID},
+				Change:             StateChange{UserID: userID},
 				PreparePublication: accountTeardownPreparation(s.connections, userID, "kicked"),
 			}, nil
 		})
@@ -400,7 +403,7 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 				return AccountMutationResult{}, err
 			}
 			return AccountMutationResult{
-				Change:             StateChange{EventType: "user.updated", UserID: userID},
+				Change:             StateChange{UserID: userID},
 				PreparePublication: accountTeardownPreparation(s.connections, userID, "banned"),
 			}, nil
 		})
@@ -463,7 +466,7 @@ func (s *UserService) Unban(ctx context.Context, actorID, userID int64) error {
 			if err := txStores.Users.Unban(commandCtx, userID); err != nil {
 				return AccountMutationResult{}, err
 			}
-			return AccountMutationResult{Change: StateChange{EventType: "user.updated", UserID: userID}}, nil
+			return AccountMutationResult{Change: StateChange{UserID: userID}}, nil
 		})
 		if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
 			return nil

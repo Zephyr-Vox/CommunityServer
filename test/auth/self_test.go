@@ -10,6 +10,7 @@ import (
 	"github.com/labstack/echo-jwt/v5"
 	"github.com/labstack/echo/v5"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/auth"
 	rbacecho "zephyr.vox/server/ce/internal/rbac/echo"
 	"zephyr.vox/server/ce/internal/validation"
@@ -25,8 +26,8 @@ func newMeSelfEcho(t *testing.T, e *env, svc *auth.UserService) *echo.Echo {
 		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
 	}))
 	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
-	app.PATCH("/api/v0/me", auth.MeProfileHandler(svc))
-	app.POST("/api/v0/me/password", auth.MePasswordHandler(e.svc))
+	app.PATCH("/api/v1/me", auth.MeProfileHandler(svc))
+	app.POST("/api/v1/me/password", auth.MePasswordHandler(e.svc))
 	return app
 }
 
@@ -37,14 +38,14 @@ func TestMeProfileHandler(t *testing.T) {
 	e.createUser(t, "alice", "secret123", "member")
 	token := loginToken(t, e, "alice", "secret123")
 
-	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v0/me", token,
+	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v1/me", token,
 		`{"nickname":"Ali"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	data := decodeEnvelopeData(t, rec)
-	if data["nickname"] != "Ali" || data["avatar"] != "" {
-		t.Fatalf("data = %v, want updated nickname with untouched avatar", data)
+	if data["nickname"] != "Ali" || data["avatar"] != nil {
+		t.Fatalf("data = %v, want updated nickname with null avatar", data)
 	}
 }
 
@@ -55,7 +56,7 @@ func TestMePasswordHandlerWrongOldPassword(t *testing.T) {
 	e.createUser(t, "alice", "secret123", "member")
 	token := loginToken(t, e, "alice", "secret123")
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v0/me/password", token,
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
 		`{"old_password":"wrong123","new_password":"newsecret123"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -73,7 +74,7 @@ func TestMePasswordHandlerSuccessRevokesTokens(t *testing.T) {
 	}
 	token := login.AccessToken
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v0/me/password", token,
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
 		`{"old_password":"secret123","new_password":"newsecret123"}`)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
@@ -82,7 +83,7 @@ func TestMePasswordHandlerSuccessRevokesTokens(t *testing.T) {
 	if rec := getWithToken(t, newProtectedEcho(e), token); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("old access status = %d, want 401", rec.Code)
 	}
-	if _, err := e.svc.Refresh(context.Background(), login.RefreshToken); err == nil {
+	if _, err := e.svc.Refresh(context.Background(), login.RefreshToken, "refresh-key-pw-00001"); err == nil {
 		t.Fatal("old refresh token must be revoked")
 	}
 	if _, err := e.svc.Login(context.Background(), "alice", "newsecret123", "dev-1"); err != nil {
@@ -108,18 +109,18 @@ func TestMePasswordHandlerDeletedUser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v0/me/password", token,
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
 		`{"old_password":"secret123","new_password":"newsecret123"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401, body = %s", rec.Code, rec.Body.String())
 	}
 	var resp struct {
-		Code int `json:"code"`
+		Code string `json:"code"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code != 1002 {
-		t.Fatalf("code = %d, want 1002", resp.Code)
+	if resp.Code != api.CodeUnauthorized {
+		t.Fatalf("code = %s, want %s", resp.Code, api.CodeUnauthorized)
 	}
 }

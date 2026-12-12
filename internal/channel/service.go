@@ -93,8 +93,6 @@ type Service struct {
 	durable            *realtime.DurableIdempotency
 	voiceManager       *protocol.Manager
 	connections        *realtime.ConnectionCoordinator
-	voiceIdempotency   *realtime.RuntimeIdempotencyCache
-	requestSigner      *realtime.RequestIdentitySigner
 	voiceEncrypted     bool
 	voiceCreateLimiter *voiceCreateLimiter
 	voiceNow           func() int64
@@ -151,6 +149,7 @@ type AccessPrincipalInput struct {
 type ChannelAccessInput struct {
 	Principal   AccessPrincipalInput
 	GrantParent bool
+	ParentETag  string
 }
 
 // AccessMutation is the completed response state for one ACL POST. Created is
@@ -212,14 +211,6 @@ func (s *Service) SetVoiceRuntime(manager *protocol.Manager, connections *realti
 	s.voiceManager = manager
 	s.connections = connections
 	s.voiceEncrypted = encrypted
-}
-
-// SetVoiceIdempotency installs the bounded in-memory retry cache and stable
-// request signer used by sensitive voice join/leave responses. Results never
-// enter the database, state ring, or application logs.
-func (s *Service) SetVoiceIdempotency(cache *realtime.RuntimeIdempotencyCache, signer *realtime.RequestIdentitySigner) {
-	s.voiceIdempotency = cache
-	s.requestSigner = signer
 }
 
 // SetVoiceClock installs a millisecond clock for deterministic voice lifecycle
@@ -557,7 +548,7 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 		if value.created {
 			status = http.StatusCreated
 		}
-		return status, snapshotAccessResponse(value.access), store.IdempotencyHeaders{ETag: value.etag, ParentETag: value.parentETag}
+		return status, snapshotChannelAccessResponse(value.access, value.parentETag), store.IdempotencyHeaders{ETag: value.etag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -779,7 +770,7 @@ func (s *Service) UpdateGroup(ctx context.Context, actorID, groupID int64, expec
 		gateTarget = voiceGateTarget{kind: voiceGateGroup, id: groupID}
 	}
 	result, err := s.runMutationWithVoiceGate(ctx, actorID, gateTarget, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusOK, value.group, store.IdempotencyHeaders{}
+		return http.StatusOK, value.group, store.IdempotencyHeaders{ETag: value.group.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -902,7 +893,7 @@ func (s *Service) UpdateChannel(ctx context.Context, actorID, channelID int64, e
 		gateTarget = voiceGateTarget{kind: voiceGateChannel, id: channelID}
 	}
 	result, err := s.runMutationWithVoiceGate(ctx, actorID, gateTarget, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusOK, value.channel, store.IdempotencyHeaders{}
+		return http.StatusOK, value.channel, store.IdempotencyHeaders{ETag: value.channel.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -1097,7 +1088,7 @@ func (s *Service) DeleteChannel(ctx context.Context, actorID, channelID int64, e
 // same transaction so the newly published resource remains reachable.
 func (s *Service) CreateGroup(ctx context.Context, actorID int64, input CreateGroupInput) (realtime.SnapshotGroup, StateCommand, error) {
 	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusCreated, value.group, store.IdempotencyHeaders{}
+		return http.StatusCreated, value.group, store.IdempotencyHeaders{ETag: value.group.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -1158,7 +1149,7 @@ func (s *Service) CreateChannel(ctx context.Context, actorID int64, input Create
 		return realtime.SnapshotChannel{}, StateCommand{}, ErrTemporaryMode
 	}
 	result, err := s.runMutation(ctx, actorID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
-		return http.StatusCreated, value.channel, store.IdempotencyHeaders{}
+		return http.StatusCreated, value.channel, store.IdempotencyHeaders{ETag: value.channel.ETag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -2145,14 +2136,13 @@ func groupAccessEvents(group realtime.Group) ([]realtime.StateEventTemplate, err
 }
 
 // groupDeletedEvents builds the canonical sanitized tombstone for users that
-// could see the group before its deletion. The entity's final existing version
-// permits clients to order the delete against earlier replacement payloads.
+// could see the group before its deletion.
 func groupDeletedEvents(group realtime.Group, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(struct {
-		GroupID string `json:"group_id"`
+		ID      string `json:"id"`
 		Version string `json:"version"`
 	}{
-		GroupID: strconv.FormatInt(group.ID, 10),
+		ID:      strconv.FormatInt(group.ID, 10),
 		Version: strconv.FormatInt(group.Version, 10),
 	})
 	if err != nil {
@@ -2223,15 +2213,14 @@ func channelAccessEvents(channel realtime.Channel) ([]realtime.StateEventTemplat
 }
 
 // channelDeletedEvents builds the canonical sanitized tombstone for users that
-// could access the channel before its deletion. The entity's final existing
-// version permits clients to order the delete against earlier replacements.
+// could access the channel before its deletion.
 func channelDeletedEvents(channel realtime.Channel, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(struct {
-		ChannelID string `json:"channel_id"`
-		Version   string `json:"version"`
+		ID      string `json:"id"`
+		Version string `json:"version"`
 	}{
-		ChannelID: strconv.FormatInt(channel.ID, 10),
-		Version:   strconv.FormatInt(channel.Version, 10),
+		ID:      strconv.FormatInt(channel.ID, 10),
+		Version: strconv.FormatInt(channel.Version, 10),
 	})
 	if err != nil {
 		return nil, err
@@ -2246,60 +2235,88 @@ func channelDeletedEvents(channel realtime.Channel, visibleBeforeUserIDs []int64
 }
 
 // appendModerationMuteRemovedEvent adds one visible-before moderation
-// invalidation when deleting a resource cascades at least one mute. The
-// resource and moderation tombstones share the same publication candidate, so
-// consumers observe the final moderation epoch together with the deletion.
+// invalidation and targeted self.updated events when deleting a resource
+// cascades at least one mute.
 func appendModerationMuteRemovedEvent(events []realtime.StateEventTemplate, scope realtime.Scope, before *realtime.StateVersion, candidate *realtime.StateCandidate, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	if before == nil || candidate == nil || candidate.Version() == nil {
 		return nil, realtime.ErrInvalidPublication
 	}
+	affectedUsers := make(map[int64]struct{})
+	var affectedOrder []int64
 	for _, mute := range before.Mutes() {
 		if mute.Scope != scope {
 			continue
 		}
-		if err := candidate.IncrementModerationEpoch(); err != nil {
-			return nil, err
+		if _, seen := affectedUsers[mute.UserID]; !seen {
+			affectedUsers[mute.UserID] = struct{}{}
+			affectedOrder = append(affectedOrder, mute.UserID)
 		}
-		var id *string
-		if scope.Type != "server" {
-			value := strconv.FormatInt(scope.ID, 10)
-			id = &value
+	}
+	if len(affectedOrder) == 0 {
+		return events, nil
+	}
+	if err := candidate.IncrementModerationEpoch(); err != nil {
+		return nil, err
+	}
+	var id *string
+	if scope.Type != "server" {
+		value := strconv.FormatInt(scope.ID, 10)
+		id = &value
+	}
+	data, err := json.Marshal(struct {
+		Scope struct {
+			Type string  `json:"type"`
+			ID   *string `json:"id,omitempty"`
+		} `json:"scope"`
+		ModerationEpoch string `json:"moderation_epoch"`
+	}{
+		Scope: struct {
+			Type string  `json:"type"`
+			ID   *string `json:"id,omitempty"`
+		}{Type: scope.Type, ID: id},
+		ModerationEpoch: strconv.FormatUint(candidate.Version().ModerationEpoch(), 10),
+	})
+	if err != nil {
+		return nil, err
+	}
+	events = append(events, realtime.StateEventTemplate{
+		EventType:            "moderation.mute.removed",
+		Scope:                scope,
+		Data:                 data,
+		DeliveryPolicy:       realtime.StateDeliveryVisibleBefore,
+		VisibleBeforeUserIDs: append([]int64(nil), visibleBeforeUserIDs...),
+	})
+	for _, userID := range affectedOrder {
+		if _, exists := candidate.Version().User(userID); !exists {
+			continue
 		}
-		data, err := json.Marshal(struct {
-			Scope struct {
-				Type string  `json:"type"`
-				ID   *string `json:"id,omitempty"`
-			} `json:"scope"`
-			ModerationEpoch string `json:"moderation_epoch"`
-		}{
-			Scope: struct {
-				Type string  `json:"type"`
-				ID   *string `json:"id,omitempty"`
-			}{Type: scope.Type, ID: id},
-			ModerationEpoch: strconv.FormatUint(candidate.Version().ModerationEpoch(), 10),
-		})
+		selfData, err := json.Marshal(struct {
+			Self realtime.SnapshotSelf `json:"self"`
+		}{Self: realtime.SnapshotSelfFor(userID, candidate.Version())})
 		if err != nil {
 			return nil, err
 		}
-		return append(events, realtime.StateEventTemplate{
-			EventType:            "moderation.mute.removed",
-			Scope:                scope,
-			Data:                 data,
-			DeliveryPolicy:       realtime.StateDeliveryVisibleBefore,
-			VisibleBeforeUserIDs: append([]int64(nil), visibleBeforeUserIDs...),
-		}), nil
+		events = append(events, realtime.StateEventTemplate{
+			EventType:       "self.updated",
+			Scope:           realtime.Scope{Type: "server"},
+			Data:            selfData,
+			DeliveryPolicy:  realtime.StateDeliveryUserTargeted,
+			RecipientUserID: userID,
+		})
 	}
 	return events, nil
 }
 
 // snapshotGroup converts one immutable group into the canonical wire payload.
 func snapshotGroup(group realtime.Group) realtime.SnapshotGroup {
+	etag, _ := realtime.NumericEntityETag("group", group.ID, group.Version)
 	return realtime.SnapshotGroup{
 		ID:         strconv.FormatInt(group.ID, 10),
 		Name:       group.Name,
 		Position:   group.Position,
 		Visibility: group.Visibility,
 		Version:    strconv.FormatInt(group.Version, 10),
+		ETag:       etag,
 	}
 }
 
@@ -2311,6 +2328,7 @@ func snapshotChannel(channel realtime.Channel) realtime.SnapshotChannel {
 		id := strconv.FormatInt(*channel.GroupID, 10)
 		groupID = &id
 	}
+	etag, _ := realtime.NumericEntityETag("channel", channel.ID, channel.Version)
 	return realtime.SnapshotChannel{
 		ID:         strconv.FormatInt(channel.ID, 10),
 		GroupID:    groupID,
@@ -2322,6 +2340,7 @@ func snapshotChannel(channel realtime.Channel) realtime.SnapshotChannel {
 		Position:   channel.Position,
 		Pinned:     channel.Pinned,
 		Version:    strconv.FormatInt(channel.Version, 10),
+		ETag:       etag,
 	}
 }
 

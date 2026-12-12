@@ -1,6 +1,7 @@
 package control
 
-// Request DTOs for the RBAC control-plane endpoints.
+// Request DTOs for the RBAC control-plane endpoints (Protocol v1).
+// All 63-bit Snowflake identifiers are encoded as decimal JSON strings.
 
 type createRoleRequest struct {
 	Key         string `json:"key" validate:"required,max=64"`
@@ -14,23 +15,23 @@ type updateRoleRequest struct {
 }
 
 type bindingScopeRequest struct {
-	Type string `json:"type" validate:"required,oneof=server group channel"`
-	ID   *int64 `json:"id" validate:"omitempty,gt=0"`
+	Type string  `json:"type" validate:"required,oneof=server group channel"`
+	ID   *string `json:"id"`
 }
 
 type createBindingRequest struct {
-	UserID  int64               `json:"user_id" validate:"required,gt=0"`
+	UserID  string              `json:"user_id" validate:"required"`
 	RoleKey string              `json:"role_key" validate:"required,max=64"`
 	Scope   bindingScopeRequest `json:"scope" validate:"required"`
 }
 
 type ownerTransferRequest struct {
-	TargetUserID int64 `json:"target_user_id" validate:"required,gt=0"`
+	TargetUserID string `json:"target_user_id" validate:"required"`
 }
 
 type configScopeRequest struct {
-	Type string `json:"type" validate:"required,oneof=server group channel"`
-	ID   *int64 `json:"id" validate:"omitempty,gt=0"`
+	Type string  `json:"type" validate:"required,oneof=server group channel"`
+	ID   *string `json:"id"`
 }
 
 type updateConfigRequest struct {

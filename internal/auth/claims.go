@@ -56,14 +56,15 @@ func SignAccess(secret []byte, userID, authVersion, loginSessionID int64, ttl ti
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)
 }
 
-// ParseAccess verifies the token signature and expiry and returns its claims.
+// ParseAccess verifies the token signature and expiry (with 5-second clock leeway)
+// and returns its claims.
 func ParseAccess(secret []byte, tokenString string) (*Claims, error) {
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("auth: unexpected signing method")
 		}
 		return secret, nil
-	})
+	}, jwt.WithLeeway(5*time.Second))
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"sync"
 
 	"zephyr.vox/server/ce/internal/db"
@@ -206,7 +207,7 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 			if err := txStores.ActivateFirstOwner(commandCtx, user.ID); err != nil {
 				return AccountMutationResult{}, err
 			}
-			body, err := json.Marshal(userEnvelope{User: newUserResponse(user)})
+			body, err := json.Marshal(newUserResponse(user))
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -226,7 +227,7 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 					activation.Checkpoint = publication.Checkpoint
 					activation.StateCursor = cursor
 					return m.durable.Save(commitCtx, commitStores, identity, idempotencyKey, realtime.ActivationCommandResult{
-						CommandID: commandID, Status: 200, Body: body,
+						CommandID: commandID, Status: 201, Body: body,
 						Checkpoint: publication.Checkpoint, StateCursor: cursor,
 					})
 				},
@@ -272,13 +273,13 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 	if err := txStores.ActivateFirstOwner(ctx, user.ID); err != nil {
 		return ActivationResult{}, err
 	}
-	body, err := json.Marshal(userEnvelope{User: newUserResponse(user)})
+	body, err := json.Marshal(newUserResponse(user))
 	if err != nil {
 		return ActivationResult{}, err
 	}
 	if err := m.durable.Save(ctx, txStores, identity, idempotencyKey, realtime.ActivationCommandResult{
 		CommandID: commandID,
-		Status:    200,
+		Status:    201,
 		Body:      body,
 	}); err != nil {
 		return ActivationResult{}, err
@@ -324,7 +325,7 @@ func (m *ActivationManager) activationIdentity(ctx context.Context, code, userna
 		InstallationID:     state.InstallationID,
 		ActivationCodeHash: sha256Hex(code),
 		Method:             "POST",
-		RouteTemplate:      "/api/v0/admin/activate",
+		RouteTemplate:      "/api/v1/admin/activate",
 		CanonicalDTO:       dto,
 	}, nil
 }
@@ -332,13 +333,17 @@ func (m *ActivationManager) activationIdentity(ctx context.Context, code, userna
 // userFromActivationResult reconstructs the original public user DTO without
 // querying mutable post-activation state, so a retry remains a true replay.
 func userFromActivationResult(body []byte) (*db.User, error) {
-	var envelope userEnvelope
-	if err := json.Unmarshal(body, &envelope); err != nil || envelope.User.ID <= 0 || envelope.User.Username == "" || envelope.User.Nickname == "" {
+	var dto userResponse
+	if err := json.Unmarshal(body, &dto); err != nil || dto.Username == "" || dto.Nickname == "" {
 		return nil, realtime.ErrInvalidCommandResult
 	}
-	user := &db.User{ID: envelope.User.ID, Username: envelope.User.Username, Nickname: envelope.User.Nickname}
-	if envelope.User.Avatar != "" {
-		user.Avatar = sql.NullString{String: envelope.User.Avatar, Valid: true}
+	id, err := strconv.ParseInt(dto.ID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, realtime.ErrInvalidCommandResult
+	}
+	user := &db.User{ID: id, Username: dto.Username, Nickname: dto.Nickname}
+	if dto.Avatar != nil && *dto.Avatar != "" {
+		user.Avatar = sql.NullString{String: *dto.Avatar, Valid: true}
 	}
 	return user, nil
 }

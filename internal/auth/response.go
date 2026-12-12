@@ -1,20 +1,26 @@
 package auth
 
-import "zephyr.vox/server/ce/internal/db"
+import (
+	"strconv"
 
-// Response payloads for the authentication endpoints.
+	"zephyr.vox/server/ce/internal/db"
+)
+
+// Response payloads for the authentication endpoints (Protocol v1).
 
 type tokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
+	AccessToken       string `json:"access_token"`
+	RefreshToken      string `json:"refresh_token"`
+	AccessExpiresInMS int64  `json:"access_expires_in_ms"`
+	AccessExpiresAt   int64  `json:"access_expires_at"`
+	ServerTime        int64  `json:"server_time"`
 }
 
 type userResponse struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	Nickname string `json:"nickname"`
-	Avatar   string `json:"avatar"`
+	ID       string  `json:"id"`
+	Username string  `json:"username"`
+	Nickname string  `json:"nickname"`
+	Avatar   *string `json:"avatar"`
 }
 
 type loginResponse struct {
@@ -22,12 +28,8 @@ type loginResponse struct {
 	User userResponse `json:"user"`
 }
 
-type userEnvelope struct {
-	User userResponse `json:"user"`
-}
-
 type inviteResponse struct {
-	ID        int64  `json:"id"`
+	ID        string `json:"id"`
 	RoleKey   string `json:"role_key"`
 	UsesLeft  int64  `json:"uses_left"`
 	ExpiresAt *int64 `json:"expires_at"`
@@ -42,11 +44,6 @@ type inviteCreateResponse struct {
 type meResponse struct {
 	userResponse
 	Permissions []string `json:"permissions"`
-}
-
-type statusResponse struct {
-	RegistrationMode   string `json:"registration_mode"`
-	ActivationRequired bool   `json:"activation_required"`
 }
 
 type userDetailResponse struct {
@@ -64,9 +61,13 @@ func newUserDetailResponse(u *UserWithRoles) userDetailResponse {
 		v := u.User.LastLoginAt.Int64
 		lastLoginAt = &v
 	}
+	roles := u.Roles
+	if roles == nil {
+		roles = []string{}
+	}
 	return userDetailResponse{
 		userResponse: newUserResponse(u.User),
-		Roles:        u.Roles,
+		Roles:        roles,
 		Banned:       u.User.BannedAt.Valid,
 		LastLoginAt:  lastLoginAt,
 		CreatedAt:    u.User.CreatedAt,
@@ -75,12 +76,13 @@ func newUserDetailResponse(u *UserWithRoles) userDetailResponse {
 
 // newUserResponse converts a database user into its public response shape.
 func newUserResponse(u *db.User) userResponse {
-	avatar := ""
-	if u.Avatar.Valid {
-		avatar = u.Avatar.String
+	var avatar *string
+	if u.Avatar.Valid && u.Avatar.String != "" {
+		v := u.Avatar.String
+		avatar = &v
 	}
 	return userResponse{
-		ID:       u.ID,
+		ID:       strconv.FormatInt(u.ID, 10),
 		Username: u.Username,
 		Nickname: u.Nickname,
 		Avatar:   avatar,
@@ -95,7 +97,7 @@ func newInviteResponse(inv *db.Invite) inviteResponse {
 		expiresAt = &v
 	}
 	return inviteResponse{
-		ID:        inv.ID,
+		ID:        strconv.FormatInt(inv.ID, 10),
 		RoleKey:   inv.RoleKey,
 		UsesLeft:  inv.UsesLeft,
 		ExpiresAt: expiresAt,

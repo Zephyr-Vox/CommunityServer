@@ -20,28 +20,9 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// UploadAvatarHandler handles POST /api/v0/me/avatar. The route must be
+// UploadAvatarHandler handles POST /api/v1/me/avatar. The route must be
 // mounted behind AuthN; no specific permission is required (self-service).
-// Success returns the new avatar name; the client builds the full URL by
-// joining the name with the public prefix, currently the fixed route
-// /avatar/.
-//
-// Errors:
-//   - 1 missing file: multipart field "file" is absent or unreadable
-//   - 2 user not found: account deleted after the token was issued
-//   - 3 image too large: source dimensions exceed the configured limit
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1006 payload too large: request body exceeds the configured avatar limit
-//   - 1007 unsupported media type: file is not a decodable image
-//   - 1008 rate limited: all avatar transcode slots are busy
-//   - 1009 internal: unexpected server error
 func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
-	const (
-		codeMissingFile   = 1
-		codeUserNotFound  = 2
-		codeImageTooLarge = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -54,7 +35,7 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 
 		multipartReader, err := c.Request().MultipartReader()
 		if err != nil {
-			return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+			return api.InvalidField("file", "missing file")
 		}
 		for {
 			part, nextErr := multipartReader.NextPart()
@@ -65,7 +46,7 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 				if isMaxBytesError(nextErr) {
 					return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 				}
-				return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+				return api.InvalidField("file", "missing file")
 			}
 			if part.FormName() == "file" {
 				fileName := part.FileName()
@@ -86,22 +67,22 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 					if isMaxBytesError(readErr) {
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					}
-					return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+					return api.InvalidField("file", "missing file")
 				}
 				if drainErr := drainMultipart(multipartReader, part); drainErr != nil {
 					_ = part.Close()
 					if isMaxBytesError(drainErr) {
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					}
-					return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+					return api.InvalidField("file", "missing file")
 				}
 				if closeErr := part.Close(); closeErr != nil {
-					return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+					return api.InvalidField("file", "missing file")
 				}
 				if _, err := spool.Seek(0, io.SeekStart); err != nil {
 					return err
 				}
-				identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v0/me/avatar", nil, nil, avatarIdentity{
+				identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/me/avatar", nil, nil, avatarIdentity{
 					SHA256: hex.EncodeToString(digest.Sum(nil)), Name: fileName, ContentType: contentType,
 				})
 				if err != nil {
@@ -125,15 +106,15 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 				if err != nil {
 					switch {
 					case errors.Is(err, store.ErrNotFound):
-						return api.NewError(codeUserNotFound, http.StatusUnauthorized, "user not found")
+						return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
 					case errors.Is(err, ErrImageTooLarge):
-						return api.NewError(codeImageTooLarge, http.StatusBadRequest, "image too large")
+						return api.NewError(api.CodeAvatarTooLarge, http.StatusBadRequest, "image dimensions exceed limit")
 					case errors.Is(err, ErrTranscodeBusy):
-						return api.NewError(api.CodeRateLimited, http.StatusTooManyRequests, "rate limited")
+						return api.NewRetryableError(api.CodeOverloaded, http.StatusServiceUnavailable, "avatar transcode busy", 2)
 					case isMaxBytesError(err):
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					case errors.Is(err, errUnreadableMultipart):
-						return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+						return api.InvalidField("file", "missing file")
 					case errors.Is(err, ErrNotAnImage):
 						return api.NewError(api.CodeUnsupportedMedia, http.StatusUnsupportedMediaType, "unsupported media type")
 					default:
@@ -148,7 +129,7 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 			}
 			_ = part.Close()
 		}
-		return api.NewError(codeMissingFile, http.StatusBadRequest, "missing file")
+		return api.InvalidField("file", "missing file")
 	})
 }
 
@@ -195,23 +176,16 @@ func isMaxBytesError(err error) bool {
 	return ok
 }
 
-// DeleteAvatarHandler handles DELETE /api/v0/me/avatar. The route must be
+// DeleteAvatarHandler handles DELETE /api/v1/me/avatar. The route must be
 // mounted behind AuthN; no specific permission is required. It is idempotent:
 // a user without an avatar still gets 204.
-//
-// Errors:
-//   - 1 user not found: account deleted after the token was issued
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1009 internal: unexpected server error
 func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
-	const codeUserNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v0/me/avatar", nil, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v1/me/avatar", nil, nil, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -227,7 +201,7 @@ func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 		})
 		if err := svc.Reset(ctx, p.UserID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				return api.NewError(codeUserNotFound, http.StatusUnauthorized, "user not found")
+				return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
 			}
 			return err
 		}
@@ -251,7 +225,7 @@ type avatarIdentity struct {
 func idempotencyKey(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("Idempotency-Key")
 	if len(values) != 1 || !realtime.IdempotencyKeyValid(values[0]) {
-		return "", api.InvalidField("header.Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
+		return "", api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
 	}
 	return values[0], nil
 }
@@ -271,7 +245,7 @@ func prepareAvatarHTTPMutation(c *echo.Context, svc *AvatarService, key string, 
 	}
 	ctx, replay, found, err := svc.prepareState(c.Request().Context(), command)
 	if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		return nil, nil, false, api.NewError(9, http.StatusConflict, "idempotency key reused with different request")
+		return nil, nil, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
 	}
 	if err != nil {
 		return nil, nil, false, err

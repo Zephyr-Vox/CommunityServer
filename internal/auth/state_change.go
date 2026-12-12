@@ -494,10 +494,13 @@ func accountStateEvents(change StateChange, version *realtime.StateVersion) ([]r
 	if version == nil || change.UserID <= 0 {
 		return nil, errors.New("auth: invalid account state change")
 	}
+	if change.EventType == "" {
+		return nil, nil
+	}
 	if change.EventType == "user.deleted" {
 		data, err := json.Marshal(struct {
-			UserID string `json:"user_id"`
-		}{UserID: strconv.FormatInt(change.UserID, 10)})
+			ID string `json:"id"`
+		}{ID: strconv.FormatInt(change.UserID, 10)})
 		if err != nil {
 			return nil, err
 		}

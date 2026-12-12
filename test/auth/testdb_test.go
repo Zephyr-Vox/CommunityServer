@@ -129,8 +129,8 @@ func decodeEnvelopeData(t *testing.T, rec *httptest.ResponseRecorder) map[string
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode %s: %v", rec.Body.String(), err)
 	}
-	if resp["code"] != float64(0) || resp["message"] != "" {
-		t.Fatalf("envelope = %+v, want code=0 message=\"\"", resp)
+	if resp["code"] != api.CodeOK || resp["message"] != "" {
+		t.Fatalf("envelope = %+v, want code=ok message=\"\"", resp)
 	}
 	data, ok := resp["data"].(map[string]any)
 	if !ok {

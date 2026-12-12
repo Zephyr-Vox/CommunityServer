@@ -16,45 +16,34 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// ListRolesHandler handles GET /api/v0/rbac/roles. The route must be mounted
+// ListRolesHandler handles GET /api/v1/rbac/roles. The route must be mounted
 // behind AuthN.
-//
-// Errors:
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1009 internal: unexpected server error
 func ListRolesHandler(svc *Service) echo.HandlerFunc {
 	return func(c *echo.Context) error {
+		limit, offset, err := bindingPagination(c)
+		if err != nil {
+			return api.InvalidField("limit", "invalid limit or offset")
+		}
 		roles, err := svc.ListRoles(c.Request().Context())
 		if err != nil {
 			return err
 		}
-		response := make([]roleResponse, 0, len(roles))
-		for i := range roles {
-			response = append(response, newRoleResponse(&roles[i]))
+		total := int64(len(roles))
+		response := make([]roleResponse, 0)
+		if offset < total {
+			end := min(offset+limit, total)
+			response = make([]roleResponse, 0, end-offset)
+			for i := offset; i < end; i++ {
+				response = append(response, newRoleResponse(&roles[i]))
+			}
 		}
-		return api.OK(c, http.StatusOK, response)
+		return api.OK(c, http.StatusOK, api.NewPage(response, limit, offset, total))
 	}
 }
 
-// CreateRoleHandler handles POST /api/v0/rbac/roles. The route must be mounted
+// CreateRoleHandler handles POST /api/v1/rbac/roles. The route must be mounted
 // behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid role key: key is reserved or violates the role-key grammar
-//   - 2 rank protected: actor cannot create a peer or higher role
-//   - 3 role exists: another role already has the requested key
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func CreateRoleHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidKey = 1
-		codeRank       = 2
-		codeExists     = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -64,7 +53,7 @@ func CreateRoleHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/rbac/roles", nil, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/rbac/roles", nil, nil, req)
 		if err != nil {
 			return err
 		}
@@ -81,42 +70,33 @@ func CreateRoleHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrInvalidRoleKey):
-			return api.NewError(codeInvalidKey, http.StatusBadRequest, "invalid role key")
+			return api.InvalidField("key", "invalid role key")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeRank, http.StatusForbidden, "role rank is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "role rank is protected")
 		case errors.Is(err, store.ErrConflict):
-			return api.NewError(codeExists, http.StatusConflict, "role already exists")
+			return api.NewError(api.CodeRoleAlreadyExists, http.StatusConflict, "role already exists")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		dto := newRoleResponse(role)
+		c.Response().Header().Set("ETag", dto.ETag)
 		setStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusCreated, newRoleResponse(role))
+		return commandhttp.OK(c, http.StatusCreated, dto)
 	})
 }
 
-// UpdateRoleHandler handles PATCH /api/v0/rbac/roles/:key. The route must be
-// mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 empty patch: no mutable field was supplied
-//   - 2 role not found
-//   - 3 role protected: owner is immutable or rank policy rejects the change
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
+// UpdateRoleHandler handles PATCH /api/v1/rbac/roles/:key. The route must be
+// mounted behind AuthN; Service rechecks role.manage and If-Match in its
+// sequenced transaction.
 func UpdateRoleHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeEmptyPatch = 1
-		codeNotFound   = 2
-		codeProtected  = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
@@ -125,10 +105,17 @@ func UpdateRoleHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		if req.DisplayName == nil && req.Rank == nil {
-			return api.NewError(codeEmptyPatch, http.StatusBadRequest, "at least one field is required")
+			return api.InvalidField("display_name", "at least one field is required")
 		}
 		roleKey := c.Param("key")
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v0/rbac/roles/:key", []realtime.CanonicalField{{Name: "key", Value: roleKey}}, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPatch,
+			"/api/v1/rbac/roles/:key",
+			[]realtime.CanonicalField{{Name: "key", Value: roleKey}},
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			req,
+		)
 		if err != nil {
 			return err
 		}
@@ -139,49 +126,53 @@ func UpdateRoleHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		role, state, err := svc.UpdateRole(ctx, principal.UserID, roleKey, req.DisplayName, req.Rank)
+		role, state, err := svc.UpdateRole(ctx, principal.UserID, roleKey, expectedETag, req.DisplayName, req.Rank)
 		if state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "role not found")
-		case errors.Is(err, ErrRankProtected), errors.Is(err, ErrImmutableRole):
-			return api.NewError(codeProtected, http.StatusForbidden, "role is protected")
+			return api.NewError(api.CodeRoleNotFound, http.StatusNotFound, "role not found")
+		case errors.Is(err, ErrPreconditionFailed):
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
+		case errors.Is(err, ErrImmutableRole):
+			return api.NewError(api.CodeRoleProtected, http.StatusForbidden, "role is protected")
+		case errors.Is(err, ErrRankProtected):
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "role rank is protected")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		dto := newRoleResponse(role)
+		c.Response().Header().Set("ETag", dto.ETag)
 		setStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusOK, newRoleResponse(role))
+		return commandhttp.OK(c, http.StatusOK, dto)
 	})
 }
 
-// DeleteRoleHandler handles DELETE /api/v0/rbac/roles/:key. The route must be
-// mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 role not found
-//   - 2 role protected: built-in or peer/higher role cannot be deleted
-//   - 3 role referenced: role still has a binding, ACL, config or invite reference
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
+// DeleteRoleHandler handles DELETE /api/v1/rbac/roles/:key. The route must be
+// mounted behind AuthN; Service rechecks role.manage and If-Match in its
+// sequenced transaction.
 func DeleteRoleHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound   = 1
-		codeProtected  = 2
-		codeReferenced = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
 			return err
 		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
+		}
 		roleKey := c.Param("key")
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/rbac/roles/:key", []realtime.CanonicalField{{Name: "key", Value: roleKey}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v1/rbac/roles/:key",
+			[]realtime.CanonicalField{{Name: "key", Value: roleKey}},
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -192,17 +183,21 @@ func DeleteRoleHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		state, err := svc.DeleteRole(ctx, principal.UserID, roleKey)
+		state, err := svc.DeleteRole(ctx, principal.UserID, roleKey, expectedETag)
 		if state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "role not found")
-		case errors.Is(err, ErrBuiltinRole), errors.Is(err, ErrRankProtected):
-			return api.NewError(codeProtected, http.StatusForbidden, "role is protected")
+			return api.NewError(api.CodeRoleNotFound, http.StatusNotFound, "role not found")
+		case errors.Is(err, ErrPreconditionFailed):
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
+		case errors.Is(err, ErrBuiltinRole):
+			return api.NewError(api.CodeRoleProtected, http.StatusForbidden, "role is protected")
+		case errors.Is(err, ErrRankProtected):
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "role rank is protected")
 		case errors.Is(err, store.ErrConflict):
-			return api.NewError(codeReferenced, http.StatusConflict, "role is still referenced")
+			return api.NewError(api.CodeRoleInUse, http.StatusConflict, "role is still referenced")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -213,22 +208,15 @@ func DeleteRoleHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// ListBindingsHandler handles GET /api/v0/rbac/bindings. The route must be
-// mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid pagination: limit must be 1-100 and offset non-negative
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
+// ListBindingsHandler handles GET /api/v1/rbac/bindings. The route must be
+// mounted behind AuthN and Require(role.manage).
 func ListBindingsHandler(svc *Service) echo.HandlerFunc {
-	const codeInvalidPagination = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		limit, offset, err := bindingPagination(c)
 		if err != nil {
-			return api.NewError(codeInvalidPagination, http.StatusBadRequest, "invalid limit or offset")
+			return api.InvalidField("limit", "invalid limit or offset")
 		}
-		bindings, err := svc.ListBindings(c.Request().Context(), principal.UserID, limit, offset)
+		bindings, total, err := svc.ListBindings(c.Request().Context(), principal.UserID, limit, offset)
 		if err != nil {
 			return err
 		}
@@ -236,31 +224,13 @@ func ListBindingsHandler(svc *Service) echo.HandlerFunc {
 		for i := range bindings {
 			response = append(response, newBindingResponse(&bindings[i]))
 		}
-		return api.OK(c, http.StatusOK, response)
+		return api.OK(c, http.StatusOK, api.NewPage(response, limit, offset, total))
 	})
 }
 
-// CreateBindingHandler handles POST /api/v0/rbac/bindings. The route must be
+// CreateBindingHandler handles POST /api/v1/rbac/bindings. The route must be
 // mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid scope: scope and scope ID do not match
-//   - 2 owner protected: owner can only change through owner transfer
-//   - 3 target not found: user, role or scope resource is absent
-//   - 4 rank protected: actor cannot manage the target user or requested role
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func CreateBindingHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidScope = 1
-		codeOwner        = 2
-		codeNotFound     = 3
-		codeRank         = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -270,13 +240,25 @@ func CreateBindingHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
+		userID, err := parsePositiveID(req.UserID)
+		if err != nil {
+			return api.InvalidField("user_id", "must be a positive integer string")
+		}
+		var scopeID *int64
+		if req.Scope.ID != nil {
+			id, err := parsePositiveID(*req.Scope.ID)
+			if err != nil {
+				return api.InvalidField("scope.id", "must be a positive integer string")
+			}
+			scopeID = &id
+		}
 		input := BindingInput{
-			UserID:    req.UserID,
+			UserID:    userID,
 			RoleKey:   req.RoleKey,
 			ScopeType: req.Scope.Type,
-			ScopeID:   req.Scope.ID,
+			ScopeID:   scopeID,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/rbac/bindings", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/rbac/bindings", nil, nil, input)
 		if err != nil {
 			return err
 		}
@@ -293,13 +275,13 @@ func CreateBindingHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrInvalidScope):
-			return api.NewError(codeInvalidScope, http.StatusBadRequest, "invalid binding scope")
+			return api.InvalidField("scope", "invalid binding scope")
 		case errors.Is(err, store.ErrOwnerBindingProtected):
-			return api.NewError(codeOwner, http.StatusBadRequest, "owner binding is protected")
+			return api.NewError(api.CodeLastOwnerProtected, http.StatusForbidden, "owner binding is protected")
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "binding target not found")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "binding target not found")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeRank, http.StatusForbidden, "binding rank is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "binding rank is protected")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -314,25 +296,9 @@ func CreateBindingHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// DeleteBindingHandler handles DELETE /api/v0/rbac/bindings/:id. The route
+// DeleteBindingHandler handles DELETE /api/v1/rbac/bindings/:id. The route
 // must be mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid binding ID
-//   - 2 binding not found
-//   - 3 owner protected: owner can only change through owner transfer
-//   - 4 rank protected: actor cannot manage the binding target
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func DeleteBindingHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidID = 1
-		codeNotFound  = 2
-		codeOwner     = 3
-		codeRank      = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -340,9 +306,9 @@ func DeleteBindingHandler(svc *Service) echo.HandlerFunc {
 		}
 		bindingID, err := parsePositiveID(c.Param("id"))
 		if err != nil {
-			return api.NewError(codeInvalidID, http.StatusBadRequest, "invalid binding id")
+			return api.InvalidField("id", "invalid binding id")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/rbac/bindings/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(bindingID, 10)}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/rbac/bindings/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(bindingID, 10)}}, nil, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -359,11 +325,11 @@ func DeleteBindingHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "binding not found")
+			return api.NewError(api.CodeBindingNotFound, http.StatusNotFound, "binding not found")
 		case errors.Is(err, store.ErrOwnerBindingProtected):
-			return api.NewError(codeOwner, http.StatusBadRequest, "owner binding is protected")
+			return api.NewError(api.CodeLastOwnerProtected, http.StatusForbidden, "owner binding is protected")
 		case errors.Is(err, ErrRankProtected):
-			return api.NewError(codeRank, http.StatusForbidden, "binding rank is protected")
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "binding rank is protected")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -374,27 +340,9 @@ func DeleteBindingHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// TransferOwnerHandler handles POST /api/v0/owner/transfer. The route must be
+// TransferOwnerHandler handles POST /api/v1/owner/transfer. The route must be
 // mounted behind AuthN; the service verifies the caller is the current owner.
-//
-// Errors:
-//   - 1 current owner required: actor is not the current owner
-//   - 2 invalid transfer target: target is self or banned
-//   - 3 target user not found
-//   - 4 owner invariant: installation state is inconsistent
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func TransferOwnerHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeCurrentOwner = 1
-		codeTarget       = 2
-		codeNotFound     = 3
-		codeInvariant    = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -404,7 +352,11 @@ func TransferOwnerHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/owner/transfer", nil, nil, req)
+		targetUserID, err := parsePositiveID(req.TargetUserID)
+		if err != nil {
+			return api.InvalidField("target_user_id", "must be a positive integer string")
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/owner/transfer", nil, nil, req)
 		if err != nil {
 			return err
 		}
@@ -415,59 +367,48 @@ func TransferOwnerHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		state, err := svc.TransferOwner(ctx, principal.UserID, req.TargetUserID)
+		state, err := svc.TransferOwner(ctx, principal.UserID, targetUserID)
 		if state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
 		switch {
 		case errors.Is(err, store.ErrOwnerTransferForbidden):
-			return api.NewError(codeCurrentOwner, http.StatusForbidden, "current owner required")
+			return api.NewError(api.CodeForbidden, http.StatusForbidden, "current owner required")
 		case errors.Is(err, store.ErrOwnerTransferTarget):
-			return api.NewError(codeTarget, http.StatusBadRequest, "invalid owner transfer target")
+			return api.InvalidField("target_user_id", "invalid owner transfer target")
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "target user not found")
+			return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "target user not found")
 		case errors.Is(err, store.ErrInstallationInvariant):
-			return api.NewError(codeInvariant, http.StatusConflict, "owner invariant violated")
+			return api.NewError(api.CodeLastOwnerProtected, http.StatusConflict, "owner invariant violated")
 		case err != nil:
 			return err
 		}
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, ownerTransferResponse{
-			PreviousOwnerID: principal.UserID,
-			NewOwnerID:      req.TargetUserID,
+			PreviousOwnerID: strconv.FormatInt(principal.UserID, 10),
+			NewOwnerID:      strconv.FormatInt(targetUserID, 10),
 		})
 	})
 }
 
-// GetConfigHandler handles GET /api/v0/rbac/config. The route must be mounted
+// GetConfigHandler handles GET /api/v1/rbac/config. The route must be mounted
 // behind AuthN and Require(role.manage).
-//
-// Errors:
-//   - 1 invalid scope: scope_type and scope_id do not match
-//   - 2 scope not found
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func GetConfigHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidScope = 1
-		codeNotFound     = 2
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		scope, err := configScopeFromQuery(c)
 		if err != nil {
-			return api.NewError(codeInvalidScope, http.StatusBadRequest, "invalid permission config scope")
+			return api.InvalidField("scope_type", "invalid permission config scope")
 		}
 		config, etag, err := svc.GetConfig(c.Request().Context(), principal.UserID, scope)
 		switch {
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "permission config scope not found")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "permission config scope not found")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
-		response, err := newPermissionConfigResponse(config)
+		response, err := newPermissionConfigResponse(config, etag)
 		if err != nil {
 			return err
 		}
@@ -476,31 +417,15 @@ func GetConfigHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// UpdateConfigHandler handles PUT /api/v0/rbac/config. The route must be
+// UpdateConfigHandler handles PUT /api/v1/rbac/config. The route must be
 // mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid scope: scope and scope ID do not match
-//   - 2 precondition failed: If-Match does not match effective config
-//   - 3 permission protected: request grants a permission the actor lacks
-//   - 4 scope not found
-//   - 5 invalid config: roles or permissions violate config constraints
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation or If-Match failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func UpdateConfigHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidScope = 1
-		codePrecondition = 2
-		codeProtected    = 3
-		codeNotFound     = 4
-		codeInvalid      = 5
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
@@ -510,14 +435,10 @@ func UpdateConfigHandler(svc *Service) echo.HandlerFunc {
 		}
 		scope, err := configScopeFromRequest(req.Scope)
 		if err != nil {
-			return api.NewError(codeInvalidScope, http.StatusBadRequest, "invalid permission config scope")
-		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
+			return api.InvalidField("scope", "invalid permission config scope")
 		}
 		input := ConfigInput{Scope: scope, Config: req.Config}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPut, "/api/v0/rbac/config", nil, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPut, "/api/v1/rbac/config", nil, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
 		if err != nil {
 			return err
 		}
@@ -534,19 +455,21 @@ func UpdateConfigHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
-		case errors.Is(err, ErrRankProtected), errors.Is(err, ErrManagementLost):
-			return api.NewError(codeProtected, http.StatusForbidden, "permission grant is protected")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
+		case errors.Is(err, ErrRankProtected):
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "permission grant is protected")
+		case errors.Is(err, ErrManagementLost):
+			return api.NewError(api.CodeForbidden, http.StatusForbidden, "cannot remove own management permission")
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "permission config scope not found")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "permission config scope not found")
 		case errors.Is(err, store.ErrInvalidPermissionConfig):
-			return api.NewError(codeInvalid, http.StatusBadRequest, "invalid permission config")
+			return api.InvalidField("config", "invalid permission config")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
-		response, err := newPermissionConfigResponse(config)
+		response, err := newPermissionConfigResponse(config, etag)
 		if err != nil {
 			return err
 		}
@@ -556,29 +479,15 @@ func UpdateConfigHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// ResetConfigHandler handles POST /api/v0/rbac/config/reset. The route must
+// ResetConfigHandler handles POST /api/v1/rbac/config/reset. The route must
 // be mounted behind AuthN; Service rechecks role.manage in its sequenced transaction.
-//
-// Errors:
-//   - 1 invalid scope: scope and scope ID do not match
-//   - 2 precondition failed: If-Match does not match effective config
-//   - 3 permission protected: reset would grant a permission the actor lacks
-//   - 4 scope not found
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation or If-Match failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: missing role.manage permission
-//   - 1009 internal: unexpected server error
 func ResetConfigHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeInvalidScope = 1
-		codePrecondition = 2
-		codeProtected    = 3
-		codeNotFound     = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
@@ -588,13 +497,9 @@ func ResetConfigHandler(svc *Service) echo.HandlerFunc {
 		}
 		scope, err := configScopeFromRequest(req.Scope)
 		if err != nil {
-			return api.NewError(codeInvalidScope, http.StatusBadRequest, "invalid permission config scope")
+			return api.InvalidField("scope", "invalid permission config scope")
 		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/rbac/config/reset", nil, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, scope)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/rbac/config/reset", nil, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, scope)
 		if err != nil {
 			return err
 		}
@@ -611,17 +516,19 @@ func ResetConfigHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
-		case errors.Is(err, ErrRankProtected), errors.Is(err, ErrManagementLost):
-			return api.NewError(codeProtected, http.StatusForbidden, "permission grant is protected")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
+		case errors.Is(err, ErrRankProtected):
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "permission grant is protected")
+		case errors.Is(err, ErrManagementLost):
+			return api.NewError(api.CodeForbidden, http.StatusForbidden, "cannot remove own management permission")
 		case errors.Is(err, store.ErrNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "permission config scope not found")
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "permission config scope not found")
 		case errors.Is(err, ErrRoleManageRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
-		response, err := newPermissionConfigResponse(config)
+		response, err := newPermissionConfigResponse(config, etag)
 		if err != nil {
 			return err
 		}
@@ -649,7 +556,7 @@ func bindingPagination(c *echo.Context) (limit, offset int64, err error) {
 	return limit, offset, nil
 }
 
-// parsePositiveID parses a positive snowflake ID from a path parameter.
+// parsePositiveID parses a positive snowflake ID from a string.
 func parsePositiveID(raw string) (int64, error) {
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || id <= 0 {
@@ -658,12 +565,15 @@ func parsePositiveID(raw string) (int64, error) {
 	return id, nil
 }
 
-// exactIfMatch returns one exact If-Match field value. Missing or repeated
-// fields are request validation errors rather than resource conflicts.
+// exactIfMatch returns one exact If-Match strong ETag. Absence returns 428
+// request.precondition_required; malformed or repeated headers return 400.
 func exactIfMatch(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("If-Match")
+	if len(values) == 0 {
+		return "", api.NewError(api.CodePreconditionRequired, http.StatusPreconditionRequired, "If-Match header is required")
+	}
 	if len(values) != 1 || !realtime.StrongETagValid(values[0]) {
-		return "", api.InvalidField("header.If-Match", "must contain exactly one strong ETag")
+		return "", api.InvalidField("If-Match", "must contain exactly one strong ETag")
 	}
 	return values[0], nil
 }
@@ -673,7 +583,7 @@ func exactIfMatch(c *echo.Context) (string, error) {
 func idempotencyKey(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("Idempotency-Key")
 	if len(values) != 1 || !realtime.IdempotencyKeyValid(values[0]) {
-		return "", api.InvalidField("header.Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
+		return "", api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
 	}
 	return values[0], nil
 }
@@ -687,7 +597,7 @@ func prepareHTTPMutation(c *echo.Context, svc *Service, key string, identity rea
 	}
 	ctx, replay, found, err := svc.PrepareHTTPMutation(c.Request().Context(), command)
 	if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		return nil, false, api.NewError(9, http.StatusConflict, "idempotency key reused with different request")
+		return nil, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
 	}
 	if err != nil {
 		return nil, false, err
@@ -707,11 +617,7 @@ func setStateHeaders(c *echo.Context, state StateCommand) {
 func configScopeFromQuery(c *echo.Context) (store.ConfigScope, error) {
 	scope := configScopeRequest{Type: c.QueryParam("scope_type")}
 	if raw := c.QueryParam("scope_id"); raw != "" {
-		id, err := parsePositiveID(raw)
-		if err != nil {
-			return store.ConfigScope{}, err
-		}
-		scope.ID = &id
+		scope.ID = &raw
 	}
 	return configScopeFromRequest(scope)
 }
@@ -721,8 +627,12 @@ func configScopeFromRequest(scope configScopeRequest) (store.ConfigScope, error)
 	if scope.Type == "server" && scope.ID == nil {
 		return store.ConfigScope{Type: scope.Type}, nil
 	}
-	if (scope.Type == "group" || scope.Type == "channel") && scope.ID != nil && *scope.ID > 0 {
-		return store.ConfigScope{Type: scope.Type, ID: scope.ID}, nil
+	if (scope.Type == "group" || scope.Type == "channel") && scope.ID != nil {
+		id, err := parsePositiveID(*scope.ID)
+		if err != nil {
+			return store.ConfigScope{}, err
+		}
+		return store.ConfigScope{Type: scope.Type, ID: &id}, nil
 	}
 	return store.ConfigScope{}, errors.New("invalid config scope")
 }

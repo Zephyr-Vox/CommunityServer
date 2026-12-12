@@ -33,7 +33,7 @@ func TestBanRevokesSessionsAndInvalidatesPreBanTokensAfterUnban(t *testing.T) {
 	}
 
 	// Pre-ban refresh token must no longer work after Unban.
-	if _, err := e.svc.Refresh(ctx, loginRes.RefreshToken); !errors.Is(err, auth.ErrInvalidRefresh) {
+	if _, err := e.svc.Refresh(ctx, loginRes.RefreshToken, "refresh-key-ban-0001"); !errors.Is(err, auth.ErrInvalidRefresh) {
 		t.Fatalf("pre-ban Refresh after Unban = %v, want ErrInvalidRefresh", err)
 	}
 
@@ -59,7 +59,7 @@ func TestLogoutWithStaleRotatedTokenDoesNotDisconnectLiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rotated, err := e.svc.Refresh(ctx, first.RefreshToken)
+	rotated, err := e.svc.Refresh(ctx, first.RefreshToken, "refresh-key-rot-0001")
 	if err != nil {
 		t.Fatal(err)
 	}

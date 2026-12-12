@@ -22,6 +22,7 @@ type muteResponse struct {
 	Reason    string        `json:"reason"`
 	CreatedAt int64         `json:"created_at"`
 	Version   string        `json:"version"`
+	ETag      string        `json:"etag"`
 }
 
 // pageResponse is one stable moderation list page.
@@ -41,6 +42,7 @@ type muteInvalidation struct {
 
 // muteResponseFromState converts immutable state into the management DTO.
 func muteResponseFromState(mute realtime.Mute) muteResponse {
+	etag, _ := realtime.NumericEntityETag("mute", mute.ID, mute.Version)
 	return muteResponse{
 		ID:        strconv.FormatInt(mute.ID, 10),
 		Scope:     scopeResponseFromRealtime(mute.Scope),
@@ -50,6 +52,7 @@ func muteResponseFromState(mute realtime.Mute) muteResponse {
 		Reason:    mute.Reason,
 		CreatedAt: mute.CreatedAt,
 		Version:   strconv.FormatInt(mute.Version, 10),
+		ETag:      etag,
 	}
 }
 

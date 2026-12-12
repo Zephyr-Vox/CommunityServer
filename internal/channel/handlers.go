@@ -15,19 +15,13 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// ListGroupsHandler handles GET /api/v0/groups. The route must be mounted
+// ListGroupsHandler handles GET /api/v1/groups. The route must be mounted
 // behind AuthN.
-//
-// Errors:
-//   - 1000 invalid request parameters: limit or offset is malformed or out of range
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: authenticated user is no longer eligible to read state
-//   - 1009 internal: immutable state read failed
 func ListGroupsHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		limit, offset, err := pagination(c)
 		if err != nil {
-			return api.InvalidField("query.pagination", "limit must be 1-100 and offset must be non-negative")
+			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
 		}
 		response, err := svc.ListGroups(principal.UserID, limit, offset)
 		if errors.Is(err, ErrPermissionRequired) {
@@ -40,21 +34,9 @@ func ListGroupsHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateGroupHandler handles POST /api/v0/groups. The route must be mounted
+// CreateGroupHandler handles POST /api/v1/groups. The route must be mounted
 // behind AuthN; server-scoped group.create is rechecked by Service at dequeue.
-//
-// Errors:
-//   - 4 resource limit reached: the server already has 256 groups
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.create is not currently granted at server scope
-//   - 1009 internal: persistent command or publication failed
 func CreateGroupHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeResourceLimit = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -69,7 +51,7 @@ func CreateGroupHandler(svc *Service) echo.HandlerFunc {
 			Position:   *req.Position,
 			Visibility: req.Visibility,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/groups", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/groups", nil, nil, input)
 		if err != nil {
 			return err
 		}
@@ -86,37 +68,30 @@ func CreateGroupHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrResourceLimit):
-			return api.NewError(codeResourceLimit, http.StatusConflict, "group resource limit reached")
+			return api.NewError(api.CodeGroupLimitReached, http.StatusConflict, "group resource limit reached")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", group.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, group)
 	})
 }
 
-// GetGroupHandler handles GET /api/v0/groups/:id. The route must be mounted
+// GetGroupHandler handles GET /api/v1/groups/:id. The route must be mounted
 // behind AuthN.
-//
-// Errors:
-//   - 1 group not found: the group is absent or inaccessible to the actor
-//   - 1000 invalid request parameters: id is not a positive decimal snowflake ID
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: authenticated user is no longer eligible to read state
-//   - 1009 internal: immutable state read failed
 func GetGroupHandler(svc *Service) echo.HandlerFunc {
-	const codeNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		group, etag, err := svc.GetGroup(principal.UserID, groupID)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -127,24 +102,10 @@ func GetGroupHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// UpdateGroupHandler handles PATCH /api/v0/groups/:id. The route must be
+// UpdateGroupHandler handles PATCH /api/v1/groups/:id. The route must be
 // mounted behind AuthN; Service reauthorizes group.manage at the exact group
 // scope at sequencer dequeue.
-//
-// Errors:
-//   - 1 group not found: the group is absent or inaccessible to the actor
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, If-Match, or patch fields are invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.manage is not currently granted at group scope
-//   - 1009 internal: persistent command or publication failed
 func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -152,25 +113,25 @@ func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
 		}
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
 		}
 		var req updateGroupRequest
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
 		if req.Name == nil && req.Position == nil && req.Visibility == nil {
-			return api.InvalidField("body", "at least one mutable field is required")
+			return api.InvalidField("name", "at least one mutable field is required")
 		}
 		input := UpdateGroupInput{
 			Name:       req.Name,
 			Position:   req.Position,
 			Visibility: req.Visibility,
 		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v0/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
 		if err != nil {
 			return err
 		}
@@ -187,38 +148,24 @@ func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", group.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, group)
 	})
 }
 
-// DeleteGroupHandler handles DELETE /api/v0/groups/:id. The route must be
+// DeleteGroupHandler handles DELETE /api/v1/groups/:id. The route must be
 // mounted behind AuthN; Service reauthorizes group.manage at the exact group
 // scope at sequencer dequeue.
-//
-// Errors:
-//   - 1 group not found: the group is absent or inaccessible to the actor
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 3 group not empty: a channel still belongs to the group
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id or If-Match is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.manage is not currently granted at group scope
-//   - 1009 internal: persistent command or publication failed
 func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-		codeNonEmpty     = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -226,13 +173,13 @@ func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 		}
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -249,11 +196,11 @@ func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrGroupNotEmpty):
-			return api.NewError(codeNonEmpty, http.StatusConflict, "group is not empty")
+			return api.NewError(api.CodeGroupNotEmpty, http.StatusConflict, "group is not empty")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -264,30 +211,22 @@ func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// ListChannelsHandler handles GET /api/v0/channels. The route must be mounted
+// ListChannelsHandler handles GET /api/v1/channels. The route must be mounted
 // behind AuthN.
-//
-// Errors:
-//   - 1 parent group not found: supplied group_id is absent or not visible to the actor
-//   - 1000 invalid request parameters: group_id, limit, or offset is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: authenticated user is no longer eligible to read state
-//   - 1009 internal: immutable state read failed
 func ListChannelsHandler(svc *Service) echo.HandlerFunc {
-	const codeParentNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		limit, offset, err := pagination(c)
 		if err != nil {
-			return api.InvalidField("query.pagination", "limit must be 1-100 and offset must be non-negative")
+			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
 		}
 		groupID, err := optionalID(c.QueryParam("group_id"))
 		if err != nil {
-			return api.InvalidField("query.group_id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("group_id", "must be a positive decimal snowflake ID")
 		}
 		response, err := svc.ListChannels(principal.UserID, groupID, limit, offset)
 		switch {
 		case errors.Is(err, ErrParentNotFound):
-			return api.NewError(codeParentNotFound, http.StatusNotFound, "parent group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "parent group not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -297,26 +236,10 @@ func ListChannelsHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateChannelHandler handles POST /api/v0/channels. The route must be
+// CreateChannelHandler handles POST /api/v1/channels. The route must be
 // mounted behind AuthN; Service rechecks channel.create or
 // channel.create_temporary at server or parent-group scope at dequeue.
-//
-// Errors:
-//   - 1 parent group not found: the requested parent is absent or not visible
-//   - 3 invalid target state: a temporary channel must use voice mode
-//   - 4 resource limit reached: a channel or temporary-channel cap was reached
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: field validation failed
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: scoped create permission is not currently granted
-//   - 1009 internal: persistent command or publication failed
 func CreateChannelHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeParentNotFound = 1
-		codeInvalidState   = 3
-		codeResourceLimit  = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -340,7 +263,7 @@ func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 			Position:   *req.Position,
 			Pinned:     *req.Pinned,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/channels", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/channels", nil, nil, input)
 		if err != nil {
 			return err
 		}
@@ -357,41 +280,34 @@ func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrParentNotFound):
-			return api.NewError(codeParentNotFound, http.StatusNotFound, "parent group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "parent group not found")
 		case errors.Is(err, ErrTemporaryMode):
-			return api.NewError(codeInvalidState, http.StatusConflict, "temporary channels must use voice mode")
+			return api.InvalidField("mode", "temporary channels must use voice mode")
 		case errors.Is(err, ErrResourceLimit):
-			return api.NewError(codeResourceLimit, http.StatusConflict, "channel resource limit reached")
+			return api.NewError(api.CodeChannelLimitReached, http.StatusConflict, "channel resource limit reached")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", channel.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, channel)
 	})
 }
 
-// GetChannelHandler handles GET /api/v0/channels/:id. The route must be
+// GetChannelHandler handles GET /api/v1/channels/:id. The route must be
 // mounted behind AuthN.
-//
-// Errors:
-//   - 1 channel not found: the channel is absent or inaccessible to the actor
-//   - 1000 invalid request parameters: id is not a positive decimal snowflake ID
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: authenticated user is no longer eligible to read state
-//   - 1009 internal: immutable state read failed
 func GetChannelHandler(svc *Service) echo.HandlerFunc {
-	const codeNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		channel, etag, err := svc.GetChannel(principal.UserID, channelID)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel not found")
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -402,26 +318,10 @@ func GetChannelHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// UpdateChannelHandler handles PATCH /api/v0/channels/:id. The route must be
+// UpdateChannelHandler handles PATCH /api/v1/channels/:id. The route must be
 // mounted behind AuthN; Service reauthorizes channel.manage at the exact
 // channel scope and validates any destination group at sequencer dequeue.
-//
-// Errors:
-//   - 1 channel or destination group not found: target is absent or inaccessible
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 3 invalid channel state: capacity would fall below active membership
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, If-Match, or patch fields are invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: required scoped authority is not currently granted
-//   - 1009 internal: persistent command or publication failed
 func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-		codeInvalidState = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -429,17 +329,21 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 		}
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
 		}
 		var req updateChannelRequest
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
 		if req.Mode != nil || req.Temporary != nil || req.CreatedBy != nil {
-			return api.InvalidField("body", "mode, temporary, and created_by are immutable")
+			return api.InvalidField("mode", "mode, temporary, and created_by are immutable")
 		}
 		if !req.GroupID.Set && req.Name == nil && req.Visibility == nil && req.Capacity == nil && req.Position == nil && req.Pinned == nil {
-			return api.InvalidField("body", "at least one mutable field is required")
+			return api.InvalidField("name", "at least one mutable field is required")
 		}
 		groupID, err := optionalIDValue(req.GroupID.Value)
 		if err != nil {
@@ -454,11 +358,7 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 			Position:   req.Position,
 			Pinned:     req.Pinned,
 		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v0/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
 		if err != nil {
 			return err
 		}
@@ -474,41 +374,29 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
 		switch {
-		case errors.Is(err, ErrTargetNotFound), errors.Is(err, ErrParentNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel or destination group not found")
+		case errors.Is(err, ErrTargetNotFound):
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
+		case errors.Is(err, ErrParentNotFound):
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "destination group not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrInvalidChannelState):
-			return api.NewError(codeInvalidState, http.StatusConflict, "invalid channel state")
+			return api.NewError(api.CodeChannelFull, http.StatusConflict, "capacity cannot be reduced below active membership")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
+		c.Response().Header().Set("ETag", channel.ETag)
 		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, channel)
 	})
 }
 
-// DeleteChannelHandler handles DELETE /api/v0/channels/:id. The route must be
+// DeleteChannelHandler handles DELETE /api/v1/channels/:id. The route must be
 // mounted behind AuthN; Service reauthorizes channel.manage at the exact
 // channel scope at sequencer dequeue.
-//
-// Errors:
-//   - 1 channel not found: the channel is absent or inaccessible to the actor
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 3 channel active: active voice authority cannot be orphaned by deletion
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id or If-Match is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: channel.manage is not currently granted at channel scope
-//   - 1009 internal: persistent command or publication failed
 func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-		codeActive       = 3
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -516,13 +404,13 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 		}
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -539,11 +427,11 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel not found")
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrChannelActive):
-			return api.NewError(codeActive, http.StatusConflict, "channel has active voice authority")
+			return api.NewError(api.CodeVoiceControlUnavailable, http.StatusConflict, "channel has active voice authority")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -554,31 +442,23 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// ListGroupAccessHandler handles GET /api/v0/groups/:id/access. The route must
+// ListGroupAccessHandler handles GET /api/v1/groups/:id/access. The route must
 // be mounted behind AuthN; Service checks visibility and group.manage at the
 // exact group scope.
-//
-// Errors:
-//   - 1 group not found: the group is absent or inaccessible to the actor
-//   - 1000 invalid request parameters: id, limit, or offset is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.manage is not currently granted at group scope
-//   - 1009 internal: immutable state read failed
 func ListGroupAccessHandler(svc *Service) echo.HandlerFunc {
-	const codeNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		limit, offset, err := pagination(c)
 		if err != nil {
-			return api.InvalidField("query.pagination", "limit must be 1-100 and offset must be non-negative")
+			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
 		}
 		response, etag, err := svc.ListGroupAccess(c.Request().Context(), principal.UserID, groupID, limit, offset)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -589,26 +469,10 @@ func ListGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// AddGroupAccessHandler handles POST /api/v0/groups/:id/access. The route must
+// AddGroupAccessHandler handles POST /api/v1/groups/:id/access. The route must
 // be mounted behind AuthN; Service reauthorizes group.manage and compares the
 // exact group ETag inside its sequenced transaction.
-//
-// Errors:
-//   - 1 group or access principal not found: a referenced resource is absent or inaccessible
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 4 resource limit reached: the group already has 1024 ACL entries
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, If-Match, or principal shape is invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.manage is not currently granted at group scope
-//   - 1009 internal: persistent command or publication failed
 func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound      = 1
-		codePrecondition  = 2
-		codeResourceLimit = 4
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -616,7 +480,11 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
 		}
 		var req accessRequest
 		if err := api.Bind(c, &req); err != nil {
@@ -625,15 +493,14 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		if req.GrantParent {
 			return api.InvalidField("grant_parent", "is only valid for channel access")
 		}
+		if req.ParentETag != "" {
+			return api.InvalidField("parent_etag", "is only valid for channel access")
+		}
 		accessPrincipal, err := accessPrincipalFromRequest(req)
 		if err != nil {
-			return api.InvalidField("body.principal", "must contain exactly one valid principal matching principal_type")
+			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
 		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/groups/:id/access", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, accessPrincipal)
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/groups/:id/access", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, accessPrincipal)
 		if err != nil {
 			return err
 		}
@@ -649,16 +516,18 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 			return commandhttp.ReplayDurable(c, *result.State.Replay)
 		}
 		switch {
-		case errors.Is(err, ErrTargetNotFound), errors.Is(err, ErrAccessPrincipalNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group or access principal not found")
+		case errors.Is(err, ErrTargetNotFound):
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
+		case errors.Is(err, ErrAccessPrincipalNotFound):
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "access principal not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrResourceLimit):
-			return api.NewError(codeResourceLimit, http.StatusConflict, "group access resource limit reached")
+			return api.NewError(api.CodeGroupLimitReached, http.StatusConflict, "group access resource limit reached")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case errors.Is(err, ErrInvalidAccessPrincipal):
-			return api.InvalidField("body.principal", "must contain exactly one valid principal matching principal_type")
+			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
 		case err != nil:
 			return err
 		}
@@ -671,23 +540,10 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// DeleteGroupAccessHandler handles DELETE /api/v0/groups/:id/access/:access_id.
+// DeleteGroupAccessHandler handles DELETE /api/v1/groups/:id/access/:access_id.
 // The route must be mounted behind AuthN; Service reauthorizes group.manage and
 // compares the exact group ETag inside its sequenced transaction.
-//
-// Errors:
-//   - 1 group or access entry not found: a referenced resource is absent or inaccessible
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, access_id, or If-Match is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: group.manage is not currently granted at group scope
-//   - 1009 internal: persistent command or publication failed
 func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -695,17 +551,17 @@ func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		accessID, err := pathID(c.Param("access_id"))
 		if err != nil {
-			return api.InvalidField("path.access_id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("access_id", "must be a positive decimal snowflake ID")
 		}
 		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/groups/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/groups/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -722,9 +578,9 @@ func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "group or access entry not found")
+			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group or access entry not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -735,31 +591,23 @@ func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// ListChannelAccessHandler handles GET /api/v0/channels/:id/access. The route
+// ListChannelAccessHandler handles GET /api/v1/channels/:id/access. The route
 // must be mounted behind AuthN; Service checks visibility and channel.manage at
 // the exact channel scope.
-//
-// Errors:
-//   - 1 channel not found: the channel is absent or inaccessible to the actor
-//   - 1000 invalid request parameters: id, limit, or offset is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: channel.manage is not currently granted at channel scope
-//   - 1009 internal: immutable state read failed
 func ListChannelAccessHandler(svc *Service) echo.HandlerFunc {
-	const codeNotFound = 1
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		limit, offset, err := pagination(c)
 		if err != nil {
-			return api.InvalidField("query.pagination", "limit must be 1-100 and offset must be non-negative")
+			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
 		}
 		response, etag, err := svc.ListChannelAccess(c.Request().Context(), principal.UserID, channelID, limit, offset)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel not found")
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -770,28 +618,11 @@ func ListChannelAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// AddChannelAccessHandler handles POST /api/v0/channels/:id/access. The route
+// AddChannelAccessHandler handles POST /api/v1/channels/:id/access. The route
 // must be mounted behind AuthN; Service reauthorizes channel.invite, compares
-// the channel ETag, and atomically grants a requested parent ACL entry.
-//
-// Errors:
-//   - 1 channel or access principal not found: a referenced resource is absent or inaccessible
-//   - 2 precondition failed: If-Match or X-Zephyr-Parent-If-Match does not exactly match
-//   - 4 resource limit reached: a group or channel already has 1024 ACL entries
-//   - 5 private parent access required: the principal lacks an ACL entry for the private parent
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, If-Match, parent If-Match, or principal shape is invalid
-//   - 1001 malformed request: body could not be parsed
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: channel.invite or required parent group.manage is not currently granted
-//   - 1009 internal: persistent command or publication failed
+// the channel ETag, and when grant_parent is true compares parent_etag from the
+// JSON body and returns the updated parent_etag in the JSON response.
 func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound      = 1
-		codePrecondition  = 2
-		codeResourceLimit = 4
-		codeParentAccess  = 5
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -799,7 +630,11 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		expectedETag, err := exactIfMatch(c)
+		if err != nil {
+			return err
 		}
 		var req accessRequest
 		if err := api.Bind(c, &req); err != nil {
@@ -807,24 +642,31 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		accessPrincipal, err := accessPrincipalFromRequest(req)
 		if err != nil {
-			return api.InvalidField("body.principal", "must contain exactly one valid principal matching principal_type")
-		}
-		expectedETag, err := exactIfMatch(c)
-		if err != nil {
-			return err
+			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
 		}
 		expectedParentETag := ""
 		if req.GrantParent {
-			expectedParentETag, err = exactParentIfMatch(c)
-			if err != nil {
-				return err
+			if req.ParentETag == "" {
+				return api.NewError(api.CodePreconditionRequired, http.StatusPreconditionRequired, "parent_etag is required when grant_parent is true")
 			}
+			if !realtime.StrongETagValid(req.ParentETag) {
+				return api.InvalidField("parent_etag", "must contain exactly one strong ETag")
+			}
+			expectedParentETag = req.ParentETag
 		}
 		input := ChannelAccessInput{
 			Principal:   accessPrincipal,
 			GrantParent: req.GrantParent,
+			ParentETag:  expectedParentETag,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v0/channels/:id/access", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}, {Name: "X-Zephyr-Parent-If-Match", Value: expectedParentETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v1/channels/:id/access",
+			[]realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}},
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -840,18 +682,20 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 			return commandhttp.ReplayDurable(c, *result.State.Replay)
 		}
 		switch {
-		case errors.Is(err, ErrTargetNotFound), errors.Is(err, ErrAccessPrincipalNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel or access principal not found")
+		case errors.Is(err, ErrTargetNotFound):
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
+		case errors.Is(err, ErrAccessPrincipalNotFound):
+			return api.NewError(api.CodeNotFound, http.StatusNotFound, "access principal not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrResourceLimit):
-			return api.NewError(codeResourceLimit, http.StatusConflict, "channel access resource limit reached")
+			return api.NewError(api.CodeChannelLimitReached, http.StatusConflict, "channel access resource limit reached")
 		case errors.Is(err, ErrParentAccessRequired):
-			return api.NewError(codeParentAccess, http.StatusConflict, "private parent access required")
+			return api.NewError(api.CodeChannelPrivateParentRequired, http.StatusConflict, "private parent access required")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case errors.Is(err, ErrInvalidAccessPrincipal):
-			return api.InvalidField("body.principal", "must contain exactly one valid principal matching principal_type")
+			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
 		case err != nil:
 			return err
 		}
@@ -860,27 +704,14 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		if result.Created {
 			status = http.StatusCreated
 		}
-		return commandhttp.OK(c, status, snapshotAccessResponse(result.Entry))
+		return commandhttp.OK(c, status, snapshotChannelAccessResponse(result.Entry, result.ParentETag))
 	})
 }
 
-// DeleteChannelAccessHandler handles DELETE /api/v0/channels/:id/access/:access_id.
+// DeleteChannelAccessHandler handles DELETE /api/v1/channels/:id/access/:access_id.
 // The route must be mounted behind AuthN; Service reauthorizes channel.invite
 // and compares the exact channel ETag inside its sequenced transaction.
-//
-// Errors:
-//   - 1 channel or access entry not found: a referenced resource is absent or inaccessible
-//   - 2 precondition failed: If-Match does not exactly match
-//   - 9 idempotency mismatch: the retry key belongs to another request
-//   - 1000 invalid request parameters: id, access_id, or If-Match is invalid
-//   - 1002 unauthorized: missing or invalid access token
-//   - 1003 forbidden: channel.invite is not currently granted at channel scope
-//   - 1009 internal: persistent command or publication failed
 func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
-	const (
-		codeNotFound     = 1
-		codePrecondition = 2
-	)
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -888,17 +719,17 @@ func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
-			return api.InvalidField("path.id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
 		accessID, err := pathID(c.Param("access_id"))
 		if err != nil {
-			return api.InvalidField("path.access_id", "must be a positive decimal snowflake ID")
+			return api.InvalidField("access_id", "must be a positive decimal snowflake ID")
 		}
 		expectedETag, err := exactIfMatch(c)
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v0/channels/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/channels/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -915,9 +746,9 @@ func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		}
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
-			return api.NewError(codeNotFound, http.StatusNotFound, "channel or access entry not found")
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel or access entry not found")
 		case errors.Is(err, ErrPreconditionFailed):
-			return api.NewError(codePrecondition, http.StatusPreconditionFailed, "precondition failed")
+			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
@@ -946,8 +777,7 @@ func pagination(c *echo.Context) (limit, offset int64, err error) {
 	return limit, offset, nil
 }
 
-// optionalID parses an optional query snowflake. An empty parameter denotes no
-// filter; non-empty values must fit the positive signed 63-bit ID contract.
+// optionalID parses an optional query snowflake.
 func optionalID(raw string) (*int64, error) {
 	if raw == "" {
 		return nil, nil
@@ -959,8 +789,7 @@ func optionalID(raw string) (*int64, error) {
 	return &id, nil
 }
 
-// optionalIDValue parses an optional JSON snowflake pointer without making
-// JSON null and an omitted field observably different for this create request.
+// optionalIDValue parses an optional JSON snowflake pointer.
 func optionalIDValue(raw *string) (*int64, error) {
 	if raw == nil {
 		return nil, nil
@@ -980,23 +809,15 @@ func pathID(raw string) (int64, error) {
 	return *id, nil
 }
 
-// exactIfMatch returns one exact If-Match field value. Missing or repeated
-// fields are request validation errors rather than resource conflicts.
+// exactIfMatch returns one exact If-Match strong ETag. Missing returns 428
+// request.precondition_required; malformed or repeated headers return 400.
 func exactIfMatch(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("If-Match")
-	if len(values) != 1 || !realtime.StrongETagValid(values[0]) {
-		return "", api.InvalidField("header.If-Match", "must contain exactly one strong ETag")
+	if len(values) == 0 {
+		return "", api.NewError(api.CodePreconditionRequired, http.StatusPreconditionRequired, "If-Match header is required")
 	}
-	return values[0], nil
-}
-
-// exactParentIfMatch returns one exact parent group precondition supplied for a
-// channel grant_parent mutation. Missing or repeated fields are request
-// validation errors rather than resource conflicts.
-func exactParentIfMatch(c *echo.Context) (string, error) {
-	values := c.Request().Header.Values("X-Zephyr-Parent-If-Match")
 	if len(values) != 1 || !realtime.StrongETagValid(values[0]) {
-		return "", api.InvalidField("header.X-Zephyr-Parent-If-Match", "must contain exactly one strong ETag")
+		return "", api.InvalidField("If-Match", "must contain exactly one strong ETag")
 	}
 	return values[0], nil
 }
@@ -1025,29 +846,23 @@ func accessPrincipalFromRequest(req accessRequest) (AccessPrincipalInput, error)
 }
 
 // setStateHeaders exposes the exact post-publication checkpoint for a
-// successful mutation. Focused service tests may omit the cursor signer, but
-// assembled HTTP routes always install it during server startup.
+// successful mutation.
 func setStateHeaders(c *echo.Context, state StateCommand) {
 	commandhttp.SetStateCommandHeaders(c, state.CommandID, state.Checkpoint, state.Cursor)
 }
 
-// setAccessMutationHeaders exposes the post-command parent entity ETag along
-// with normal state headers. ETag always names the nested resource; the custom
-// parent header is present only for a channel grant_parent command.
+// setAccessMutationHeaders exposes the post-command resource ETag along with
+// normal state headers.
 func setAccessMutationHeaders(c *echo.Context, result AccessMutation) {
 	c.Response().Header().Set("ETag", result.ETag)
-	if result.ParentETag != "" {
-		c.Response().Header().Set("X-Zephyr-Parent-ETag", result.ParentETag)
-	}
 	setStateHeaders(c, result.State)
 }
 
-// idempotencyKey validates the one required retry key field for Step 6 HTTP
-// mutations. Repeated fields are rejected instead of silently choosing one.
+// idempotencyKey validates the one required retry key field for HTTP mutations.
 func idempotencyKey(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("Idempotency-Key")
 	if len(values) != 1 || !realtime.IdempotencyKeyValid(values[0]) {
-		return "", api.InvalidField("header.Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
+		return "", api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
 	}
 	return values[0], nil
 }
@@ -1061,7 +876,7 @@ func prepareHTTPMutation(c *echo.Context, svc *Service, key string, identity rea
 	}
 	ctx, replay, found, err := svc.PrepareHTTPMutation(c.Request().Context(), command)
 	if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		return nil, false, api.NewError(9, http.StatusConflict, "idempotency key reused with different request")
+		return nil, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
 	}
 	if err != nil {
 		return nil, false, err
