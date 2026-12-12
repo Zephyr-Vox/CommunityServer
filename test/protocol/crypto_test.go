@@ -81,7 +81,7 @@ func TestEncryptedPacketRejectsTampering(t *testing.T) {
 	}
 	id := [16]byte{5}
 	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
-	packet, err := protocol.EncodePacket(id, 9, true, key, protocol.ChannelHeader{ChannelType: 1}, payload)
+	packet, err := protocol.EncodeC2SMediaPacket(id, 9, true, key, 1, 0, 0, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestEncryptedPacketRejectsTampering(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			p := append([]byte(nil), packet...)
 			tt.edit(p)
-			if _, _, _, _, ok := protocol.DecodePacket(p, true, key); ok {
+			if _, _, _, ok := protocol.DecodeC2SPacket(p, true, key); ok {
 				t.Fatal("tampered packet accepted")
 			}
 		})
@@ -115,18 +115,18 @@ func TestEncryptedPacketRejectsWrongKeyAndSequence(t *testing.T) {
 	if _, err := rand.Read(other); err != nil {
 		t.Fatal(err)
 	}
-	packet, err := protocol.EncodePacket([16]byte{5}, 9, true, key, protocol.ChannelHeader{ChannelType: 1}, []byte("audio"))
+	packet, err := protocol.EncodeC2SMediaPacket([16]byte{5}, 9, true, key, 1, 0, 0, []byte("audio"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, ok := protocol.DecodePacket(packet, true, other); ok {
+	if _, _, _, ok := protocol.DecodeC2SPacket(packet, true, other); ok {
 		t.Fatal("wrong key accepted")
 	}
-	// DecodePacket derives the nonce from the authenticated sequence field,
+	// DecodeC2SPacket derives the nonce from the authenticated sequence field,
 	// so changing the header sequence makes authentication fail.
 	badSeq := append([]byte(nil), packet...)
 	badSeq[protocol.HeaderSize-1] ^= 1
-	if _, _, _, _, ok := protocol.DecodePacket(badSeq, true, key); ok {
+	if _, _, _, ok := protocol.DecodeC2SPacket(badSeq, true, key); ok {
 		t.Fatal("wrong sequence accepted")
 	}
 }
@@ -167,18 +167,21 @@ func TestEncryptedMaxPayloadRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := [16]byte{1}
-	packet, err := protocol.EncodePacket(id, 1, true, key, protocol.ChannelHeader{ChannelType: 1}, payload)
+	packet, err := protocol.EncodeS2CMediaPacket(id, 1, true, key, 1, 0, 0, 42, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(packet) != protocol.MaxPacketSize {
 		t.Fatalf("packet len = %d, want %d", len(packet), protocol.MaxPacketSize)
 	}
-	gotID, seq, ch, gotPayload, ok := protocol.DecodePacket(packet, true, key)
-	if !ok || gotID != id || seq != 1 || ch.ChannelType != 1 || !bytes.Equal(gotPayload, payload) {
+	gotID, seq, frame, ok := protocol.DecodeS2CPacket(packet, true, key)
+	if !ok || gotID != id || seq != 1 || frame.Control || frame.StreamType != 1 || frame.SpeakerID != 42 || !bytes.Equal(frame.Payload, payload) {
 		t.Fatal("max payload round trip mismatch")
 	}
-	if _, err := protocol.EncodePacket(id, 2, true, key, protocol.ChannelHeader{ChannelType: 1}, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
+	if _, err := protocol.EncodeS2CMediaPacket(id, 2, true, key, 1, 0, 0, 42, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
 		t.Fatalf("oversize err = %v, want ErrPayloadTooLarge", err)
+	}
+	if _, err := protocol.EncodeC2SMediaPacket(id, 2, true, key, 1, 0, 0, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
+		t.Fatalf("c2s oversize err = %v, want ErrPayloadTooLarge", err)
 	}
 }

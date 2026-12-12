@@ -35,8 +35,11 @@ const (
 	// same unvalidated candidate address while waiting for PATH_RESPONSE.
 	pathChallengeCooldown = 200 * time.Millisecond
 	// pathRTTProbeInterval bounds how often a validated session emits a
-	// heartbeat-triggered PATH_CHALLENGE to refresh voice.stats RTT telemetry.
-	pathRTTProbeInterval = 5 * time.Second
+	// periodic PATH_CHALLENGE to refresh voice.stats RTT telemetry.
+	pathRTTProbeInterval = 10 * time.Second
+	// pathPendingTimeout clears an unanswered PATH_CHALLENGE so a single lost
+	// probe cannot freeze periodic RTT measurement permanently.
+	pathPendingTimeout = 10 * time.Second
 )
 
 var (
@@ -986,22 +989,27 @@ type pathChallengePlan struct {
 
 // acceptPacket atomically validates liveness, replay and authenticated rate
 // budget before advancing the replay window or driving return-routability path
-// validation. Newly observed or migrated UDP addresses never receive unbounded
-// media fanout until they echo the random PathTokenSize challenge nonce in a
-// PATH_RESPONSE frame; total outbound bytes to an unvalidated candidate are
-// bounded by pathAmplificationFactor (3x) of bytes received from that address.
-func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, datagramBytes int, isPathResponse, isHeartbeat bool, responsePayload []byte) (receiveDecision, *pathChallengePlan, time.Duration, bool) {
+// validation.
+//
+// Returns:
+//   - decision: accepted / replay / rate-limited / inactive
+//   - challenge: non-nil when an s2c PATH_CHALLENGE should be sent
+//   - pongRemote: non-nil when an immediate s2c PONG should echo a validated-path PING
+//   - confirmedRemote: non-nil when an immediate s2c PATH_CONFIRMED should ack PATH_RESPONSE
+//   - rtt: measured path validation RTT when validated is true
+//   - validated: true when PATH_RESPONSE matched pendingToken and promoted s.remote
+func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, datagramBytes int, controlOp ControlOp, controlPayload []byte) (decision receiveDecision, challenge *pathChallengePlan, pongRemote *net.UDPAddr, confirmedRemote *net.UDPAddr, rtt time.Duration, validated bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.active {
-		return receiveDroppedInactive, nil, 0, false
+		return receiveDroppedInactive, nil, nil, nil, 0, false
 	}
 	if !s.rxReplay.WouldAccept(seq) {
-		return receiveDroppedReplay, nil, 0, false
+		return receiveDroppedReplay, nil, nil, nil, 0, false
 	}
 	if !s.rxBudget.TakeAt(now) {
-		return receiveDroppedRateLimit, nil, 0, false
+		return receiveDroppedRateLimit, nil, nil, nil, 0, false
 	}
 	accepted, advanced := s.rxReplay.Accept(seq)
 	if !accepted {
@@ -1010,31 +1018,58 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 	s.touchLocked(now.UnixMilli())
 
 	if remote == nil {
-		return receiveAccepted, nil, 0, false
+		return receiveAccepted, nil, nil, nil, 0, false
 	}
 
-	if isPathResponse {
-		if s.pendingHasToken && s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) && len(responsePayload) == PathTokenSize && subtle.ConstantTimeCompare(responsePayload, s.pendingToken[:]) == 1 {
-			rtt := now.Sub(s.pendingSentAt)
-			if rtt < 0 {
-				rtt = 0
+	if controlOp == ControlOpBye {
+		if s.remote != nil && sameUDPAddr(s.remote, remote) {
+			s.remote = nil
+		}
+		if s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) {
+			s.pendingRemote = nil
+			s.pendingHasToken = false
+			s.pendingRxBytes = 0
+			s.pendingTxBytes = 0
+			s.pendingLastProbeAt = time.Time{}
+		}
+		return receiveAccepted, nil, nil, nil, 0, false
+	}
+
+	if controlOp == ControlOpPathResponse {
+		if s.pendingHasToken && s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) && len(controlPayload) == PathTokenSize && subtle.ConstantTimeCompare(controlPayload, s.pendingToken[:]) == 1 {
+			measured := now.Sub(s.pendingSentAt)
+			if measured < 0 {
+				measured = 0
 			}
-			s.remote = cloneUDPAddr(remote)
+			confirmed := cloneUDPAddr(remote)
+			s.remote = confirmed
 			s.pendingRemote = nil
 			s.pendingHasToken = false
 			s.pendingRxBytes = 0
 			s.pendingTxBytes = 0
 			s.pendingLastProbeAt = time.Time{}
 			s.lastRTTProbeAt = now
-			return receiveAccepted, nil, rtt, true
+			return receiveAccepted, nil, nil, cloneUDPAddr(confirmed), measured, true
 		}
-		return receiveAccepted, nil, 0, false
+		return receiveAccepted, nil, nil, nil, 0, false
 	}
 
-	// Already validated path: keep media flowing uninterrupted and optionally
-	// piggyback a periodic RTT probe on heartbeats.
+	// Already validated path: reply PONG immediately to PING, expire any stuck
+	// pending probe after pathPendingTimeout, and trigger periodic RTT probes
+	// on any valid packet (speaking or silent).
 	if s.remote != nil && sameUDPAddr(s.remote, remote) {
-		if isHeartbeat && !s.pendingHasToken && (s.lastRTTProbeAt.IsZero() || now.Sub(s.lastRTTProbeAt) >= pathRTTProbeInterval) {
+		if s.pendingHasToken && now.Sub(s.pendingSentAt) >= pathPendingTimeout {
+			s.pendingHasToken = false
+			s.pendingRemote = nil
+			s.pendingRxBytes = 0
+			s.pendingTxBytes = 0
+			s.pendingLastProbeAt = time.Time{}
+		}
+		var pong *net.UDPAddr
+		if controlOp == ControlOpPing {
+			pong = cloneUDPAddr(s.remote)
+		}
+		if !s.pendingHasToken && (s.lastRTTProbeAt.IsZero() || now.Sub(s.lastRTTProbeAt) >= pathRTTProbeInterval) {
 			var token [PathTokenSize]byte
 			if _, err := rand.Read(token[:]); err == nil {
 				s.pendingRemote = cloneUDPAddr(s.remote)
@@ -1043,29 +1078,29 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 				s.pendingSentAt = now
 				s.pendingLastProbeAt = now
 				s.pendingRxBytes = int64(datagramBytes)
-				s.pendingTxBytes = int64(MinPacketSize(s.encrypted) + PathTokenSize)
+				s.pendingTxBytes = int64(MinControlPacketSize(s.encrypted) + PathTokenSize)
 				s.lastRTTProbeAt = now
 				return receiveAccepted, &pathChallengePlan{
 					remote:    cloneUDPAddr(s.remote),
 					token:     token,
 					encrypted: s.encrypted,
 					s2cAEAD:   s.s2cAEAD,
-				}, 0, false
+				}, pong, nil, 0, false
 			}
 		}
-		return receiveAccepted, nil, 0, false
+		return receiveAccepted, nil, pong, nil, 0, false
 	}
 
 	// Migration only follows high-water advancement once a path is validated so
 	// late in-window packets from an old NAT mapping never trigger rollback.
 	if s.remote != nil && !advanced {
-		return receiveAccepted, nil, 0, false
+		return receiveAccepted, nil, nil, nil, 0, false
 	}
 
 	if s.pendingRemote == nil || !sameUDPAddr(s.pendingRemote, remote) {
 		var token [PathTokenSize]byte
 		if _, err := rand.Read(token[:]); err != nil {
-			return receiveAccepted, nil, 0, false
+			return receiveAccepted, nil, nil, nil, 0, false
 		}
 		s.pendingRemote = cloneUDPAddr(remote)
 		s.pendingToken = token
@@ -1078,7 +1113,7 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 		s.pendingRxBytes += int64(datagramBytes)
 	}
 
-	challengeSize := int64(MinPacketSize(s.encrypted) + PathTokenSize)
+	challengeSize := int64(MinControlPacketSize(s.encrypted) + PathTokenSize)
 	if (s.pendingLastProbeAt.IsZero() || now.Sub(s.pendingLastProbeAt) >= pathChallengeCooldown) && s.pendingTxBytes+challengeSize <= s.pendingRxBytes*pathAmplificationFactor {
 		s.pendingTxBytes += challengeSize
 		s.pendingLastProbeAt = now
@@ -1088,9 +1123,9 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 			token:     s.pendingToken,
 			encrypted: s.encrypted,
 			s2cAEAD:   s.s2cAEAD,
-		}, 0, false
+		}, nil, nil, 0, false
 	}
-	return receiveAccepted, nil, 0, false
+	return receiveAccepted, nil, nil, nil, 0, false
 }
 
 // reserveControlSendSeq allocates the next s2c sequence for a control frame

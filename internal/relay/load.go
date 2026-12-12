@@ -19,14 +19,14 @@ const (
 // HardLimits are immutable protocol caps. LoadController may lower its soft
 // output but never raises it above these values.
 type HardLimits struct {
-	GlobalPacketsPerSec  int `json:"global_packets_per_sec"`
-	SessionPacketsPerSec int `json:"session_packets_per_sec"`
+	GlobalPacketsPerSec  int `json:"global_pps"`
+	SessionPacketsPerSec int `json:"session_pps"`
 }
 
 // SoftLimits are the current elastic limits and telemetry cadence.
 type SoftLimits struct {
-	GlobalPacketsPerSec  int           `json:"global_packets_per_sec"`
-	SessionPacketsPerSec int           `json:"session_packets_per_sec"`
+	GlobalPacketsPerSec  int           `json:"global_pps"`
+	SessionPacketsPerSec int           `json:"session_pps"`
 	VoiceStatsInterval   time.Duration `json:"-"`
 }
 

@@ -69,10 +69,10 @@ func TestTokenBucketBackwardClockStepDoesNotFreeze(t *testing.T) {
 // reject 0-byte payloads at the UDP boundary rather than passing them to Relay.
 func TestUDPInboundMediaRejectsEmptyPayload(t *testing.T) {
 	e := newUDPEnv(t, true)
-	e.sendC2S(1, protocol.ChannelHeader{ChannelType: testMicChannelType}, nil)
+	e.sendMedia(1, testMicChannelType, 0, nil)
 	e.expectNoFrame(100 * time.Millisecond)
 
-	e.sendC2S(2, protocol.ChannelHeader{ChannelType: testMicChannelType}, []byte("ok"))
+	e.sendMedia(2, testMicChannelType, 1, []byte("ok"))
 	frame := e.waitFrame(time.Second)
 	if frame.TransportSeq != 2 || string(frame.Payload) != "ok" {
 		t.Fatalf("valid frame after empty media = %+v", frame)

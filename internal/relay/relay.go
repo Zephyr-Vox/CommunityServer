@@ -46,8 +46,12 @@ type Source struct {
 }
 
 // Valid reports whether Source has the identity fields required by the relay.
+// During the detached grace window ControlConnectionID and ConnectionGeneration
+// are zero while VoiceAuthorityGeneration continues to guard the session.
 func (s Source) Valid() bool {
-	return s.UserID > 0 && s.SessionID != [16]byte{} && s.ChannelID > 0 && s.ControlConnectionID != [16]byte{} && s.ConnectionGeneration > 0 && s.VoiceAuthorityGeneration > 0
+	attached := s.ControlConnectionID != [16]byte{} && s.ConnectionGeneration > 0
+	detached := s.ControlConnectionID == [16]byte{} && s.ConnectionGeneration == 0
+	return s.UserID > 0 && s.SessionID != [16]byte{} && s.ChannelID > 0 && s.VoiceAuthorityGeneration > 0 && (attached || detached)
 }
 
 // Recipient is one current UDP session eligible for a channel fanout.

@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"crypto/cipher"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -10,16 +11,10 @@ import (
 	"time"
 )
 
-// InboundFrame is one validated c2s audio frame handed to the relay callback.
+// InboundFrame is one validated c2s media frame handed to the relay callback.
 // Payload aliases the read-loop buffer (or the decrypted buffer): it is only
 // valid for the duration of the callback, and an asynchronous consumer must
 // copy it first.
-//
-// ChannelSeq is the source's per-channel uint16 modular counter. Relays pass
-// it through unchanged instead of renumbering, so receivers can keep their
-// own jitter buffer / loss statistics per (speaker_id, channel_type). Loss
-// statistics are only meaningful within a 32768-packet window and callers
-// must compare values modulo 2^16.
 type InboundFrame struct {
 	UserID       int64
 	SessionID    [16]byte
@@ -29,10 +24,8 @@ type InboundFrame struct {
 	Payload      []byte
 }
 
-// FrameHandler receives validated c2s audio frames. It runs on the UDP read
-// goroutine, outside every lock, and must return promptly: UDP backpressure
-// is packet loss, so a slow callback simply lets the kernel socket buffer
-// drop datagrams.
+// FrameHandler receives validated c2s media frames. It runs on the UDP read
+// goroutine, outside every lock, and must return promptly.
 type FrameHandler func(frame InboundFrame)
 
 // StatsKind classifies one transport observability sample.
@@ -57,11 +50,12 @@ const (
 	StatsRevocationError
 	StatsPathChallengeSent
 	StatsPathValidated
+	StatsPongSent
+	StatsPathConfirmedSent
+	StatsByeReceived
 )
 
-// StatsSample is one transport observability sample. The handler runs on the
-// UDP read loop for received packets and must be non-blocking and allocation
-// free if possible; metrics layers aggregate these samples.
+// StatsSample is one transport observability sample.
 type StatsSample struct {
 	Kind         StatsKind
 	SessionID    [16]byte
@@ -82,12 +76,11 @@ var (
 	// ErrUDPServerClosed reports that a startup-only handler was changed after
 	// the UDP server entered its terminal closed state.
 	ErrUDPServerClosed = errors.New("protocol: udp server closed")
+	// ErrEmptyPayload reports a caller attempting to transmit an empty media frame.
+	ErrEmptyPayload = errors.New("protocol: media payload must not be empty")
 )
 
-// UDPServer owns the datagram read loop, s2c Send path and best-effort
-// revocation notifications. It never logs: every packet-level failure is
-// silent by design (garbage datagrams must not be able to flood the log), and
-// lifecycle errors are returned to the server boundary.
+// UDPServer owns the datagram read loop, s2c Send path and control responses.
 type UDPServer struct {
 	manager      *Manager
 	registry     *ChannelTypeRegistry
@@ -115,11 +108,7 @@ func WithStatsHandler(handler StatsHandler) UDPOption {
 	}
 }
 
-// SetFrameHandler installs the validated-media callback before Start. The
-// callback is read under a short handler lock and invoked outside protocol
-// locks; changing it after Start is rejected so startup wiring is immutable.
-// It returns ErrUDPServerStarted after Start and ErrUDPServerClosed after
-// Close.
+// SetFrameHandler installs the validated-media callback before Start.
 func (s *UDPServer) SetFrameHandler(handler FrameHandler) error {
 	if s == nil {
 		return errors.New("protocol: nil udp server")
@@ -138,9 +127,7 @@ func (s *UDPServer) SetFrameHandler(handler FrameHandler) error {
 	return nil
 }
 
-// SetStatsHandler installs the non-blocking transport observability callback
-// before Start. It shares the same startup barrier as SetFrameHandler and
-// returns ErrUDPServerStarted or ErrUDPServerClosed when that barrier is gone.
+// SetStatsHandler installs the non-blocking transport observability callback before Start.
 func (s *UDPServer) SetStatsHandler(handler StatsHandler) error {
 	if s == nil {
 		return errors.New("protocol: nil udp server")
@@ -160,19 +147,14 @@ func (s *UDPServer) SetStatsHandler(handler StatsHandler) error {
 }
 
 // WithReceiveGate installs a test synchronization callback immediately after
-// session lookup and before any session state is read. It must be configured
-// before Start and return promptly outside tests; production callers should
-// leave it unset.
+// session lookup and before any session state is read.
 func WithReceiveGate(gate func()) UDPOption {
 	return func(s *UDPServer) {
 		s.receiveGate = gate
 	}
 }
 
-// NewUDPServer returns a UDP server bound to manager and registry. ingress
-// limits are enforced before header parsing and AEAD work. onFrame may be nil,
-// in which case validated frames are still counted as delivered and their
-// callback payload is discarded.
+// NewUDPServer returns a UDP server bound to manager and registry.
 func NewUDPServer(manager *Manager, registry *ChannelTypeRegistry, onFrame FrameHandler, limits IngressLimits, opts ...UDPOption) (*UDPServer, error) {
 	if manager == nil || registry == nil {
 		return nil, errors.New("protocol: nil manager or registry")
@@ -193,15 +175,7 @@ func NewUDPServer(manager *Manager, registry *ChannelTypeRegistry, onFrame Frame
 	return s, nil
 }
 
-// Start registers pc synchronously and starts the datagram read loop on a new
-// goroutine. The returned channel receives the final serve result and is never
-// closed; it is buffered so a caller that only uses Close can ignore it.
-// Blocking callers can simply read the returned channel.
-//
-// Registration happens before Start returns, so a subsequent Close can always
-// find and close pc. A UDPServer accepts exactly one Start call: this removes
-// both the "Close raced with an unregistered goroutine" and stale-restart
-// failure modes by construction.
+// Start registers pc synchronously and starts the datagram read loop.
 func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 	if pc == nil {
 		return nil, errors.New("protocol: nil packet conn")
@@ -222,8 +196,6 @@ func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 		_ = pc.Close()
 		return nil, errors.New("protocol: udp server already started")
 	}
-	// Seal before publishing the serving state: callers that observe Start's
-	// successful return can no longer race a late channel registration.
 	s.registry.Seal()
 	s.started = true
 	s.conn = pc
@@ -240,8 +212,6 @@ func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 // serve owns the registered read loop and its defer cleanup.
 func (s *UDPServer) serve(pc net.PacketConn) error {
 	defer func() {
-		// Start transfers ownership of pc to the server. The read loop therefore
-		// closes it on every exit path, including an unexpected ReadFrom error.
 		_ = pc.Close()
 		s.connMu.Lock()
 		if s.conn == pc {
@@ -251,10 +221,6 @@ func (s *UDPServer) serve(pc net.PacketConn) error {
 		s.wg.Done()
 	}()
 
-	// Read into MaxPacketSize+1 so a datagram longer than the limit is
-	// detectable: UDP ReadFrom truncates silently, and with a 1200-byte
-	// buffer an oversized datagram would otherwise look exactly 1200 bytes
-	// long. parseOuterHeader rejects the oversized copy.
 	buf := make([]byte, MaxPacketSize+1)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
@@ -268,9 +234,7 @@ func (s *UDPServer) serve(pc net.PacketConn) error {
 	}
 }
 
-// Close idempotently closes the served PacketConn and waits for the read
-// goroutine to exit. It is safe to call before Start and repeatedly. Close is
-// terminal: a closed UDPServer must not be restarted; construct a new one.
+// Close idempotently closes the served PacketConn and waits for the read loop.
 func (s *UDPServer) Close() error {
 	s.connMu.Lock()
 	s.closed = true
@@ -301,19 +265,13 @@ func (s *UDPServer) reportStats(sample StatsSample) {
 	}
 }
 
-// HandleRevocation adapts the UDPServer to RevocationHandler. The callback is
-// invoked by the Manager after the session has already been removed from the
-// table, which is exactly why this path never goes through public Send.
+// HandleRevocation adapts the UDPServer to RevocationHandler.
 func (s *UDPServer) HandleRevocation(reason RevocationReason, snap RevokedSessionSnapshot) {
 	_ = s.sendRevoked(reason, snap)
 }
 
-// Send encrypts and writes one s2c audio frame for the target session. The
-// caller (the future relay) supplies the speaker's snowflake user id and the
-// source channel_seq verbatim; the server never renumbers channel sequences.
-//
-// The public API refuses channel_type 0: heartbeat / revocation frames have
-// their own private sendRevoked path and must never be sent as audio.
+// Send encrypts and writes one s2c media frame (12B inner media header) for the
+// target session. Empty payloads and control channel_type 0 are refused.
 func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channelSeq uint16, payload []byte) error {
 	fail := func(err error) error {
 		s.reportStats(StatsSample{
@@ -325,7 +283,7 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 		return err
 	}
 
-	if channelType == HeartbeatChannelType {
+	if channelType == ControlChannelType {
 		return fail(ErrChannelTypeReserved)
 	}
 	if speakerID <= 0 {
@@ -333,6 +291,9 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 	}
 	if !s.registry.Registered(channelType) {
 		return fail(ErrChannelNotRegistered)
+	}
+	if len(payload) == 0 {
+		return fail(ErrEmptyPayload)
 	}
 
 	sess, ok := s.manager.getSession(id)
@@ -364,11 +325,14 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 		return failWithUser(ErrPayloadTooLarge)
 	}
 
-	packet, err := buildPacket(id, seq, encrypted, aead, ChannelHeader{
-		ChannelType: channelType,
-		ChannelSeq:  channelSeq,
-		SpeakerID:   speakerID,
-	}, payload)
+	body := make([]byte, S2CMediaHeaderSize+len(payload))
+	body[0] = channelType
+	binary.BigEndian.PutUint16(body[1:3], channelSeq)
+	body[3] = 0
+	binary.BigEndian.PutUint64(body[4:12], uint64(speakerID))
+	copy(body[S2CMediaHeaderSize:], payload)
+
+	packet, err := buildBodyPacket(id, seq, encrypted, aead, body)
 	if err != nil {
 		sess.sendMu.Unlock()
 		return failWithUser(err)
@@ -393,11 +357,10 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 	return nil
 }
 
-// sendPathChallenge transmits one type-0 PATH_CHALLENGE control datagram to a
-// candidate or validated peer address outside Session.mu while serializing s2c
-// sequence writes through sendMu.
-func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
-	if sess == nil || plan == nil || plan.remote == nil {
+// sendControlFrame writes one s2c type-0 control frame to remote outside
+// Session.mu while serializing s2c sequence writes through sendMu.
+func (s *UDPServer) sendControlFrame(sess *Session, remote *net.UDPAddr, op ControlOp, payload []byte, successKind StatsKind) {
+	if sess == nil || remote == nil {
 		return
 	}
 	sess.sendMu.Lock()
@@ -406,10 +369,12 @@ func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
 		sess.sendMu.Unlock()
 		return
 	}
-	packet, err := buildPacket(sess.ID, seq, encrypted, aead, ChannelHeader{
-		ChannelType: HeartbeatChannelType,
-		Flags:       PathChallengeFlag,
-	}, plan.token[:])
+	body := make([]byte, ControlHeaderSize+len(payload))
+	body[0] = ControlChannelType
+	body[1] = byte(op)
+	copy(body[ControlHeaderSize:], payload)
+
+	packet, err := buildBodyPacket(sess.ID, seq, encrypted, aead, body)
 	if err != nil {
 		sess.sendMu.Unlock()
 		return
@@ -419,11 +384,11 @@ func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
 		sess.sendMu.Unlock()
 		return
 	}
-	_, writeErr := pc.WriteTo(packet, plan.remote)
+	_, writeErr := pc.WriteTo(packet, remote)
 	sess.sendMu.Unlock()
-	if writeErr == nil {
+	if writeErr == nil && successKind != 0 {
 		s.reportStats(StatsSample{
-			Kind:      StatsPathChallengeSent,
+			Kind:      successKind,
 			SessionID: sess.ID,
 			UserID:    sess.UserID,
 			Bytes:     len(packet),
@@ -431,10 +396,16 @@ func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
 	}
 }
 
-// sendRevoked sends one best-effort type 0 revocation notification using the
-// deleted session's snapshot. There is no retry and no logging on failure:
-// UDP may drop it anyway, and clients treat it only as UX, never as a
-// security decision.
+// sendPathChallenge transmits one s2c 0x03 PATH_CHALLENGE control datagram.
+func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
+	if plan == nil {
+		return
+	}
+	s.sendControlFrame(sess, plan.remote, ControlOpPathChallenge, plan.token[:], StatsPathChallengeSent)
+}
+
+// sendRevoked sends one best-effort 0x05 REVOCATION control datagram using the
+// deleted session's snapshot.
 func (s *UDPServer) sendRevoked(reason RevocationReason, snap RevokedSessionSnapshot) error {
 	fail := func(err error) error {
 		s.reportStats(StatsSample{
@@ -450,7 +421,8 @@ func (s *UDPServer) sendRevoked(reason RevocationReason, snap RevokedSessionSnap
 	if snap.SendSeq == 0 {
 		return fail(ErrSequenceExhausted)
 	}
-	packet, err := buildPacket(snap.ID, snap.SendSeq, snap.Encrypted, snap.S2CAEAD, ChannelHeader{}, []byte{byte(reason)})
+	body := []byte{ControlChannelType, byte(ControlOpRevocation), byte(reason)}
+	packet, err := buildBodyPacket(snap.ID, snap.SendSeq, snap.Encrypted, snap.S2CAEAD, body)
 	if err != nil {
 		return fail(err)
 	}
@@ -470,10 +442,7 @@ func (s *UDPServer) sendRevoked(reason RevocationReason, snap RevokedSessionSnap
 	return nil
 }
 
-// StartPurge starts the 30s background sweep and returns a stop function.
-// Purge is the only full table scan; the datagram hot path never calls it.
-// The stop function blocks until the sweep goroutine has exited, so shutdown
-// can deterministically wait for it.
+// StartPurge starts the background expiry sweep and returns a stop function.
 func (s *UDPServer) StartPurge(interval time.Duration) (stop func()) {
 	if interval <= 0 {
 		interval = PurgeInterval
@@ -496,9 +465,7 @@ func (s *UDPServer) StartPurge(interval time.Duration) (stop func()) {
 	}
 }
 
-// RunPurge drives the periodic expiry sweep until ctx is canceled. The caller
-// owns the goroutine, so process supervisors can track purge liveness and wait
-// for it alongside the UDP read loop during shutdown.
+// RunPurge drives the periodic expiry sweep until ctx is canceled.
 func (s *UDPServer) RunPurge(ctx context.Context, interval time.Duration) error {
 	if s == nil || ctx == nil {
 		return errors.New("protocol: invalid purge runtime")
@@ -512,9 +479,7 @@ func (s *UDPServer) RunPurge(ctx context.Context, interval time.Duration) error 
 	return nil
 }
 
-// PurgeLoop consumes ticks until stop is closed. It is exported so tests can
-// inject a chan time.Time and drive expiry deterministically without a real
-// ticker.
+// PurgeLoop consumes ticks until stop is closed.
 func (s *UDPServer) PurgeLoop(interval time.Duration, ticks <-chan time.Time, stop <-chan struct{}) {
 	for {
 		select {
@@ -534,15 +499,7 @@ func (s *UDPServer) packetConn() net.PacketConn {
 	return s.conn
 }
 
-// handleDatagram implements the ordered read pipeline:
-//
-//	UDP address -> global/source ingress -> outer header/sequence -> session
-//	lookup -> AEAD authentication (when enabled) -> plaintext/channel parsing
-//	-> channel semantics -> replay precheck + authenticated session budget +
-//	touch/remote learning -> callback (audio) or consume (heartbeat).
-//
-// Encryption, parsing, WriteTo and callbacks all happen outside locks; the
-// session mutex is only used for short snapshots and state updates.
+// handleDatagram implements the ordered ZVX1 v1 read pipeline.
 func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 	s.reportStats(StatsSample{Bytes: len(p), Kind: StatsPacketReceived})
 
@@ -589,9 +546,7 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 	}
 
 	encrypted, aead := sess.cryptoSnapshot()
-	var ch ChannelHeader
-	var payload []byte
-
+	var body []byte
 	if encrypted {
 		if aead == nil || len(p) < MinPacketSize(true) {
 			s.reportStats(StatsSample{
@@ -612,16 +567,7 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 			})
 			return
 		}
-		if ch, ok = parseChannelHeader(plaintext[:ChannelHeaderSize]); !ok {
-			s.reportStats(StatsSample{
-				Kind:      StatsDroppedChannel,
-				SessionID: sessionID,
-				UserID:    sess.UserID,
-				Bytes:     len(p),
-			})
-			return
-		}
-		payload = plaintext[ChannelHeaderSize:]
+		body = plaintext
 	} else {
 		if len(p) < MinPacketSize(false) {
 			s.reportStats(StatsSample{
@@ -632,66 +578,95 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 			})
 			return
 		}
-		body := p[HeaderSize:]
-		if ch, ok = parseChannelHeader(body[:ChannelHeaderSize]); !ok {
-			s.reportStats(StatsSample{
-				Kind:      StatsDroppedChannel,
-				SessionID: sessionID,
-				UserID:    sess.UserID,
-				Bytes:     len(p),
-			})
-			return
-		}
-		payload = body[ChannelHeaderSize:]
+		body = p[HeaderSize:]
 	}
 
-	if !s.validInboundChannel(ch, payload, encrypted) {
+	frame, ok := parseC2SBody(body)
+	if !ok || !s.validInboundFrame(frame, encrypted) {
+		chType := uint8(0)
+		if !frame.Control {
+			chType = frame.StreamType
+		}
 		s.reportStats(StatsSample{
 			Kind:        StatsDroppedChannel,
 			SessionID:   sessionID,
 			UserID:      sess.UserID,
-			ChannelType: ch.ChannelType,
+			ChannelType: chType,
 			Bytes:       len(p),
 		})
 		return
 	}
 
-	isPathResponse := ch.ChannelType == HeartbeatChannelType && ch.Flags == PathResponseFlag
-	isHeartbeat := ch.ChannelType == HeartbeatChannelType && ch.Flags == 0
-	decision, challenge, rtt, validated := sess.acceptPacket(seq, now, udpAddr, len(p), isPathResponse, isHeartbeat, payload)
+	var controlOp ControlOp
+	var controlPayload []byte
+	if frame.Control {
+		controlOp = frame.ControlOp
+		controlPayload = frame.Payload
+	}
+	decision, challenge, pongRemote, confirmedRemote, rtt, validated := sess.acceptPacket(seq, now, udpAddr, len(p), controlOp, controlPayload)
 	switch decision {
 	case receiveDroppedReplay:
 		s.reportStats(StatsSample{
 			Kind:        StatsDroppedReplay,
 			SessionID:   sessionID,
 			UserID:      sess.UserID,
-			ChannelType: ch.ChannelType,
+			ChannelType: frame.StreamType,
 			Bytes:       len(p),
 		})
 		return
 	case receiveDroppedRateLimit:
-		s.reportStats(StatsSample{Kind: StatsDroppedSessionRateLimit, SessionID: sessionID, UserID: sess.UserID, ChannelType: ch.ChannelType, Bytes: len(p)})
+		s.reportStats(StatsSample{
+			Kind:        StatsDroppedSessionRateLimit,
+			SessionID:   sessionID,
+			UserID:      sess.UserID,
+			ChannelType: frame.StreamType,
+			Bytes:       len(p),
+		})
 		return
 	case receiveDroppedInactive:
-		// A concurrent teardown won after getSession but before acceptPacket.
-		// The removal already owns lifecycle observability, so this packet stays
-		// silent rather than producing a second drop classification.
 		return
+	}
+
+	if pongRemote != nil {
+		s.sendControlFrame(sess, pongRemote, ControlOpPong, frame.Payload, StatsPongSent)
+	}
+	if confirmedRemote != nil {
+		s.sendControlFrame(sess, confirmedRemote, ControlOpPathConfirmed, nil, StatsPathConfirmedSent)
 	}
 	if challenge != nil {
 		s.sendPathChallenge(sess, challenge)
 	}
-	if isPathResponse {
-		if validated {
+
+	if frame.Control {
+		switch frame.ControlOp {
+		case ControlOpPathResponse:
+			if validated {
+				s.reportStats(StatsSample{
+					Kind:         StatsPathValidated,
+					SessionID:    sessionID,
+					UserID:       sess.UserID,
+					Bytes:        len(p),
+					TransportSeq: seq,
+					RTT:          rtt,
+				})
+			} else {
+				s.reportStats(StatsSample{
+					Kind:         StatsHeartbeatReceived,
+					SessionID:    sessionID,
+					UserID:       sess.UserID,
+					Bytes:        len(p),
+					TransportSeq: seq,
+				})
+			}
+		case ControlOpBye:
 			s.reportStats(StatsSample{
-				Kind:         StatsPathValidated,
+				Kind:         StatsByeReceived,
 				SessionID:    sessionID,
 				UserID:       sess.UserID,
 				Bytes:        len(p),
 				TransportSeq: seq,
-				RTT:          rtt,
 			})
-		} else {
+		case ControlOpPing:
 			s.reportStats(StatsSample{
 				Kind:         StatsHeartbeatReceived,
 				SessionID:    sessionID,
@@ -702,16 +677,6 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		}
 		return
 	}
-	if isHeartbeat {
-		s.reportStats(StatsSample{
-			Kind:         StatsHeartbeatReceived,
-			SessionID:    sessionID,
-			UserID:       sess.UserID,
-			Bytes:        len(p),
-			TransportSeq: seq,
-		})
-		return
-	}
 
 	s.handlerMu.RLock()
 	handler := s.onFrame
@@ -720,70 +685,67 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		handler(InboundFrame{
 			UserID:       sess.UserID,
 			SessionID:    sessionID,
-			ChannelType:  ch.ChannelType,
-			ChannelSeq:   ch.ChannelSeq,
+			ChannelType:  frame.StreamType,
+			ChannelSeq:   frame.ChannelSeq,
 			TransportSeq: seq,
-			Payload:      payload,
+			Payload:      frame.Payload,
 		})
 	}
 	s.reportStats(StatsSample{
 		Kind:         StatsFrameDelivered,
 		SessionID:    sessionID,
 		UserID:       sess.UserID,
-		ChannelType:  ch.ChannelType,
+		ChannelType:  frame.StreamType,
 		Bytes:        len(p),
 		TransportSeq: seq,
 	})
 }
 
-// validInboundChannel enforces the c2s half of the legal-value table before
-// replay/TTL/path updates. Invalid packets never extend TTL and never drive
-// path validation.
+// validInboundFrame enforces the c2s ZVX1 v1 legal-value table before replay,
+// TTL, or path-validation state updates:
 //
-//   - type 0, flags 0: channel_seq/speaker_id 0 and empty payload (heartbeat)
-//   - type 0, flags PathResponseFlag: channel_seq/speaker_id 0 and PathTokenSize payload
-//   - type 1..255: flags 0, speaker_id 0, type registered, non-empty bounded payload
-func (s *UDPServer) validInboundChannel(ch ChannelHeader, payload []byte, encrypted bool) bool {
-	if ch.ChannelType == HeartbeatChannelType {
-		if ch.ChannelSeq != 0 || ch.SpeakerID != 0 {
+//   - control 0x01 PING: 8B client_ts_ms payload
+//   - control 0x04 PATH_RESPONSE: 16B token payload
+//   - control 0x06 BYE: 0B payload
+//   - media stream_type 1..255: media_flags==0, registered stream, 1..=MaxPayload bytes
+func (s *UDPServer) validInboundFrame(frame C2SFrame, encrypted bool) bool {
+	if frame.Control {
+		switch frame.ControlOp {
+		case ControlOpPing:
+			return len(frame.Payload) == PingPayloadSize
+		case ControlOpPathResponse:
+			return len(frame.Payload) == PathTokenSize
+		case ControlOpBye:
+			return len(frame.Payload) == 0
+		default:
 			return false
 		}
-		if ch.Flags == 0 {
-			return len(payload) == 0
-		}
-		if ch.Flags == PathResponseFlag {
-			return len(payload) == PathTokenSize
-		}
+	}
+	if frame.MediaFlags != 0 {
 		return false
 	}
-	if ch.Flags != 0 || ch.SpeakerID != 0 {
+	if !s.registry.Registered(frame.StreamType) {
 		return false
 	}
-	if !s.registry.Registered(ch.ChannelType) {
-		return false
-	}
-	return len(payload) > 0 && len(payload) <= MaxPayload(encrypted)
+	return len(frame.Payload) > 0 && len(frame.Payload) <= MaxPayload(encrypted)
 }
 
-// buildPacket assembles a full datagram: fixed outer header plus either
-// channel subheader + raw payload (plaintext) or their AEAD ciphertext
-// (encrypted). The complete outer header is authenticated as AAD in encrypted
-// mode. Encrypted callers must pass an already-constructed cipher.AEAD for
-// the direction key so the UDP hot path does not rebuild GCM per packet.
-func buildPacket(sessionID [16]byte, seq uint64, encrypted bool, aead cipher.AEAD, ch ChannelHeader, payload []byte) ([]byte, error) {
+// buildBodyPacket assembles a full datagram from the 30-byte outer header plus
+// either raw body (plaintext) or AEAD ciphertext (encrypted).
+func buildBodyPacket(sessionID [16]byte, seq uint64, encrypted bool, aead cipher.AEAD, body []byte) ([]byte, error) {
 	if seq == 0 {
 		return nil, ErrSequenceZero
 	}
-	if len(payload) > MaxPayload(encrypted) {
+	maxBody := MaxPacketSize - HeaderSize
+	if encrypted {
+		maxBody -= TagSize
+	}
+	if len(body) > maxBody {
 		return nil, ErrPayloadTooLarge
 	}
 
 	header := make([]byte, HeaderSize)
 	putOuterHeader(header, sessionID, seq)
-
-	body := make([]byte, ChannelHeaderSize+len(payload))
-	putChannelHeader(body[:ChannelHeaderSize], ch)
-	copy(body[ChannelHeaderSize:], payload)
 
 	if !encrypted {
 		packet := make([]byte, HeaderSize+len(body))
