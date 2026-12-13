@@ -6,9 +6,11 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"zephyr.vox/server/ce/internal/protocol"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/snowflake"
 	"zephyr.vox/server/ce/internal/store"
@@ -520,5 +522,104 @@ func waitForQueueDepth(t *testing.T, sequencer *realtime.PostCommitSequencer, wa
 		default:
 			runtime.Gosched()
 		}
+	}
+}
+
+// TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate proves that slow
+// consumer disconnection runs after the sequencer releases command-scoped
+// Acquire barriers (such as voiceRelayGates), preventing self-deadlock.
+func TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate(t *testing.T) {
+	state := newLifecycleTestState(t)
+	signer, err := realtime.NewCursorSigner(state.Current().Checkpoint().StreamEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visibility := realtime.NewVisibilityResolver()
+	bus, err := realtime.NewEventBus(signer, visibility)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publication, err := realtime.NewStatePublication(state, realtime.NewStateRing(), visibility, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bus.Close)
+	strategy, err := realtime.NewFullSnapshotSyncStrategy(publication, signer, visibility, bus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequencer := newWatchedSequencer(t, publication, func(err error) { t.Errorf("sequencer fatal: %v", err) })
+	coordinator := realtime.NewConnectionCoordinator()
+
+	reservation, err := coordinator.ReserveConnect(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := reservation.Activate(lifecycleTransport{}, time.Now().Add(time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := protocol.NewManager(time.Now)
+	prepared, err := manager.Prepare(1, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := coordinator.StageVoiceReplacement(ref, nil, 10, prepared, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.Apply(manager); err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot, err := strategy.CaptureSnapshot(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow := newSyncConnectionRecorder(1, 1)
+	if _, err := strategy.OnHello(slow, 1, snapshot.Cursor); err != nil {
+		t.Fatal(err)
+	}
+	var resynced atomic.Bool
+	slow.SetResyncHook(func(uint64, string, int) {
+		coordinator.BeginDisconnect(ref, 4008, "slow_consumer")
+		resynced.Store(true)
+	})
+	slow.SetReject(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = sequencer.Submit(ctx, realtime.PostCommitCommand{
+		QueueBytes: 1,
+		Acquire: func(context.Context) (func(), error) {
+			return coordinator.AcquireVoiceRelayGate(1), nil
+		},
+		Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+			candidate, err := state.BuildRuntimeCandidate()
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if err := candidate.SetPresence(1, realtime.Presence{Status: "dnd"}); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if _, err := execution.Reserve(realtime.PublicationRequest{
+				Candidate: candidate,
+				Events: []realtime.StateEventTemplate{{
+					EventType:     "presence.updated",
+					Scope:         realtime.Scope{Type: "server"},
+					Data:          []byte(`{"user_id":"1","status":"dnd"}`),
+					SubjectUserID: 1,
+				}},
+			}); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			return realtime.CommandOutput{}, execution.MarkRuntimeReady()
+		},
+	})
+	if err != nil {
+		t.Fatalf("sequenced publication with slow voice owner = %v", err)
+	}
+	if !resynced.Load() {
+		t.Fatal("slow voice owner resync hook did not run after barrier release")
 	}
 }

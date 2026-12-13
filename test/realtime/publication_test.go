@@ -570,3 +570,28 @@ func sequencedCommand(state *realtime.StateStore, eventType string, started chan
 func sqlNullInt64(value int64) sql.NullInt64 {
 	return sql.NullInt64{Int64: value, Valid: true}
 }
+
+// TestConsumePublishLatencyAndCaptureVersion verifies that interval latency
+// resets to zero when idle and CaptureVersion returns the current version.
+func TestConsumePublishLatencyAndCaptureVersion(t *testing.T) {
+	state := newLifecycleTestState(t)
+	publication := newLifecycleTestPublication(t, state)
+	candidate, err := state.BuildRuntimeCandidate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := candidate.SetPresence(1, realtime.Presence{Status: "online"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := publication.Commit(realtime.PublicationRequest{Candidate: candidate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = publication.ConsumePublishLatency()
+	if idle := publication.ConsumePublishLatency(); idle != 0 {
+		t.Fatalf("second ConsumePublishLatency while idle = %v, want 0", idle)
+	}
+	if got := publication.CaptureVersion(); got != res.Version {
+		t.Fatalf("CaptureVersion = %p, want %p", got, res.Version)
+	}
+}

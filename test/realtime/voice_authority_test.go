@@ -299,3 +299,45 @@ func TestVoiceOwnerConnectionCloseStopsOnlyCurrentAuthority(t *testing.T) {
 		t.Fatal("voice authority remains after owner close")
 	}
 }
+
+// TestReleaseUserPreservesVoiceTombstoneUntilCleared verifies that finishing
+// disconnect on a user's last connection does not evict their pending voice
+// teardown tombstone from the coordinator map.
+func TestReleaseUserPreservesVoiceTombstoneUntilCleared(t *testing.T) {
+	coordinator := realtime.NewConnectionCoordinator()
+	reservation, err := coordinator.ReserveConnect(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := reservation.Activate(lifecycleTransport{}, time.Now().Add(time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := protocol.NewManager(time.Now)
+	prepared, err := manager.Prepare(1, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := coordinator.StageVoiceReplacement(ref, nil, 10, prepared, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := stage.Apply(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !coordinator.BeginDisconnect(ref, 1000, "eof") {
+		t.Fatal("BeginDisconnect failed")
+	}
+	coordinator.FinishDisconnect(ref)
+
+	tombstone, reason, ok := coordinator.PendingVoiceAuthorityTombstone(1)
+	if !ok || tombstone != commit.Current || reason == "" {
+		t.Fatalf("tombstone after FinishDisconnect = (%+v, %q, %v), want preserved %+v", tombstone, reason, ok, commit.Current)
+	}
+	coordinator.ClearPendingVoiceAuthorityTombstone(tombstone)
+	if _, _, stillOK := coordinator.PendingVoiceAuthorityTombstone(1); stillOK {
+		t.Fatal("tombstone remained after ClearPendingVoiceAuthorityTombstone")
+	}
+}

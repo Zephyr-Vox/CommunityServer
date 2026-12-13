@@ -29,12 +29,8 @@ var (
 
 const (
 	streamEpochBytes = 16
-	// MaxPresenceActivityTypeBytes bounds presence activity type text so a
-	// client-supplied status cannot expand beyond MaxStateEventBytes during
-	// recipient JSON marshaling.
-	MaxPresenceActivityTypeBytes = 64
 	// MaxPresenceActivityNameBytes bounds presence activity name text for the
-	// same worst-case JSON HTML-escaping wire limit.
+	// worst-case JSON HTML-escaping wire limit.
 	MaxPresenceActivityNameBytes = 256
 )
 
@@ -1108,8 +1104,9 @@ func (r runtimeState) clone() runtimeState {
 	return cloned
 }
 
-// validPresence enforces the v1 status and activity privacy vocabulary before
-// data can become part of an immutable synchronized state version.
+// validPresence enforces the v1 status, activity type enum, name bounds, and
+// activity privacy vocabulary before data can become part of an immutable
+// synchronized state version.
 func validPresence(presence Presence) bool {
 	switch presence.Status {
 	case "online", "dnd", "afk", "offline", "invisible":
@@ -1119,9 +1116,12 @@ func validPresence(presence Presence) bool {
 	if presence.Activity == nil {
 		return true
 	}
-	return presence.Activity.Type != "" &&
-		len(presence.Activity.Type) <= MaxPresenceActivityTypeBytes &&
-		presence.Activity.Name != "" &&
+	switch presence.Activity.Type {
+	case "playing", "listening":
+	default:
+		return false
+	}
+	return presence.Activity.Name != "" &&
 		len(presence.Activity.Name) <= MaxPresenceActivityNameBytes &&
 		(presence.Activity.Privacy == "public" || presence.Activity.Privacy == "private")
 }

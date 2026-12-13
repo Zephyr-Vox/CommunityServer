@@ -252,3 +252,51 @@ func TestConnectionCoordinatorSourceAdmissionAndShutdownDrain(t *testing.T) {
 		t.Fatal("Wait did not finish after connection completion")
 	}
 }
+
+// TestActivateAndSetPresenceDisconnectRacesDoNotFailSequencer proves that normal
+// disconnect/revocation races during CommitRuntime return client errors without
+// declaring the sequencer subsystem failed.
+func TestActivateAndSetPresenceDisconnectRacesDoNotFailSequencer(t *testing.T) {
+	state := newLifecycleTestState(t)
+	publication := newLifecycleTestPublication(t, state)
+	fatal := make(chan error, 1)
+	sequencer := newWatchedSequencer(t, publication, func(err error) { fatal <- err })
+	coordinator := realtime.NewConnectionCoordinator()
+	publisher, err := realtime.NewConnectionStatePublisher(state, sequencer, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = publisher.Close(ctx)
+	})
+
+	abortedRes, err := coordinator.ReserveConnect(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abortedRes.Abort()
+	if _, _, err := publisher.Activate(context.Background(), abortedRes, lifecycleTransport{}, time.Now().Add(time.Hour).UnixMilli()); !errors.Is(err, realtime.ErrConnectionNotOpening) {
+		t.Fatalf("aborted Activate err = %v, want ErrConnectionNotOpening", err)
+	}
+
+	liveRes, err := coordinator.ReserveConnect(1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := publisher.Activate(context.Background(), liveRes, lifecycleTransport{}, time.Now().Add(time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator.BeginDisconnect(ref, 1000, "closed")
+	if _, err := publisher.SetPresence(context.Background(), ref, "dnd", nil); !errors.Is(err, realtime.ErrConnectionNotActive) {
+		t.Fatalf("disconnected SetPresence err = %v, want ErrConnectionNotActive", err)
+	}
+
+	select {
+	case fatalErr := <-fatal:
+		t.Fatalf("normal disconnect race triggered sequencer fatal: %v", fatalErr)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
