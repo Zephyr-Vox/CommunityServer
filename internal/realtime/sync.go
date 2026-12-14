@@ -143,11 +143,30 @@ type SnapshotChannel struct {
 	ETag       string  `json:"etag"`
 }
 
-// SnapshotVoiceMembership is one visible runtime voice membership.
+// SnapshotVoiceMembership is one visible runtime voice membership carrying
+// the public effective mute/deafen projection (combining voluntary self-mute
+// with any active server voice mute).
 type SnapshotVoiceMembership struct {
 	UserID    string `json:"user_id"`
 	ChannelID string `json:"channel_id"`
 	JoinedAt  int64  `json:"joined_at"`
+	Muted     bool   `json:"muted"`
+	Deafened  bool   `json:"deafened"`
+}
+
+// SnapshotVoiceMembershipFor builds the public effective voice membership
+// projection for authority at nowMillis. Moderation voice mutes are folded into
+// Muted so observers cannot distinguish forced server mutes from voluntary
+// self-mutes.
+func SnapshotVoiceMembershipFor(authority VoiceAuthority, version *StateVersion, nowMillis int64) SnapshotVoiceMembership {
+	muted := authority.SelfMuted || (version != nil && version.EffectiveMute(authority.UserID, authority.ChannelID, "voice", nowMillis))
+	return SnapshotVoiceMembership{
+		UserID:    strconv.FormatInt(authority.UserID, 10),
+		ChannelID: strconv.FormatInt(authority.ChannelID, 10),
+		JoinedAt:  authority.JoinedAt,
+		Muted:     muted,
+		Deafened:  authority.SelfDeafened,
+	}
 }
 
 // SnapshotVoiceAuthority is the recipient-owned complete authority tuple,
@@ -635,11 +654,7 @@ func snapshotStateFor(userID int64, version *StateVersion, visibility *Visibilit
 
 	for _, authority := range version.VoiceAuthorities() {
 		if visibility.CanAccessChannel(userID, authority.ChannelID, version) {
-			state.VoiceMemberships = append(state.VoiceMemberships, SnapshotVoiceMembership{
-				UserID:    strconv.FormatInt(authority.UserID, 10),
-				ChannelID: strconv.FormatInt(authority.ChannelID, 10),
-				JoinedAt:  authority.JoinedAt,
-			})
+			state.VoiceMemberships = append(state.VoiceMemberships, SnapshotVoiceMembershipFor(authority, version, nowMillis))
 		}
 	}
 	return state

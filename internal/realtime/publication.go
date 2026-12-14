@@ -2,8 +2,10 @@ package realtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -396,7 +398,12 @@ func (p *StatePublication) reserveLocked(request PublicationRequest) (Publicatio
 	for userID, epoch := range epochs {
 		after.runtime.visibilityEpochs[userID] = epoch
 	}
-	events, err := p.materializeEvents(request.Events, before.checkpoint.GEID, after)
+	serverTime := p.now()
+	eventsToMaterialize, err := mergeDerivedVoiceMemberUpdates(before, after, request.Events)
+	if err != nil {
+		return PublicationResult{}, err
+	}
+	events, err := p.materializeEvents(eventsToMaterialize, before.checkpoint.GEID, after, serverTime)
 	if err != nil {
 		return PublicationResult{}, err
 	}
@@ -485,9 +492,8 @@ var maxCursorPlaceholder = func() string {
 // materializeEvents assigns publication-owned GEIDs and one event timestamp to
 // each event in request. The all-or-nothing result is validated before ring
 // mutation, so invalid event data cannot consume a GEID.
-func (p *StatePublication) materializeEvents(templates []StateEventTemplate, baseGEID uint64, version *StateVersion) ([]StateEvent, error) {
+func (p *StatePublication) materializeEvents(templates []StateEventTemplate, baseGEID uint64, version *StateVersion, serverTime int64) ([]StateEvent, error) {
 	events := make([]StateEvent, len(templates))
-	serverTime := p.now()
 	for i, template := range templates {
 		event, err := stateEventFromTemplate(template, baseGEID+uint64(i)+1, serverTime)
 		if err != nil {
@@ -554,4 +560,93 @@ func clonePublicationResult(result PublicationResult) PublicationResult {
 		Events:            cloneStateEvents(result.Events),
 		VisibilityChanges: cloneVisibilityChanges(result.VisibilityChanges),
 	}
+}
+
+// mergeDerivedVoiceMemberUpdates compares effective voice membership projections
+// across before and after and synthesizes channel.member.updated events for any
+// user remaining in the same voice channel whose public (Muted, Deafened) tuple
+// changed (due to voice.state.set, moderation mute create/update/delete/expiry,
+// or ownership transfer). Derived events are inserted before any
+// voice.authority.updated template to preserve Protocol v1 §4.6 ordering.
+func mergeDerivedVoiceMemberUpdates(before, after *StateVersion, templates []StateEventTemplate) ([]StateEventTemplate, error) {
+	if before == nil || after == nil {
+		return templates, nil
+	}
+	type memberKey struct {
+		userID    int64
+		channelID int64
+	}
+	var alreadyJoined map[memberKey]struct{}
+	for _, tpl := range templates {
+		if tpl.EventType != "channel.member.joined" {
+			continue
+		}
+		var payload struct {
+			Membership SnapshotVoiceMembership `json:"membership"`
+		}
+		if json.Unmarshal(tpl.Data, &payload) != nil {
+			continue
+		}
+		uid, err := strconv.ParseInt(payload.Membership.UserID, 10, 64)
+		if err != nil || uid <= 0 {
+			continue
+		}
+		if alreadyJoined == nil {
+			alreadyJoined = make(map[memberKey]struct{})
+		}
+		alreadyJoined[memberKey{userID: uid, channelID: tpl.Scope.ID}] = struct{}{}
+	}
+
+	var derived []StateEventTemplate
+	for _, afterAuth := range after.VoiceAuthorities() {
+		beforeAuth, existedBefore := before.VoiceAuthority(afterAuth.UserID)
+		if !existedBefore || beforeAuth.ChannelID != afterAuth.ChannelID {
+			continue
+		}
+		if alreadyJoined != nil {
+			if _, ok := alreadyJoined[memberKey{userID: afterAuth.UserID, channelID: afterAuth.ChannelID}]; ok {
+				continue
+			}
+		}
+		prevMuted := beforeAuth.SelfMuted || before.HasStoredMute(beforeAuth.UserID, beforeAuth.ChannelID, "voice")
+		nextMuted := afterAuth.SelfMuted || after.HasStoredMute(afterAuth.UserID, afterAuth.ChannelID, "voice")
+		if prevMuted == nextMuted && beforeAuth.SelfDeafened == afterAuth.SelfDeafened {
+			continue
+		}
+		membership := SnapshotVoiceMembership{
+			UserID:    strconv.FormatInt(afterAuth.UserID, 10),
+			ChannelID: strconv.FormatInt(afterAuth.ChannelID, 10),
+			JoinedAt:  afterAuth.JoinedAt,
+			Muted:     nextMuted,
+			Deafened:  afterAuth.SelfDeafened,
+		}
+		data, err := json.Marshal(struct {
+			Membership SnapshotVoiceMembership `json:"membership"`
+		}{Membership: membership})
+		if err != nil {
+			return nil, err
+		}
+		derived = append(derived, StateEventTemplate{
+			EventType:      "channel.member.updated",
+			Scope:          Scope{Type: "channel", ID: afterAuth.ChannelID},
+			Data:           data,
+			DeliveryPolicy: StateDeliveryVisibleAfter,
+		})
+	}
+	if len(derived) == 0 {
+		return templates, nil
+	}
+
+	insertAt := len(templates)
+	for i, tpl := range templates {
+		if tpl.EventType == "voice.authority.updated" {
+			insertAt = i
+			break
+		}
+	}
+	merged := make([]StateEventTemplate, 0, len(templates)+len(derived))
+	merged = append(merged, templates[:insertAt]...)
+	merged = append(merged, derived...)
+	merged = append(merged, templates[insertAt:]...)
+	return merged, nil
 }

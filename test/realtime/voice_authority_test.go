@@ -43,7 +43,7 @@ func TestVoiceAuthorityStageReplacementAndStaleTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestVoiceAuthorityStageReplacementAndStaleTeardown(t *testing.T) {
 		first.Cleanup()
 	}
 
-	move, err := coordinator.StageVoiceReplacement(owner, &first.Current, 202, nil, time.Now().UnixMilli())
+	move, err := coordinator.StageVoiceReplacement(owner, &first.Current, 202, nil, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestVoiceAuthorityStageRecoversAfterNaturalSessionExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstStage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, now.UnixMilli())
+	firstStage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, now.UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestVoiceAuthorityStageRecoversAfterNaturalSessionExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondStage, err := coordinator.StageVoiceReplacement(owner, &first.Current, 202, replacement, clock.UnixMilli())
+	secondStage, err := coordinator.StageVoiceReplacement(owner, &first.Current, 202, replacement, clock.UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +161,7 @@ func TestVoiceAuthorityTombstoneIsConsumedByReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestVoiceAuthorityTombstoneIsConsumedByReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	newStage, err := coordinator.StageVoiceReplacement(newOwner, nil, 202, newPrepared, time.Now().UnixMilli())
+	newStage, err := coordinator.StageVoiceReplacement(newOwner, nil, 202, newPrepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,10 +226,10 @@ func TestVoiceAuthorityStageRejectsOldConnectionGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := coordinator.StageVoiceReplacement(oldOwner, nil, 101, prepared, time.Now().UnixMilli()); !errors.Is(err, realtime.ErrVoiceAuthorityPrecondition) {
+	if _, err := coordinator.StageVoiceReplacement(oldOwner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{}); !errors.Is(err, realtime.ErrVoiceAuthorityPrecondition) {
 		t.Fatalf("old owner stage = %v, want ErrVoiceAuthorityPrecondition", err)
 	}
-	if _, err := coordinator.StageVoiceReplacement(newOwner, nil, 101, prepared, time.Now().UnixMilli()); err != nil {
+	if _, err := coordinator.StageVoiceReplacement(newOwner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{}); err != nil {
 		t.Fatalf("new owner stage = %v", err)
 	}
 }
@@ -251,7 +251,7 @@ func TestVoiceAuthorityStageRejectsPreparedSessionForAnotherUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli()); !errors.Is(err, realtime.ErrVoiceAuthorityPrecondition) {
+	if _, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{}); !errors.Is(err, realtime.ErrVoiceAuthorityPrecondition) {
 		t.Fatalf("cross-user prepared session = %v, want ErrVoiceAuthorityPrecondition", err)
 	}
 }
@@ -275,7 +275,7 @@ func TestVoiceOwnerConnectionCloseStopsOnlyCurrentAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 101, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestReleaseUserPreservesVoiceTombstoneUntilCleared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(ref, nil, 10, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(ref, nil, 10, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}

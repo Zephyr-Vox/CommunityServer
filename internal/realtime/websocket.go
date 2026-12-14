@@ -130,6 +130,8 @@ type VoiceJoinRequest struct {
 	ChannelID              int64
 	ExpectedVoiceSessionID string
 	ForceNew               bool
+	SelfMuted              *bool
+	SelfDeafened           *bool
 }
 
 // VoiceJoinReply is the command.ok payload of a WS voice.join command.
@@ -161,12 +163,25 @@ type VoiceLeaveRequest struct {
 	VoiceSessionID string
 }
 
+// VoiceStateSetRequest is the validated payload of a WS voice.state.set command.
+type VoiceStateSetRequest struct {
+	SelfMuted    bool
+	SelfDeafened bool
+}
+
+// VoiceStateSetReply is the command.ok payload of a WS voice.state.set command.
+type VoiceStateSetReply struct {
+	SelfMuted    bool `json:"self_muted"`
+	SelfDeafened bool `json:"self_deafened"`
+}
+
 // VoiceCommandHandler executes WebSocket voice signaling commands for a live
 // control connection.
 type VoiceCommandHandler interface {
 	JoinVoiceWS(ctx context.Context, ref ControlConnectionRef, sourceIP string, req VoiceJoinRequest) (VoiceJoinReply, error)
 	AttachVoiceWS(ctx context.Context, ref ControlConnectionRef, req VoiceAttachRequest) (VoiceAttachReply, error)
 	LeaveVoiceWS(ctx context.Context, ref ControlConnectionRef, req VoiceLeaveRequest) error
+	SetVoiceStateWS(ctx context.Context, ref ControlConnectionRef, req VoiceStateSetRequest) (VoiceStateSetReply, error)
 }
 
 // WebSocketHandler mounts GET /api/v1/ws without voice command support (for
@@ -685,6 +700,56 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 					return nil
 				}
 
+			case "voice.state.set":
+				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
+				if fatal {
+					return nil
+				}
+				if !admitted {
+					continue
+				}
+				if !syncState.isLive() {
+					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						return nil
+					}
+					continue
+				}
+				if voice == nil {
+					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "voice unavailable", true, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						return nil
+					}
+					continue
+				}
+				req, ok := parseVoiceStateSetData(envelope.Data)
+				if !ok {
+					malformedCommands++
+					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid voice.state.set payload", false, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						return nil
+					}
+					if malformedCommands >= websocketMalformedCommandLimit {
+						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
+					}
+					continue
+				}
+				malformedCommands = 0
+				commandCtx, cancel := context.WithTimeout(context.Background(), websocketCommandTimeout)
+				reply, err := voice.SetVoiceStateWS(commandCtx, ref, req)
+				cancel()
+				if err != nil {
+					if handleVoiceCommandError(coordinator, ref, pump, response, envelope.RequestID, envelope.Type, err) {
+						return nil
+					}
+					continue
+				}
+				if !pump.EnqueueResponse(response, webSocketVoiceStateSetFrame(envelope.RequestID, reply)) {
+					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					return nil
+				}
+
 			default:
 				coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
 				return nil
@@ -1049,6 +1114,8 @@ func parseVoiceJoinData(data json.RawMessage) (VoiceJoinRequest, bool) {
 		ChannelID              string `json:"channel_id"`
 		ExpectedVoiceSessionID string `json:"expected_voice_session_id"`
 		ForceNew               bool   `json:"force_new"`
+		SelfMuted              *bool  `json:"self_muted"`
+		SelfDeafened           *bool  `json:"self_deafened"`
 	}
 	if len(data) == 0 || json.Unmarshal(data, &raw) != nil || raw.ChannelID == "" {
 		return VoiceJoinRequest{}, false
@@ -1066,6 +1133,26 @@ func parseVoiceJoinData(data json.RawMessage) (VoiceJoinRequest, bool) {
 		ChannelID:              channelID,
 		ExpectedVoiceSessionID: raw.ExpectedVoiceSessionID,
 		ForceNew:               raw.ForceNew,
+		SelfMuted:              raw.SelfMuted,
+		SelfDeafened:           raw.SelfDeafened,
+	}, true
+}
+
+func parseVoiceStateSetData(data json.RawMessage) (VoiceStateSetRequest, bool) {
+	var raw struct {
+		SelfMuted    *bool `json:"self_muted"`
+		SelfDeafened *bool `json:"self_deafened"`
+	}
+	if len(data) == 0 || json.Unmarshal(data, &raw) != nil || raw.SelfMuted == nil || raw.SelfDeafened == nil {
+		return VoiceStateSetRequest{}, false
+	}
+	normalized := (VoiceSelfState{
+		SelfMuted:    *raw.SelfMuted,
+		SelfDeafened: *raw.SelfDeafened,
+	}).Normalized()
+	return VoiceStateSetRequest{
+		SelfMuted:    normalized.SelfMuted,
+		SelfDeafened: normalized.SelfDeafened,
 	}, true
 }
 
@@ -1244,6 +1331,25 @@ func webSocketVoiceLeaveFrame(requestID string) []byte {
 		Data: struct {
 			CommandType string `json:"command_type"`
 		}{CommandType: "voice.leave"},
+	})
+	return encoded
+}
+
+func webSocketVoiceStateSetFrame(requestID string, reply VoiceStateSetReply) []byte {
+	encoded, _ := json.Marshal(struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Data      struct {
+			CommandType string `json:"command_type"`
+			VoiceStateSetReply
+		} `json:"data"`
+	}{
+		Type:      "command.ok",
+		RequestID: requestID,
+		Data: struct {
+			CommandType string `json:"command_type"`
+			VoiceStateSetReply
+		}{CommandType: "voice.state.set", VoiceStateSetReply: reply},
 	})
 	return encoded
 }

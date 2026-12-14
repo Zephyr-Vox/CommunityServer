@@ -60,7 +60,15 @@ func newApplicationRelay(app *App) (*relay.Relay, error) {
 				return false
 			}
 			caps, ok := app.voice.registry.Lookup(channelType)
-			return ok && version.EffectiveMute(source.UserID, source.ChannelID, caps.MuteKind, time.Now().UnixMilli())
+			if !ok {
+				return false
+			}
+			if caps.MuteKind == "voice" {
+				if authority, exists := version.VoiceAuthority(source.UserID); exists && authority.ChannelID == source.ChannelID && authority.SelfMuted {
+					return true
+				}
+			}
+			return version.EffectiveMute(source.UserID, source.ChannelID, caps.MuteKind, time.Now().UnixMilli())
 		},
 	})
 }

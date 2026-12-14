@@ -127,7 +127,7 @@ func (s *Service) VoiceAuthorityProjection() realtime.VoiceAuthorityProjection {
 			return nil, nil, nil
 		}
 		before := candidate.Base()
-		left, err := voiceMemberEvent(*previous, false, before, s.visibility)
+		left, err := voiceMemberEvent(*previous, false, before, s.voiceNowMillis(), s.visibility)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -208,7 +208,7 @@ func (s *Service) PrepareVoiceAccessLoss(candidate *realtime.StateCandidate) ([]
 			}
 		}
 		if exists {
-			left, err := voiceMemberEvent(authority, false, before, s.visibility)
+			left, err := voiceMemberEvent(authority, false, before, s.voiceNowMillis(), s.visibility)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -354,8 +354,28 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				}
 			}
 
-			// Idempotent rejoin to the same channel on the same active connection.
-			if ownedBySelf && current.ChannelID == channelID && !req.ForceNew {
+			// Resolve desired voluntary mute/deafen flags: same-connection moves/rejoins
+			// preserve existing self state when omitted, while explicit fields override.
+			var targetSelfState realtime.VoiceSelfState
+			if ownedBySelf {
+				targetSelfState = realtime.VoiceSelfState{
+					SelfMuted:    current.SelfMuted,
+					SelfDeafened: current.SelfDeafened,
+				}
+			}
+			if req.SelfMuted != nil {
+				targetSelfState.SelfMuted = *req.SelfMuted
+			}
+			if req.SelfDeafened != nil {
+				targetSelfState.SelfDeafened = *req.SelfDeafened
+			}
+			targetSelfState = targetSelfState.Normalized()
+
+			// Idempotent rejoin to the same channel on the same active connection
+			// when voluntary mute/deafen state is unchanged.
+			if ownedBySelf && current.ChannelID == channelID && !req.ForceNew &&
+				current.SelfMuted == targetSelfState.SelfMuted &&
+				current.SelfDeafened == targetSelfState.SelfDeafened {
 				if snapshot, snapshotOK := s.voiceManager.Get(current.VoiceSessionID); snapshotOK && snapshot.UserID == actorID {
 					if err := execution.MarkNoop(); err != nil {
 						return realtime.CommandOutput{}, err
@@ -420,7 +440,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 			if hasCurrent {
 				expected = &current
 			}
-			stage, err := s.connections.StageVoiceReplacement(owner, expected, channelID, prepared, joinedAt)
+			stage, err := s.connections.StageVoiceReplacement(owner, expected, channelID, prepared, joinedAt, targetSelfState)
 			if err != nil {
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice authority precondition failed"}
 			}
@@ -461,7 +481,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 			events := make([]realtime.StateEventTemplate, 0, 4)
 			memberLeft := false
 			if pendingTeardown != nil {
-				left, leftErr := voiceMemberEvent(*pendingTeardown, false, version, s.visibility)
+				left, leftErr := voiceMemberEvent(*pendingTeardown, false, version, joinedAt, s.visibility)
 				if leftErr != nil {
 					return realtime.CommandOutput{}, leftErr
 				}
@@ -474,7 +494,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				memberLeft = true
 			}
 			if naturalExpiry && hasCurrent && !memberLeft {
-				left, leftErr := voiceMemberEvent(current, false, version, s.visibility)
+				left, leftErr := voiceMemberEvent(current, false, version, joinedAt, s.visibility)
 				if leftErr != nil {
 					return realtime.CommandOutput{}, leftErr
 				}
@@ -487,7 +507,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				memberLeft = true
 			}
 			if previousProjected != nil && previousProjected.ChannelID != proposed.ChannelID && !memberLeft {
-				left, err := voiceMemberEvent(*previousProjected, false, version, s.visibility)
+				left, err := voiceMemberEvent(*previousProjected, false, version, joinedAt, s.visibility)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -495,7 +515,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				memberLeft = true
 			}
 			if previousProjected == nil || previousProjected.ChannelID != proposed.ChannelID || memberLeft {
-				joined, err := voiceMemberEvent(proposed, true, version, s.visibility)
+				joined, err := voiceMemberEvent(proposed, true, candidate.Version(), joinedAt, s.visibility)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -797,7 +817,7 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 						events := make([]realtime.StateEventTemplate, 0, 2)
 						var schedule *realtime.ExpirySchedule
 						if channel, exists := version.Channel(tombstone.ChannelID); exists {
-							left, err := voiceMemberEvent(tombstone, false, version, s.visibility)
+							left, err := voiceMemberEvent(tombstone, false, version, nowMillis, s.visibility)
 							if err != nil {
 								return realtime.CommandOutput{}, err
 							}
@@ -860,7 +880,7 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 			if err := candidate.SetVoiceAuthority(actorID, nil); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			left, err := voiceMemberEvent(current, false, version, s.visibility)
+			left, err := voiceMemberEvent(current, false, version, nowMillis, s.visibility)
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -916,6 +936,112 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 	return nil
 }
 
+// SetVoiceStateWS executes the Protocol v1 WebSocket voice.state.set command
+// for the active connection currently holding actorID's attached voice
+// authority. It updates voluntary SelfMuted/SelfDeafened in place without
+// rotating the UDP session or voice authority generation; StatePublication
+// emits channel.member.updated if and only if the public effective
+// (Muted, Deafened) projection changes.
+func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConnectionRef, req realtime.VoiceStateSetRequest) (realtime.VoiceStateSetReply, error) {
+	if ctx == nil || s == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || s.connections == nil || ref.UserID <= 0 {
+		return realtime.VoiceStateSetReply{}, &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
+	}
+	actorID := ref.UserID
+	targetState := (realtime.VoiceSelfState{
+		SelfMuted:    req.SelfMuted,
+		SelfDeafened: req.SelfDeafened,
+	}).Normalized()
+
+	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
+		QueueBytes: 1,
+		Acquire: func(commandCtx context.Context) (func(), error) {
+			unlock := s.principals.LockMutation(actorID)
+			release, acquireErr := s.gate.Acquire(commandCtx)
+			if acquireErr != nil {
+				unlock()
+				return nil, acquireErr
+			}
+			releaseRelay := s.connections.AcquireVoiceRelayGate(actorID)
+			return func() {
+				releaseRelay()
+				release()
+				unlock()
+			}, nil
+		},
+		Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+			nowMillis := s.voiceNowMillis()
+			owner, ok := s.connections.ActiveConnection(actorID, ref.ControlConnectionID)
+			if !ok || owner != ref || !s.connections.LeaseActive(owner, nowMillis) {
+				return realtime.CommandOutput{}, realtime.ErrConnectionNotActive
+			}
+			current, hasCurrent := s.connections.VoiceAuthority(actorID)
+			ownedBySelf := hasCurrent && current.State != realtime.VoiceAuthorityDetached &&
+				current.ControlConnectionID == owner.ControlConnectionID &&
+				current.ConnectionGeneration == owner.Generation
+			if !ownedBySelf {
+				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceNotInChannel, Message: "connection does not hold an active voice session"}
+			}
+			reply := realtime.VoiceStateSetReply{
+				SelfMuted:    targetState.SelfMuted,
+				SelfDeafened: targetState.SelfDeafened,
+			}
+			if current.SelfMuted == targetState.SelfMuted && current.SelfDeafened == targetState.SelfDeafened {
+				if err := execution.MarkNoop(); err != nil {
+					return realtime.CommandOutput{}, err
+				}
+				return realtime.CommandOutput{Value: reply}, nil
+			}
+			stage, err := s.connections.StageVoiceStateUpdate(owner, current, targetState)
+			if err != nil {
+				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice authority precondition failed"}
+			}
+			proposed, err := stage.ProposedAuthority()
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			candidate, err := s.state.BuildRuntimeCandidate()
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if err := candidate.SetVoiceAuthority(actorID, &proposed); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			// StatePublication derives channel.member.updated automatically if and
+			// only if the public effective (Muted, Deafened) tuple changes.
+			if _, err := execution.Reserve(realtime.PublicationRequest{
+				Candidate: candidate,
+				CommitRuntime: func() (func(), error) {
+					commit, commitErr := stage.ApplyForPublicationWithGate()
+					if commitErr != nil {
+						if errors.Is(commitErr, realtime.ErrVoiceAuthorityPrecondition) {
+							return nil, fmt.Errorf("%w: %w", context.Canceled, ErrVoiceStale)
+						}
+						return nil, commitErr
+					}
+					if commit.Current != proposed {
+						return nil, realtime.ErrVoiceAuthorityPrecondition
+					}
+					return nil, nil
+				},
+			}); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if err := execution.MarkRuntimeReady(); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			return realtime.CommandOutput{Value: reply}, nil
+		},
+	})
+	if err != nil {
+		if errors.Is(err, ErrVoiceStale) {
+			return realtime.VoiceStateSetReply{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session state changed concurrently"}
+		}
+		return realtime.VoiceStateSetReply{}, err
+	}
+	reply, _ := completion.Value.(realtime.VoiceStateSetReply)
+	return reply, nil
+}
+
 func buildVoiceJoinReply(created bool, channelID int64, info protocol.SessionInfo) realtime.VoiceJoinReply {
 	action := "reused"
 	if created {
@@ -941,16 +1067,12 @@ func buildVoiceJoinReply(created bool, channelID int64, info protocol.SessionInf
 // voiceMemberEvent creates one channel-scoped membership upsert/delete. Left
 // events carry the before-visible recipient set so losing access cannot expose
 // a stale private-channel payload.
-func voiceMemberEvent(authority realtime.VoiceAuthority, joined bool, before *realtime.StateVersion, visibility *realtime.VisibilityResolver) (realtime.StateEventTemplate, error) {
-	if !authority.Valid() || before == nil || visibility == nil {
+func voiceMemberEvent(authority realtime.VoiceAuthority, joined bool, version *realtime.StateVersion, nowMillis int64, visibility *realtime.VisibilityResolver) (realtime.StateEventTemplate, error) {
+	if !authority.Valid() || version == nil || visibility == nil {
 		return realtime.StateEventTemplate{}, realtime.ErrInvalidProjection
 	}
 	if joined {
-		membership := realtime.SnapshotVoiceMembership{
-			UserID:    strconv.FormatInt(authority.UserID, 10),
-			ChannelID: strconv.FormatInt(authority.ChannelID, 10),
-			JoinedAt:  authority.JoinedAt,
-		}
+		membership := realtime.SnapshotVoiceMembershipFor(authority, version, nowMillis)
 		data, err := json.Marshal(struct {
 			Membership realtime.SnapshotVoiceMembership `json:"membership"`
 		}{Membership: membership})
@@ -979,7 +1101,7 @@ func voiceMemberEvent(authority realtime.VoiceAuthority, joined bool, before *re
 		Scope:                realtime.Scope{Type: "channel", ID: authority.ChannelID},
 		Data:                 data,
 		DeliveryPolicy:       realtime.StateDeliveryVisibleBefore,
-		VisibleBeforeUserIDs: visibleChannelUsers(authority.ChannelID, before, visibility),
+		VisibleBeforeUserIDs: visibleChannelUsers(authority.ChannelID, version, visibility),
 	}, nil
 }
 

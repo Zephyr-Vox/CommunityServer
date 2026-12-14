@@ -359,22 +359,45 @@ func (v *StateVersion) EffectiveMute(userID, channelID int64, kind string, nowMi
 		if mute.Kind != kind || (mute.ExpiresAt != nil && *mute.ExpiresAt <= nowMillis) {
 			continue
 		}
-		switch mute.Scope.Type {
-		case "server":
-			if mute.Scope.ID == 0 {
-				return true
-			}
-		case "group":
-			if channel.GroupID != nil && mute.Scope.ID == *channel.GroupID {
-				return true
-			}
-		case "channel":
-			if mute.Scope.ID == channelID {
-				return true
-			}
+		if muteCoversChannel(mute, channel) {
+			return true
 		}
 	}
 	return false
+}
+
+// HasStoredMute reports whether v currently retains any moderation mute record
+// of kind covering channelID, regardless of wall-clock expiry. Publication-time
+// membership diffing uses this predicate so timed mute expiry commits observe
+// the true -> false transition cleanly when deleting the expired mute record.
+func (v *StateVersion) HasStoredMute(userID, channelID int64, kind string) bool {
+	if v == nil || userID <= 0 || channelID <= 0 || kind == "" {
+		return false
+	}
+	channel, ok := v.persistent.channels[channelID]
+	if !ok {
+		return false
+	}
+	for _, mute := range v.persistent.mutesByUser[userID] {
+		if mute.Kind == kind && muteCoversChannel(mute, channel) {
+			return true
+		}
+	}
+	return false
+}
+
+// muteCoversChannel reports whether mute's scope applies to channel.
+func muteCoversChannel(mute Mute, channel Channel) bool {
+	switch mute.Scope.Type {
+	case "server":
+		return mute.Scope.ID == 0
+	case "group":
+		return channel.GroupID != nil && mute.Scope.ID == *channel.GroupID
+	case "channel":
+		return mute.Scope.ID == channel.ID
+	default:
+		return false
+	}
 }
 
 // VisibilityEpoch returns userID's monotonic visible-scope-set epoch. It is

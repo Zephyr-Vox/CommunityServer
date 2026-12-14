@@ -98,6 +98,21 @@ type AuthLease struct {
 	ExpiresAt int64
 }
 
+// VoiceSelfState carries a voice participant's voluntary microphone mute and
+// speaker deafen preferences. SelfDeafened always implies SelfMuted.
+type VoiceSelfState struct {
+	SelfMuted    bool `json:"self_muted"`
+	SelfDeafened bool `json:"self_deafened"`
+}
+
+// Normalized enforces the protocol invariant SelfDeafened => SelfMuted.
+func (s VoiceSelfState) Normalized() VoiceSelfState {
+	if s.SelfDeafened {
+		s.SelfMuted = true
+	}
+	return s
+}
+
 // VoiceAuthority is the complete ephemeral authority tuple for a user's one
 // voice membership. Every teardown must match all fields, including both
 // generations, so a stale WS/UDP callback cannot remove a newer replacement,
@@ -114,12 +129,17 @@ type VoiceAuthority struct {
 	VoiceAuthorityGeneration uint64
 	JoinedAt                 int64
 	DetachExpiresAt          int64
+	SelfMuted                bool
+	SelfDeafened             bool
 }
 
 // Valid reports whether a voice authority has every required identity field
 // for its current attached or detached state.
 func (a VoiceAuthority) Valid() bool {
 	if a.UserID <= 0 || a.ChannelID <= 0 || a.VoiceSessionID == [16]byte{} || a.VoiceAuthorityGeneration == 0 || a.JoinedAt < 0 {
+		return false
+	}
+	if a.SelfDeafened && !a.SelfMuted {
 		return false
 	}
 	switch a.State {
@@ -143,6 +163,17 @@ type VoiceAuthorityStage struct {
 	prepared    *protocol.PreparedSession
 	generation  uint64
 	joinedAt    int64
+	selfState   VoiceSelfState
+}
+
+// VoiceAuthorityStateStage is an unpublished in-place voluntary mute/deafen
+// update on an already-attached voice authority. It keeps the UDP session and
+// authority generation unchanged.
+type VoiceAuthorityStateStage struct {
+	coordinator *ConnectionCoordinator
+	owner       ControlConnectionRef
+	expected    VoiceAuthority
+	selfState   VoiceSelfState
 }
 
 // VoiceAuthorityAttachStage is an unpublished same-device voice.attach claim
@@ -762,7 +793,7 @@ func (c *ConnectionCoordinator) ActiveConnection(userID int64, controlConnection
 
 // StageVoiceReplacement validates a proposed voice replacement or same-owner
 // channel move without changing runtime state.
-func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef, expected *VoiceAuthority, channelID int64, prepared *protocol.PreparedSession, joinedAt int64) (*VoiceAuthorityStage, error) {
+func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef, expected *VoiceAuthority, channelID int64, prepared *protocol.PreparedSession, joinedAt int64, selfState VoiceSelfState) (*VoiceAuthorityStage, error) {
 	if c == nil || !validConnectionRef(owner) || channelID <= 0 || joinedAt < 0 {
 		return nil, ErrVoiceAuthorityPrecondition
 	}
@@ -796,7 +827,70 @@ func (c *ConnectionCoordinator) StageVoiceReplacement(owner ControlConnectionRef
 		prepared:    prepared,
 		generation:  user.nextVoice + 1,
 		joinedAt:    joinedAt,
+		selfState:   selfState.Normalized(),
 	}, nil
+}
+
+// StageVoiceStateUpdate validates an in-place voluntary mute/deafen update on
+// owner's attached voice authority without mutating runtime state.
+func (c *ConnectionCoordinator) StageVoiceStateUpdate(owner ControlConnectionRef, expected VoiceAuthority, selfState VoiceSelfState) (*VoiceAuthorityStateStage, error) {
+	if c == nil || !validConnectionRef(owner) || !expected.Valid() || expected.UserID != owner.UserID {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	if expected.State == VoiceAuthorityDetached || expected.ControlConnectionID != owner.ControlConnectionID || expected.ConnectionGeneration != owner.Generation {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	user := c.acquireUser(owner.UserID)
+	defer c.releaseUser(owner.UserID, user)
+	user.mu.Lock()
+	defer user.mu.Unlock()
+	if !user.connectionActiveLocked(owner) || !sameVoiceAuthority(user.voice, &expected) {
+		return nil, ErrVoiceAuthorityPrecondition
+	}
+	return &VoiceAuthorityStateStage{
+		coordinator: c,
+		owner:       owner,
+		expected:    expected,
+		selfState:   selfState.Normalized(),
+	}, nil
+}
+
+// ProposedAuthority returns the exact updated authority tuple that
+// VoiceAuthorityStateStage.ApplyForPublicationWithGate will install.
+func (s *VoiceAuthorityStateStage) ProposedAuthority() (VoiceAuthority, error) {
+	if s == nil || s.coordinator == nil || !validConnectionRef(s.owner) || !s.expected.Valid() {
+		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
+	}
+	proposed := s.expected
+	normalized := s.selfState.Normalized()
+	proposed.SelfMuted = normalized.SelfMuted
+	proposed.SelfDeafened = normalized.SelfDeafened
+	if !proposed.Valid() {
+		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
+	}
+	return proposed, nil
+}
+
+// ApplyForPublicationWithGate atomically updates the attached authority's
+// voluntary mute/deafen flags while the caller holds the per-user relay gate.
+func (s *VoiceAuthorityStateStage) ApplyForPublicationWithGate() (VoiceAuthorityCommit, error) {
+	if s == nil || s.coordinator == nil || !validConnectionRef(s.owner) {
+		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
+	}
+	user := s.coordinator.acquireUser(s.owner.UserID)
+	defer s.coordinator.releaseUser(s.owner.UserID, user)
+	user.mu.Lock()
+	defer user.mu.Unlock()
+	if !user.connectionActiveLocked(s.owner) || !sameVoiceAuthority(user.voice, &s.expected) {
+		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
+	}
+	previous := cloneVoiceAuthority(user.voice)
+	current := s.expected
+	normalized := s.selfState.Normalized()
+	current.SelfMuted = normalized.SelfMuted
+	current.SelfDeafened = normalized.SelfDeafened
+	user.voice = &current
+	return VoiceAuthorityCommit{Previous: previous, Current: current}, nil
 }
 
 // StageVoiceAttach validates a same-device voice.attach claim for a currently
@@ -895,6 +989,7 @@ func (s *VoiceAuthorityStage) ProposedAuthority() (VoiceAuthority, error) {
 	} else if s.expected != nil {
 		sessionID = s.expected.VoiceSessionID
 	}
+	normalized := s.selfState.Normalized()
 	proposed := VoiceAuthority{
 		UserID:                   s.owner.UserID,
 		ChannelID:                s.channelID,
@@ -906,6 +1001,8 @@ func (s *VoiceAuthorityStage) ProposedAuthority() (VoiceAuthority, error) {
 		VoiceSessionID:           sessionID,
 		VoiceAuthorityGeneration: s.generation,
 		JoinedAt:                 s.joinedAt,
+		SelfMuted:                normalized.SelfMuted,
+		SelfDeafened:             normalized.SelfDeafened,
 	}
 	if !proposed.Valid() {
 		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
@@ -1012,6 +1109,7 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 	}
 	user.stopDetachTimerLocked()
 	user.nextVoice = s.generation
+	normalized := s.selfState.Normalized()
 	current := VoiceAuthority{
 		UserID:                   s.owner.UserID,
 		ChannelID:                s.channelID,
@@ -1023,6 +1121,8 @@ func (s *VoiceAuthorityStage) apply(manager *protocol.Manager, allowNaturalExpir
 		VoiceSessionID:           sessionID,
 		VoiceAuthorityGeneration: s.generation,
 		JoinedAt:                 s.joinedAt,
+		SelfMuted:                normalized.SelfMuted,
+		SelfDeafened:             normalized.SelfDeafened,
 	}
 	user.voice = &current
 	user.voiceTombstone = nil

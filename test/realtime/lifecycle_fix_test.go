@@ -110,7 +110,7 @@ func TestConnectionStatePublisherCloseCancelsBlockedVoiceBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestAccountTeardownClearsRuntimeBeforePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestVoiceObserverPublishesStandardLifecycleEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli())
+	stage, err := coordinator.StageVoiceReplacement(owner, nil, 10, prepared, time.Now().UnixMilli(), realtime.VoiceSelfState{})
 	if err != nil {
 		t.Fatal(err)
 	}
