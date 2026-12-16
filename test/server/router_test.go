@@ -61,6 +61,7 @@ func TestRouteTable(t *testing.T) {
 		"POST /api/v1/auth/register",
 		"POST /api/v1/channels",
 		"POST /api/v1/channels/:id/access",
+		"POST /api/v1/channels/:id/members/:user_id/kick",
 		"POST /api/v1/groups",
 		"POST /api/v1/groups/:id/access",
 		"POST /api/v1/me/avatar",
@@ -72,7 +73,6 @@ func TestRouteTable(t *testing.T) {
 		"POST /api/v1/rbac/roles",
 		"PUT /api/v1/rbac/config",
 		"POST /api/v1/users/:id/ban",
-		"POST /api/v1/users/:id/kick",
 		"POST /api/v1/users/:id/password",
 		"POST /api/v1/users/:id/unban",
 	}

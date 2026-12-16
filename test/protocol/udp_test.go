@@ -438,6 +438,24 @@ func TestUDPRevocationNotifications(t *testing.T) {
 	if oldInfo.ID == newInfo.ID || bytes.Equal(oldS2C, newS2c) {
 		t.Fatal("preemption must replace both id and key")
 	}
+
+	// Verify explicit reason byte alignment with ZVX1 VoiceRevocationReason.
+	kickInfo, err := activateSession(t, e.mgr, 42, "kick-device", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.info = kickInfo
+	e.sendPing(1, 30)
+	e.waitRemote(2 * time.Second)
+	cleanup, err := e.mgr.RevokeStaged(kickInfo.ID, 42, protocol.RevocationKicked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup()
+	frame, seq = e.readClient(2 * time.Second)
+	if !frame.Control || frame.ControlOp != protocol.ControlOpRevocation || seq == 0 || len(frame.Payload) != 1 || frame.Payload[0] != 0x03 {
+		t.Fatalf("kicked revocation notification = %+v seq %d, want byte 0x03", frame, seq)
+	}
 }
 
 func TestUDPRemoteMigratesOnlyOnReplayAdvance(t *testing.T) {

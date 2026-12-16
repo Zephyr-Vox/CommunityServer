@@ -566,8 +566,8 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		globalPacketsPerSec:  limits.GlobalIngressPacketsPerSec,
 		sessionPacketsPerSec: limits.SessionPacketsPerSec,
 	}
-	connections.SetVoiceAuthorityDeactivator(func(authority realtime.VoiceAuthority, _ string) {
-		drain, cleanup, err := manager.RevokeStagedForPublication(authority.VoiceSessionID, authority.UserID)
+	connections.SetVoiceAuthorityDeactivator(func(authority realtime.VoiceAuthority, reason string) {
+		drain, cleanup, err := manager.RevokeStagedForPublication(authority.VoiceSessionID, authority.UserID, realtime.UDPVoiceRevocationReason(reason))
 		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 			runtime.fail(fmt.Errorf("voice revoke: %w", err))
 			return

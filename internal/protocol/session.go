@@ -99,12 +99,25 @@ func DefaultLimits() Limits {
 type RevocationReason uint8
 
 const (
+	// RevocationLeft means a voluntary leave or account session teardown ended
+	// this voice session.
+	RevocationLeft RevocationReason = 0x01
 	// RevocationReplaced means a newer session for the same user preempted
 	// this one (single-session-per-user semantics).
-	RevocationReplaced RevocationReason = 0x01
-	// RevocationRevoked means an admin action (kick/ban/delete) or losing
-	// the application revoked this session.
-	RevocationRevoked RevocationReason = 0x02
+	RevocationReplaced RevocationReason = 0x02
+	// RevocationKicked means a moderator kicked the user out of the voice
+	// channel.
+	RevocationKicked RevocationReason = 0x03
+	// RevocationBanned means an administrator banned the user.
+	RevocationBanned RevocationReason = 0x04
+	// RevocationExpired means transport TTL or detach grace expired.
+	RevocationExpired RevocationReason = 0x05
+	// RevocationChannelDeleted means the voice channel was deleted.
+	RevocationChannelDeleted RevocationReason = 0x06
+	// RevocationAccessLost means the user lost access to the voice channel.
+	RevocationAccessLost RevocationReason = 0x07
+	// RevocationRevoked is the generic server-initiated revocation code.
+	RevocationRevoked RevocationReason = RevocationBanned
 )
 
 // RevokedSessionSnapshot is the only state handed to RevocationHandler. It
@@ -755,7 +768,7 @@ func (m *Manager) DeleteStaged(id [16]byte, userID int64) (SessionSendDrain, err
 // when control-plane authority is lost; voluntary leave continues to use Delete
 // and intentionally emits no revocation frame.
 func (m *Manager) Revoke(id [16]byte, userID int64) error {
-	cleanup, err := m.RevokeStaged(id, userID)
+	cleanup, err := m.RevokeStaged(id, userID, RevocationRevoked)
 	if cleanup != nil {
 		cleanup()
 	}
@@ -764,9 +777,8 @@ func (m *Manager) Revoke(id [16]byte, userID int64) error {
 
 // RevokeStaged makes the exact session inactive and removes it from the
 // Manager indexes synchronously, then returns the sendMu/UDP notification work
-// for execution outside caller locks. This keeps auth and coordinator teardown
-// non-blocking while preserving audio-before-revocation ordering.
-func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, error) {
+// embedding reason in the best-effort 0x05 REVOCATION datagram.
+func (m *Manager) RevokeStaged(id [16]byte, userID int64, reason RevocationReason) (RevocationCleanup, error) {
 	sess, active, handler, err := m.revokeStaged(id, userID)
 	if sess == nil {
 		if errors.Is(err, ErrSessionNotFound) {
@@ -776,7 +788,7 @@ func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, er
 		}
 		return nil, err
 	}
-	cleanup := m.revocationCleanup(sess, active, handler)
+	cleanup := m.revocationCleanup(sess, active, handler, reason)
 	if !active {
 		return cleanup, ErrSessionNotFound
 	}
@@ -784,9 +796,10 @@ func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, er
 }
 
 // RevokeStagedForPublication removes one exact session and returns separate
-// send-drain and notification work. Callers use the drain before publication
-// and retain the notification cleanup for after publication.
-func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64) (SessionSendDrain, RevocationCleanup, error) {
+// send-drain and notification work embedding reason in the post-publication
+// 0x05 REVOCATION datagram. Callers drain before publication and run cleanup
+// after publication.
+func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64, reason RevocationReason) (SessionSendDrain, RevocationCleanup, error) {
 	sess, active, handler, err := m.revokeStaged(id, userID)
 	if sess == nil {
 		if errors.Is(err, ErrSessionNotFound) {
@@ -797,7 +810,7 @@ func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64) (Session
 	drain := SessionSendDrain(func() {
 		drainSessionSends(sess)
 	})
-	cleanup := m.revocationCleanup(sess, active, handler)
+	cleanup := m.revocationCleanup(sess, active, handler, reason)
 	if !active {
 		return drain, cleanup, ErrSessionNotFound
 	}
@@ -831,9 +844,9 @@ func (m *Manager) revokeStaged(id [16]byte, userID int64) (*Session, bool, Revoc
 
 // revocationCleanup builds the post-drain notification work shared by staged
 // revocation entry points.
-func (m *Manager) revocationCleanup(sess *Session, active bool, handler RevocationHandler) RevocationCleanup {
+func (m *Manager) revocationCleanup(sess *Session, active bool, handler RevocationHandler, reason RevocationReason) RevocationCleanup {
 	return RevocationCleanup(func() {
-		runRevocation(revocationWork{session: sess, reason: RevocationRevoked, handler: handler, notify: active})
+		runRevocation(revocationWork{session: sess, reason: reason, handler: handler, notify: active})
 	})
 }
 

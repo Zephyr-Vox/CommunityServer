@@ -14,7 +14,7 @@ import (
 )
 
 var (
-	// ErrSelfAction is returned when a user kicks, bans or deletes themselves.
+	// ErrSelfAction is returned when a user bans or deletes themselves.
 	ErrSelfAction = errors.New("auth: cannot act on yourself")
 	// ErrInvalidPagination is returned when limit/offset query parameters are
 	// missing, malformed or out of range.
@@ -58,9 +58,9 @@ func (s *UserService) SetStateCommandRuntime(runtime *StateMutationRuntime) {
 	s.runtime = runtime
 }
 
-// SetConnectionRevoker installs the lifecycle owner used to linearize kick,
-// ban, and account-deletion teardown with their account publications. Server
-// assembly calls it before routes accept requests.
+// SetConnectionRevoker installs the lifecycle owner used to linearize ban and
+// account-deletion teardown with their account publications. Server assembly
+// calls it before routes accept requests.
 func (s *UserService) SetConnectionRevoker(revoker ConnectionRevoker) {
 	s.connections = revoker
 }
@@ -292,83 +292,6 @@ func isOwner(ctx context.Context, roles *store.RoleStore, userID int64) (bool, e
 	return false, nil
 }
 
-// Kick bumps auth_version and deletes every session in one transaction, then
-// disconnects the user's active control connections so all issued tokens die
-// immediately. Presence is derived by realtime connection lifecycle.
-func (s *UserService) Kick(ctx context.Context, actorID, userID int64) error {
-	if actorID == userID {
-		return ErrSelfAction
-	}
-	if s.runtime != nil {
-		_, err := s.runtime.Run(ctx, []int64{actorID, userID}, func(commandCtx context.Context, txStores *store.Stores) (AccountMutationResult, error) {
-			if err := requireServerPermission(commandCtx, txStores, actorID, rbac.PermUserKick); err != nil {
-				return AccountMutationResult{}, err
-			}
-			if _, err := txStores.Users.GetUserByID(commandCtx, userID); err != nil {
-				return AccountMutationResult{}, err
-			}
-			owner, err := isOwner(commandCtx, txStores.Roles, userID)
-			if err != nil {
-				return AccountMutationResult{}, err
-			}
-			if owner {
-				return AccountMutationResult{}, ErrOwnerProtected
-			}
-			if err := txStores.Users.BumpAuthVersion(commandCtx, userID); err != nil {
-				return AccountMutationResult{}, err
-			}
-			if err := txStores.Sessions.DeleteUserSessions(commandCtx, userID); err != nil {
-				return AccountMutationResult{}, err
-			}
-			return AccountMutationResult{
-				Change:             StateChange{UserID: userID},
-				PreparePublication: accountTeardownPreparation(s.connections, userID, "kicked"),
-			}, nil
-		})
-		if err != nil {
-			return err
-		}
-		if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
-			return nil
-		}
-		return nil
-	}
-	unlock := s.principals.LockMutation(actorID, userID)
-	defer unlock()
-	release, err := acquireMutation(ctx, s.gate)
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := runTx(ctx, s.stores, func(tx *store.Stores) error {
-		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserKick); err != nil {
-			return err
-		}
-		// Owner transfer holds this same user barrier. Rechecking after the
-		// lock and inside this transaction prevents a target promoted while a
-		// moderation request was waiting from being kicked.
-		if _, err := tx.Users.GetUserByID(ctx, userID); err != nil {
-			return err
-		}
-		owner, err := isOwner(ctx, tx.Roles, userID)
-		if err != nil {
-			return err
-		}
-		if owner {
-			return ErrOwnerProtected
-		}
-		if err := tx.Users.BumpAuthVersion(ctx, userID); err != nil {
-			return err
-		}
-		return tx.Sessions.DeleteUserSessions(ctx, userID)
-	}); err != nil {
-		return err
-	}
-	s.disconnectUser(userID, "kicked")
-	s.principals.Invalidate(userID)
-	return nil
-}
-
 // Ban soft-bans a user and clears the principal cache; the resolver rejects
 // the next request with 403.
 func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
@@ -426,7 +349,8 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserUpdate); err != nil {
 			return err
 		}
-		// See Kick: transfer and account mutation must serialize on the target.
+		// Transfer and account mutation must serialize on the target so a
+		// concurrent promotion to owner is observed inside the transaction.
 		if _, err := tx.Users.GetUserByID(ctx, userID); err != nil {
 			return err
 		}
@@ -574,7 +498,7 @@ func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserDelete); err != nil {
 			return err
 		}
-		// See Kick: deletion must observe owner status after any pending transfer.
+		// Deletion must observe owner status after any pending transfer.
 		user, err := tx.Users.GetUserByID(ctx, userID)
 		if err != nil {
 			return err

@@ -102,6 +102,7 @@ func (a *App) routes(e *echo.Echo) error {
 	apiGroup.GET("/channels/:id", channel.GetChannelHandler(a.channels), authed()...)
 	apiGroup.PATCH("/channels/:id", channel.UpdateChannelHandler(a.channels), authed()...)
 	apiGroup.DELETE("/channels/:id", channel.DeleteChannelHandler(a.channels), authed()...)
+	apiGroup.POST("/channels/:id/members/:user_id/kick", channel.KickVoiceMemberHandler(a.channels), authed()...)
 	apiGroup.GET("/mutes", moderation.ListHandler(a.moderation), authed()...)
 	apiGroup.POST("/mutes", moderation.CreateHandler(a.moderation), authed()...)
 	apiGroup.PATCH("/mutes/:id", moderation.UpdateHandler(a.moderation), authed()...)
@@ -128,7 +129,6 @@ func (a *App) routes(e *echo.Echo) error {
 	// before current permission changes reject the original command's result.
 	users.PATCH("/:id", auth.UpdateUserHandler(a.users), authed()...)
 	users.POST("/:id/password", auth.ResetUserPasswordHandler(a.authSvc), authed()...)
-	users.POST("/:id/kick", auth.KickUserHandler(a.users), authed()...)
 	users.POST("/:id/ban", auth.BanUserHandler(a.users), authed()...)
 	users.POST("/:id/unban", auth.UnbanUserHandler(a.users), authed()...)
 	users.DELETE("/:id", auth.DeleteUserHandler(a.users), authed()...)

@@ -619,7 +619,7 @@ func TestManagerRevokeRecoversPriorExpiryDrain(t *testing.T) {
 		t.Fatalf("Purge = %d, want 1", n)
 	}
 
-	drain, cleanup, err := m.RevokeStagedForPublication(info.ID, info.UserID)
+	drain, cleanup, err := m.RevokeStagedForPublication(info.ID, info.UserID, protocol.RevocationRevoked)
 	if !errors.Is(err, protocol.ErrSessionNotFound) {
 		t.Fatalf("RevokeStagedForPublication = %v, want ErrSessionNotFound", err)
 	}
@@ -642,7 +642,7 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cleanup, err := m.RevokeStaged(sess.ID, 7)
+	cleanup, err := m.RevokeStaged(sess.ID, 7, protocol.RevocationRevoked)
 	if err != nil {
 		t.Fatalf("staged revoke = %v", err)
 	}
@@ -652,7 +652,7 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 	if _, ok := m.Get(sess.ID); ok {
 		t.Fatal("session remained in Manager indexes after staged revoke")
 	}
-	if _, err := m.RevokeStaged(sess.ID, 7); !errors.Is(err, protocol.ErrSessionNotFound) {
+	if _, err := m.RevokeStaged(sess.ID, 7, protocol.RevocationRevoked); !errors.Is(err, protocol.ErrSessionNotFound) {
 		t.Fatalf("repeated staged revoke = %v, want ErrSessionNotFound", err)
 	}
 	cleanup()
@@ -661,7 +661,7 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.RevokeStaged(foreign.ID, 7); !errors.Is(err, protocol.ErrSessionNotOwned) {
+	if _, err := m.RevokeStaged(foreign.ID, 7, protocol.RevocationRevoked); !errors.Is(err, protocol.ErrSessionNotOwned) {
 		t.Fatalf("foreign staged revoke = %v, want ErrSessionNotOwned", err)
 	}
 }

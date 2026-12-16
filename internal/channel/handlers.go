@@ -442,6 +442,83 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
+// KickVoiceMemberHandler handles POST /api/v1/channels/:id/members/:user_id/kick.
+// The route must be mounted behind AuthN; Service reauthorizes member.kick at
+// the exact channel scope and revokes only the target's voice session without
+// terminating their control connection or login session.
+//
+// Errors:
+//   - request.invalid_parameters: malformed channel or user ID, or missing Idempotency-Key
+//   - request.idempotency_mismatch: Idempotency-Key reused for a different request
+//   - user.self_action: cannot kick yourself
+//   - user.not_found: target user does not exist
+//   - channel.not_found: channel does not exist or is invisible to the actor
+//   - channel.not_voice: target channel is not a voice channel
+//   - rbac.forbidden: missing member.kick permission at channel scope
+//   - rbac.protected_target: target is owner or at/above actor rank
+//   - voice.not_in_channel: target is not currently in this voice channel
+func KickVoiceMemberHandler(svc *Service) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
+		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		channelID, err := pathID(c.Param("id"))
+		if err != nil {
+			return api.InvalidField("id", "must be a positive decimal snowflake ID")
+		}
+		targetUserID, err := pathID(c.Param("user_id"))
+		if err != nil {
+			return api.InvalidField("user_id", "must be a positive decimal snowflake ID")
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v1/channels/:id/members/:user_id/kick",
+			[]realtime.CanonicalField{
+				{Name: "id", Value: strconv.FormatInt(channelID, 10)},
+				{Name: "user_id", Value: strconv.FormatInt(targetUserID, 10)},
+			},
+			nil,
+			struct{}{},
+		)
+		if err != nil {
+			return err
+		}
+		ctx, replayed, err := prepareHTTPMutation(c, svc, key, identity)
+		if err != nil {
+			return err
+		}
+		if replayed {
+			return nil
+		}
+		state, err := svc.KickVoiceMember(ctx, principal.UserID, channelID, targetUserID)
+		if state.Replay != nil {
+			return commandhttp.ReplayDurable(c, *state.Replay)
+		}
+		switch {
+		case errors.Is(err, ErrTargetNotFound):
+			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
+		case errors.Is(err, ErrVoiceKickUserNotFound):
+			return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
+		case errors.Is(err, ErrVoiceNotChannel):
+			return api.NewError(api.CodeChannelNotVoice, http.StatusBadRequest, "channel is not a voice channel")
+		case errors.Is(err, ErrVoiceKickSelf):
+			return api.NewError(api.CodeUserSelfAction, http.StatusBadRequest, "cannot kick yourself")
+		case errors.Is(err, ErrVoiceRankProtected):
+			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "kick target is protected")
+		case errors.Is(err, ErrPermissionRequired):
+			return echo.ErrForbidden
+		case errors.Is(err, ErrVoiceNotInChannel):
+			return api.NewError(api.CodeVoiceNotInChannel, http.StatusConflict, "user is not in this voice channel")
+		case err != nil:
+			return err
+		}
+		setStateHeaders(c, state)
+		return commandhttp.NoContent(c, http.StatusNoContent)
+	})
+}
+
 // ListGroupAccessHandler handles GET /api/v1/groups/:id/access. The route must
 // be mounted behind AuthN; Service checks visibility and group.manage at the
 // exact group scope.

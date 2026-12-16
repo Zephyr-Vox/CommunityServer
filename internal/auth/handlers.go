@@ -453,54 +453,6 @@ func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 	})
 }
 
-// KickUserHandler handles POST /api/v1/users/:id/kick. The route must be
-// mounted behind AuthN and checks user.kick inside the sequencer.
-func KickUserHandler(svc *UserService) echo.HandlerFunc {
-	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
-		key, err := idempotencyKey(c)
-		if err != nil {
-			return err
-		}
-		id, err := parsePathID(c)
-		if err != nil {
-			return api.InvalidField("id", "must be a positive integer")
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/users/:id/kick", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
-		if err != nil {
-			return err
-		}
-		ctx, state, replayed, err := prepareAccountHTTPMutation(c, svc.runtime, key, identity)
-		if err != nil {
-			return err
-		}
-		if replayed {
-			return nil
-		}
-		ctx = withAccountResponseBuilder(ctx, func(any) (realtime.HTTPMutationResponse, error) {
-			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
-		})
-		if err := svc.Kick(ctx, p.UserID, id); err != nil {
-			switch {
-			case errors.Is(err, ErrSelfAction):
-				return api.NewError(api.CodeUserSelfAction, http.StatusBadRequest, "cannot kick yourself")
-			case errors.Is(err, store.ErrNotFound):
-				return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
-			case errors.Is(err, ErrOwnerProtected):
-				return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "owner is protected")
-			case errors.Is(err, ErrPermissionRequired):
-				return echo.ErrForbidden
-			default:
-				return err
-			}
-		}
-		if state != nil && state.Replay != nil {
-			return commandhttp.ReplayDurable(c, *state.Replay)
-		}
-		setAccountStateHeaders(c, state)
-		return api.NoContent(c, http.StatusNoContent)
-	})
-}
-
 // BanUserHandler handles POST /api/v1/users/:id/ban. The route must be
 // mounted behind AuthN and checks user.update inside the sequencer.
 func BanUserHandler(svc *UserService) echo.HandlerFunc {

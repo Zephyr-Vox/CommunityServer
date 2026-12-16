@@ -1244,41 +1244,31 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	defer c.releaseUser(expected.UserID, user)
 	user.mu.Lock()
 	defer user.mu.Unlock()
-	sameSessionInChannel := user.voice != nil &&
-		user.voice.VoiceSessionID == expected.VoiceSessionID &&
-		user.voice.ChannelID == expected.ChannelID
-	if !sameVoiceAuthority(user.voice, &expected) && !sameSessionInChannel {
-		if user.voiceTombstone == nil || user.voiceTombstone.authority != expected {
-			return VoiceAuthority{}, false, nil, nil, nil
-		}
-		drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
-		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
-			return VoiceAuthority{}, false, nil, nil, err
-		}
-		removed := user.voiceTombstone.authority
-		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
-		user.voiceTombstone = nil
-		user.updateVoicePinLocked()
-		returnDrain := func() {
-			if drain != nil {
-				drain()
-			}
-			if acquireRelay {
-				releaseRelay()
-			}
-			releaseOnReturn = false
-		}
-		releaseOnReturn = false
-		return removed, true, returnDrain, cleanup, nil
+	var removed VoiceAuthority
+	fromTombstone := false
+	switch {
+	case sameVoiceAuthority(user.voice, &expected) ||
+		(user.voice != nil && user.voice.VoiceSessionID == expected.VoiceSessionID && user.voice.ChannelID == expected.ChannelID):
+		removed = *user.voice
+	case user.voiceTombstone != nil &&
+		user.voiceTombstone.authority.VoiceSessionID == expected.VoiceSessionID &&
+		user.voiceTombstone.authority.ChannelID == expected.ChannelID:
+		removed = user.voiceTombstone.authority
+		fromTombstone = true
+	default:
+		return VoiceAuthority{}, false, nil, nil, nil
 	}
-	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
+	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID, UDPVoiceRevocationReason(reason))
 	if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 		return VoiceAuthority{}, false, nil, nil, err
 	}
-	user.stopDetachTimerLocked()
-	removed := *user.voice
+	if fromTombstone {
+		user.voiceTombstone = nil
+	} else {
+		user.stopDetachTimerLocked()
+		user.voice = nil
+	}
 	user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
-	user.voice = nil
 	user.updateVoicePinLocked()
 	returnDrain := func() {
 		if drain != nil {
@@ -1656,6 +1646,29 @@ func outcomeForReason(reason string) string {
 	}
 }
 
+// UDPVoiceRevocationReason maps a control-plane voice teardown reason to the
+// canonical ZVX1 0x05 REVOCATION byte shared with clients.
+func UDPVoiceRevocationReason(reason string) protocol.RevocationReason {
+	switch reason {
+	case "session_replaced":
+		return protocol.RevocationReplaced
+	case "kicked":
+		return protocol.RevocationKicked
+	case "banned":
+		return protocol.RevocationBanned
+	case "udp_timeout", "detach_timeout":
+		return protocol.RevocationExpired
+	case "channel_deleted":
+		return protocol.RevocationChannelDeleted
+	case "channel_access_lost":
+		return protocol.RevocationAccessLost
+	case "left", "logged_out", "account_deleted", "refresh_reused", "password_changed", "password_reset":
+		return protocol.RevocationLeft
+	default:
+		return protocol.RevocationRevoked
+	}
+}
+
 // beginDisconnectLocked claims one connection's teardown. Caller must hold
 // user.mu. Abnormal disconnects detach the owned voice authority into the 15s
 // grace window instead of destroying its live UDP session; voluntary closures,
@@ -1775,7 +1788,7 @@ func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason 
 			}
 		}
 	}
-	// Security redline: revocation (logout/kick/ban/password_changed/delete)
+	// Security redline: revocation (logout/ban/password_changed/delete)
 	// must also revoke any matching detached voice session at 0ms.
 	if user.voice != nil && user.voice.State == VoiceAuthorityDetached && matchDetachedVoice != nil && matchDetachedVoice(user.voice.LoginSessionID) {
 		user.stopDetachTimerLocked()
