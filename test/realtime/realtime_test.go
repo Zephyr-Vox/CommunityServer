@@ -31,13 +31,13 @@ func TestStateStoreCopiesProjectionAndBuildsCandidate(t *testing.T) {
 	groupID := int64(10)
 	projection := &store.StateProjection{
 		Users: []db.User{{
-			ID:           1,
-			Username:     "alice",
-			PasswordHash: "must-not-reach-state-store",
-			Nickname:     "Alice",
-			Avatar:       sql.NullString{String: avatar, Valid: true},
-			CreatedAt:    1,
-			UpdatedAt:    1,
+			ID:         1,
+			AuthSource: store.AuthSourceLocal,
+			Username:   "alice",
+			Nickname:   "Alice",
+			Avatar:     sql.NullString{String: avatar, Valid: true},
+			CreatedAt:  1,
+			UpdatedAt:  1,
 		}},
 		Groups: []db.ChannelGroup{{ID: groupID, Name: "General", Visibility: "public", Version: 1}},
 		Channels: []db.Channel{{

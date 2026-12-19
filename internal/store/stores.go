@@ -14,6 +14,8 @@ type Stores struct {
 
 	// Users manages user accounts.
 	Users *UserStore
+	// ZephyrPass manages external ZephyrPass account metadata and ticket replay markers.
+	ZephyrPass *ZephyrPassStore
 	// Roles manages role definitions and server permission configuration.
 	Roles *RoleStore
 	// Installation manages the singleton bootstrap marker.
@@ -48,6 +50,7 @@ func New(conn *sql.DB, idGen *snowflake.IDGenerator, now func() int64) *Stores {
 	return &Stores{
 		conn:                    conn,
 		Users:                   &UserStore{conn: conn, q: q, idGen: idGen, now: now},
+		ZephyrPass:              &ZephyrPassStore{q: q, now: now},
 		Roles:                   roles,
 		Installation:            &InstallationStore{q: q},
 		Channels:                &ChannelStore{q: q, idGen: idGen, now: now},
@@ -102,6 +105,7 @@ func (s *Stores) WithTx(tx *sql.Tx) *Stores {
 	return &Stores{
 		conn:                    nil,
 		Users:                   &UserStore{conn: nil, q: q, idGen: s.Users.idGen, now: s.Users.now},
+		ZephyrPass:              &ZephyrPassStore{q: q, now: s.Users.now},
 		Roles:                   roles,
 		Installation:            &InstallationStore{q: q},
 		Channels:                &ChannelStore{q: q, idGen: s.Channels.idGen, now: s.Channels.now},

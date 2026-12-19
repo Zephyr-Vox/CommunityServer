@@ -108,8 +108,9 @@ func (a *App) routes(e *echo.Echo) error {
 	apiGroup.DELETE("/mutes/:id", moderation.DeleteHandler(a.moderation), authed()...)
 
 	authGroup := apiGroup.Group("/auth")
-	authGroup.POST("/register", auth.RegisterHandler(a.register), auth.IPRateLimit(a.cfg.LoginRateLimit))
-	authGroup.POST("/login", auth.LoginHandler(a.authSvc), auth.IPRateLimit(a.cfg.LoginRateLimit))
+	authGroup.POST("/local/register", auth.RegisterHandler(a.register), auth.IPRateLimit(a.cfg.LoginRateLimit))
+	authGroup.POST("/local/login", auth.LoginHandler(a.authSvc), auth.IPRateLimit(a.cfg.LoginRateLimit))
+	authGroup.POST("/zephyrpass/login", auth.ZephyrPassLoginHandler(a.zpSvc), auth.IPRateLimit(a.cfg.LoginRateLimit))
 	authGroup.POST("/refresh", auth.RefreshHandler(a.authSvc))
 	authGroup.POST("/logout", auth.LogoutHandler(a.authSvc))
 
@@ -119,6 +120,7 @@ func (a *App) routes(e *echo.Echo) error {
 	me.POST("/avatar", image.UploadAvatarHandler(a.avatar), authed()...)
 	me.DELETE("/avatar", image.DeleteAvatarHandler(a.avatar), authed()...)
 	me.POST("/password", auth.MePasswordHandler(a.authSvc), authed()...)
+	me.POST("/profile/sync", auth.SyncProfileHandler(a.zpSvc), authed()...)
 
 	users := apiGroup.Group("/users")
 	users.GET("", auth.ListUsersHandler(a.users), authed(rbacecho.Require(authz, rbac.PermUserRead))...)
@@ -149,7 +151,8 @@ func (a *App) routes(e *echo.Echo) error {
 	owner.POST("/transfer", rbaccontrol.TransferOwnerHandler(rbacSvc), authed()...)
 
 	admin := apiGroup.Group("/admin")
-	admin.POST("/activate", auth.ActivateHandler(a.activate), auth.IPRateLimit(a.cfg.LoginRateLimit))
+	admin.POST("/activate/local", auth.ActivateHandler(a.activate), auth.IPRateLimit(a.cfg.LoginRateLimit))
+	admin.POST("/activate/zephyrpass", auth.ActivateZephyrPassHandler(a.activate), auth.IPRateLimit(a.cfg.LoginRateLimit))
 	admin.GET("/metrics", a.metricsHandler(), authed(rbacecho.Require(authz, rbac.PermServerMetrics))...)
 	admin.GET("/invites", auth.InviteListHandler(a.invites), authed(rbacecho.Require(authz, rbac.PermInviteManage))...)
 	admin.POST("/invites", auth.InviteCreateHandler(a.invites), authed()...)

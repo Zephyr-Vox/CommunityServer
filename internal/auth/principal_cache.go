@@ -14,8 +14,11 @@ import (
 
 // PrincipalSnapshot is the cached identity state of a user.
 type PrincipalSnapshot struct {
-	Bindings []rbac.RoleBinding
-	Banned   bool
+	Bindings   []rbac.RoleBinding
+	AuthSource string
+	// RemoteStatus mirrors zephyrpass_accounts.remote_status for external users.
+	RemoteStatus string
+	Banned       bool
 	// AuthVersion lets resolvers reject access tokens issued before a
 	// password change or explicit account-wide revocation.
 	AuthVersion int64
@@ -30,9 +33,30 @@ type PrincipalSnapshot struct {
 // snapshots. Its loader resolves roles, ban state, and active login sessions
 // from one read transaction; concurrent misses for the same user are coalesced.
 type PrincipalCache struct {
-	c     *cache.Cache[int64, PrincipalSnapshot]
-	locks *principalLocks
-	now   func() int64
+	c        *cache.Cache[int64, PrincipalSnapshot]
+	locks    *principalLocks
+	authMode AuthMode
+	now      func() int64
+}
+
+// SetAuthMode configures which auth sources PrincipalResolver and
+// ConnectionAuthenticator accept. Defaults to AuthModeHybrid when unset.
+func (p *PrincipalCache) SetAuthMode(mode AuthMode) {
+	if p == nil {
+		return
+	}
+	if mode == "" {
+		mode = AuthModeHybrid
+	}
+	p.authMode = mode
+}
+
+// AllowsAuthSource reports whether authSource is enabled by the configured auth mode.
+func (p *PrincipalCache) AllowsAuthSource(authSource string) bool {
+	if p == nil || p.authMode == "" {
+		return AuthModeHybrid.AllowsSource(authSource)
+	}
+	return p.authMode.AllowsSource(authSource)
 }
 
 // NewPrincipalCache builds a principal cache with the given TTL.
@@ -56,6 +80,14 @@ func NewPrincipalCache(stores *store.Stores, ttl time.Duration) *PrincipalCache 
 		if err != nil {
 			return PrincipalSnapshot{}, err
 		}
+		remoteStatus := "active"
+		if user.AuthSource == store.AuthSourceZephyrPass {
+			acct, err := txStores.ZephyrPass.GetByUserID(ctx, userID)
+			if err != nil {
+				return PrincipalSnapshot{}, err
+			}
+			remoteStatus = acct.RemoteStatus
+		}
 		if err := tx.Commit(); err != nil {
 			return PrincipalSnapshot{}, err
 		}
@@ -64,10 +96,12 @@ func NewPrincipalCache(stores *store.Stores, ttl time.Duration) *PrincipalCache 
 			sessionExpiries[sess.ID] = sess.ExpiresAt
 		}
 		return PrincipalSnapshot{
-			Bindings:    toRoleBindings(bindings),
-			Banned:      user.BannedAt.Valid,
-			AuthVersion: user.AuthVersion,
-			Sessions:    sessionExpiries,
+			Bindings:     toRoleBindings(bindings),
+			AuthSource:   user.AuthSource,
+			RemoteStatus: remoteStatus,
+			Banned:       user.BannedAt.Valid,
+			AuthVersion:  user.AuthVersion,
+			Sessions:     sessionExpiries,
 		}, nil
 	}
 	nowFn := func() int64 { return time.Now().UnixMilli() }
@@ -79,8 +113,9 @@ func NewPrincipalCache(stores *store.Stores, ttl time.Duration) *PrincipalCache 
 			cache.WithTTL[int64, PrincipalSnapshot](ttl),
 			cache.WithLoader[int64, PrincipalSnapshot](loader),
 		),
-		locks: newPrincipalLocks(),
-		now:   nowFn,
+		locks:    newPrincipalLocks(),
+		authMode: AuthModeHybrid,
+		now:      nowFn,
 	}
 }
 

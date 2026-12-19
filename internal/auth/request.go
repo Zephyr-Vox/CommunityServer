@@ -23,11 +23,27 @@ type registerRequest struct {
 	Invite   string `json:"invite" validate:"omitempty,invite_code"`
 }
 
+type zephyrPassLoginRequest struct {
+	Ticket   string `json:"ticket" validate:"required"`
+	DeviceID string `json:"device_id" validate:"required,device_id"`
+	Invite   string `json:"invite" validate:"omitempty,invite_code"`
+}
+
+type syncProfileRequest struct {
+	Ticket string `json:"ticket" validate:"required"`
+}
+
 type activateRequest struct {
 	Code     string `json:"code" validate:"required,activation_code"`
 	Username string `json:"username" validate:"required,username"`
 	Password string `json:"password" validate:"required,password"`
 	Nickname string `json:"nickname" validate:"omitempty,max=32"`
+}
+
+type activateZephyrPassRequest struct {
+	Code     string `json:"code" validate:"required,activation_code"`
+	Ticket   string `json:"ticket" validate:"required"`
+	DeviceID string `json:"device_id" validate:"required,device_id"`
 }
 
 // activationIdentityRequest is the validated, code-free DTO hashed into the

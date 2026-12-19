@@ -43,10 +43,19 @@ func WireRegistrationMode(mode string) string {
 // RegisterService creates accounts and redeems invites atomically: user,
 // role binding and invite consumption either all commit or all roll back.
 type RegisterService struct {
-	stores  *store.Stores
-	mode    RegistrationMode
-	gate    MutationGate
-	runtime *StateMutationRuntime
+	stores   *store.Stores
+	mode     RegistrationMode
+	authMode AuthMode
+	gate     MutationGate
+	runtime  *StateMutationRuntime
+}
+
+// SetAuthMode configures whether local registration is permitted.
+func (s *RegisterService) SetAuthMode(mode AuthMode) {
+	if mode == "" {
+		mode = AuthModeHybrid
+	}
+	s.authMode = mode
 }
 
 // SetStateMutationGate installs the process-wide persistent mutation gate.
@@ -60,12 +69,15 @@ func (s *RegisterService) SetStateCommandRuntime(runtime *StateMutationRuntime) 
 
 // NewRegisterService returns a RegisterService.
 func NewRegisterService(stores *store.Stores, mode RegistrationMode) *RegisterService {
-	return &RegisterService{stores: stores, mode: mode}
+	return &RegisterService{stores: stores, mode: mode, authMode: AuthModeHybrid}
 }
 
 // Register validates the invite (invite mode), creates the user with the
 // granted role, and consumes the invite in a single transaction.
 func (s *RegisterService) Register(ctx context.Context, username, password, nickname, inviteCode string) (*db.User, error) {
+	if !s.authMode.AllowsLocal() {
+		return nil, ErrMethodDisabled
+	}
 	// 1) Resolve the granted role before touching the database. Open
 	//    registration always grants member; invite registration adopts a live,
 	//    non-owner role that still exists in the database.

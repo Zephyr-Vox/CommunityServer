@@ -20,7 +20,7 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// LoginHandler handles POST /api/v1/auth/login.
+// LoginHandler handles POST /api/v1/auth/local/login.
 func LoginHandler(svc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		var req loginRequest
@@ -31,6 +31,8 @@ func LoginHandler(svc *AuthService) echo.HandlerFunc {
 		result, err := svc.Login(c.Request().Context(), req.Username, req.Password, req.DeviceID)
 		if err != nil {
 			switch {
+			case errors.Is(err, ErrMethodDisabled):
+				return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
 			case errors.Is(err, ErrInvalidCredentials):
 				return api.NewError(api.CodeInvalidCredentials, http.StatusUnauthorized, "invalid credentials")
 			case errors.Is(err, ErrUserBanned):
@@ -53,6 +55,74 @@ func LoginHandler(svc *AuthService) echo.HandlerFunc {
 	}
 }
 
+// ZephyrPassLoginHandler handles POST /api/v1/auth/zephyrpass/login.
+func ZephyrPassLoginHandler(svc *ZephyrPassService) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		var req zephyrPassLoginRequest
+		if err := api.Bind(c, &req); err != nil {
+			return err
+		}
+		result, err := svc.Login(c.Request().Context(), req.Ticket, req.DeviceID, req.Invite)
+		if err != nil {
+			return mapAuthError(err)
+		}
+		return api.OK(c, http.StatusOK, loginResponse{
+			tokenResponse: tokenResponse{
+				AccessToken:       result.AccessToken,
+				RefreshToken:      result.RefreshToken,
+				AccessExpiresInMS: result.AccessExpiresInMS,
+				AccessExpiresAt:   result.AccessExpiresAt,
+				ServerTime:        result.ServerTime,
+			},
+			User: newUserResponse(result.User),
+		})
+	}
+}
+
+// SyncProfileHandler handles POST /api/v1/me/profile/sync for ZephyrPass-backed
+// accounts so online clients can push fresh profile snapshots silently.
+func SyncProfileHandler(svc *ZephyrPassService) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
+		var req syncProfileRequest
+		if err := api.Bind(c, &req); err != nil {
+			return err
+		}
+		user, err := svc.SyncProfile(c.Request().Context(), p.UserID, req.Ticket)
+		if err != nil {
+			return mapAuthError(err)
+		}
+		return api.OK(c, http.StatusOK, newUserResponse(user))
+	})
+}
+
+// mapAuthError translates shared ZephyrPass/auth sentinel errors to Protocol v1 HTTP errors.
+func mapAuthError(err error) error {
+	switch {
+	case errors.Is(err, ErrMethodDisabled):
+		return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
+	case errors.Is(err, ErrManagedExternally):
+		return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+	case errors.Is(err, ErrRemoteAccountUnavailable):
+		return api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
+	case errors.Is(err, ErrUserBanned):
+		return api.NewError(api.CodeAccountBanned, http.StatusForbidden, "account banned")
+	case errors.Is(err, ErrInviteRequired):
+		return api.NewError(api.CodeInviteRequired, http.StatusBadRequest, "invite code required")
+	case errors.Is(err, ErrInvalidInvite):
+		return api.NewError(api.CodeInviteInvalid, http.StatusBadRequest, "invalid invite code")
+	case errors.Is(err, ErrTicketExpired):
+		return api.NewError(api.CodeTicketExpired, http.StatusUnauthorized, "zephyrpass ticket expired")
+	case errors.Is(err, ErrTicketInvalid):
+		return api.NewError(api.CodeTicketInvalid, http.StatusUnauthorized, "invalid zephyrpass ticket")
+	case errors.Is(err, ErrTokenRevoked):
+		return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "session revoked")
+	case errors.Is(err, store.ErrNotFound):
+		return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
+	default:
+		return err
+	}
+}
+
 // RefreshHandler handles POST /api/v1/auth/refresh. It requires an
 // Idempotency-Key header so transient response loss can be retried safely
 // within the 30-second rotation grace window without tripping reuse detection.
@@ -70,6 +140,10 @@ func RefreshHandler(svc *AuthService) echo.HandlerFunc {
 		pair, err := svc.Refresh(c.Request().Context(), req.RefreshToken, key)
 		if err != nil {
 			switch {
+			case errors.Is(err, ErrMethodDisabled):
+				return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
+			case errors.Is(err, ErrRemoteAccountUnavailable):
+				return api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
 			case errors.Is(err, ErrRefreshReused):
 				return api.NewError(api.CodeRefreshReused, http.StatusUnauthorized, "refresh token reused")
 			case errors.Is(err, ErrInvalidRefresh):
@@ -132,7 +206,7 @@ func bearerToken(header string) (string, bool) {
 	return token, token != ""
 }
 
-// RegisterHandler handles POST /api/v1/auth/register. It never issues tokens:
+// RegisterHandler handles POST /api/v1/auth/local/register. It never issues tokens:
 // the client signs in afterwards with the same credentials.
 func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
@@ -148,7 +222,7 @@ func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, http.MethodPost, "/api/v1/auth/register", req)
+		identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, http.MethodPost, "/api/v1/auth/local/register", req)
 		if err != nil {
 			return err
 		}
@@ -173,6 +247,8 @@ func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 		}
 		if err != nil {
 			switch {
+			case errors.Is(err, ErrMethodDisabled):
+				return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
 			case errors.Is(err, ErrInvalidInvite):
 				return api.NewError(api.CodeInviteInvalid, http.StatusBadRequest, "invalid invite code")
 			case errors.Is(err, ErrUsernameTaken):
@@ -186,7 +262,7 @@ func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 	}
 }
 
-// ActivateHandler handles POST /api/v1/admin/activate. It is intentionally
+// ActivateHandler handles POST /api/v1/admin/activate/local. It is intentionally
 // unauthenticated: the endpoint exists precisely before any account does.
 func ActivateHandler(mgr *ActivationManager) echo.HandlerFunc {
 	return func(c *echo.Context) error {
@@ -201,27 +277,64 @@ func ActivateHandler(mgr *ActivationManager) echo.HandlerFunc {
 
 		result, err := mgr.Activate(c.Request().Context(), key, req.Code, req.Username, req.Password, req.Nickname)
 		if err != nil {
-			switch {
-			case errors.Is(err, ErrInvalidActivationCode):
-				return api.NewError(api.CodeActivationInvalid, http.StatusForbidden, "invalid activation code")
-			case errors.Is(err, ErrOwnerAlreadyExists):
-				return api.NewError(api.CodeOwnerAlreadyExists, http.StatusConflict, "owner already exists")
-			case errors.Is(err, realtime.ErrIdempotencyMismatch):
-				return api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
-			case errors.Is(err, ErrActivationIdempotencyKey):
-				return api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
-			default:
-				return err
-			}
+			return mapActivationError(err)
 		}
-		if result.SyncRequired {
-			c.Response().Header().Set("X-Zephyr-Command-ID", strconv.FormatInt(result.CommandID, 10))
-			c.Response().Header().Set("X-Zephyr-Sync-Required", "true")
-		} else {
-			commandhttp.SetStateCommandHeaders(c, result.CommandID, result.Checkpoint, result.StateCursor)
-		}
-		return api.OK(c, http.StatusCreated, newUserResponse(result.User))
+		return respondActivation(c, result)
 	}
+}
+
+// ActivateZephyrPassHandler handles POST /api/v1/admin/activate/zephyrpass.
+func ActivateZephyrPassHandler(mgr *ActivationManager) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		var req activateZephyrPassRequest
+		if err := api.Bind(c, &req); err != nil {
+			return err
+		}
+		result, err := mgr.ActivateZephyrPass(c.Request().Context(), key, req.Code, req.Ticket, req.DeviceID)
+		if err != nil {
+			return mapActivationError(err)
+		}
+		return respondActivation(c, result)
+	}
+}
+
+// mapActivationError translates activation errors to Protocol v1 HTTP responses.
+func mapActivationError(err error) error {
+	switch {
+	case errors.Is(err, ErrMethodDisabled):
+		return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
+	case errors.Is(err, ErrInvalidActivationCode):
+		return api.NewError(api.CodeActivationInvalid, http.StatusForbidden, "invalid activation code")
+	case errors.Is(err, ErrOwnerAlreadyExists):
+		return api.NewError(api.CodeOwnerAlreadyExists, http.StatusConflict, "owner already exists")
+	case errors.Is(err, ErrTicketExpired):
+		return api.NewError(api.CodeTicketExpired, http.StatusUnauthorized, "zephyrpass ticket expired")
+	case errors.Is(err, ErrTicketInvalid):
+		return api.NewError(api.CodeTicketInvalid, http.StatusUnauthorized, "invalid zephyrpass ticket")
+	case errors.Is(err, ErrRemoteAccountUnavailable):
+		return api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
+	case errors.Is(err, realtime.ErrIdempotencyMismatch):
+		return api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
+	case errors.Is(err, ErrActivationIdempotencyKey):
+		return api.InvalidField("Idempotency-Key", "must be 16-64 characters using letters, digits, underscore, or hyphen")
+	default:
+		return err
+	}
+}
+
+// respondActivation writes state headers and the 201 user response shared by both activation endpoints.
+func respondActivation(c *echo.Context, result ActivationResult) error {
+	if result.SyncRequired {
+		c.Response().Header().Set("X-Zephyr-Command-ID", strconv.FormatInt(result.CommandID, 10))
+		c.Response().Header().Set("X-Zephyr-Sync-Required", "true")
+	} else {
+		commandhttp.SetStateCommandHeaders(c, result.CommandID, result.Checkpoint, result.StateCursor)
+	}
+	return api.OK(c, http.StatusCreated, newUserResponse(result.User))
 }
 
 // InviteCreateHandler handles POST /api/v1/admin/invites. The route must be
@@ -304,6 +417,7 @@ func MeHandler(users *store.UserStore, authz *rbac.Authorizer) echo.HandlerFunc 
 		}
 		return api.OK(c, http.StatusOK, meResponse{
 			userResponse: newUserResponse(user),
+			AuthSource:   user.AuthSource,
 			Permissions:  permissionStrings,
 		})
 	})
@@ -338,6 +452,9 @@ func GetUserHandler(svc *UserService) echo.HandlerFunc {
 			return api.InvalidField("id", "must be a positive integer")
 		}
 		user, err := svc.Get(c.Request().Context(), id)
+		if errors.Is(err, ErrManagedExternally) {
+			return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
 		}
@@ -389,6 +506,9 @@ func UpdateUserHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
+		if errors.Is(err, ErrManagedExternally) {
+			return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
 		}
@@ -434,6 +554,9 @@ func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
 		})
 		if err := svc.ResetPassword(ctx, p.UserID, id, req.Password); err != nil {
+			if errors.Is(err, ErrManagedExternally) {
+				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+			}
 			if errors.Is(err, store.ErrNotFound) {
 				return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
 			}
@@ -677,6 +800,9 @@ func MeProfileHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
+		if errors.Is(err, ErrManagedExternally) {
+			return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+		}
 		if err != nil {
 			return err
 		}
@@ -712,6 +838,9 @@ func MePasswordHandler(svc *AuthService) echo.HandlerFunc {
 			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
 		})
 		if err := svc.ChangeOwnPassword(ctx, p.UserID, req.OldPassword, req.NewPassword); err != nil {
+			if errors.Is(err, ErrManagedExternally) {
+				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+			}
 			if errors.Is(err, ErrWrongPassword) {
 				return api.NewError(api.CodeInvalidPassword, http.StatusBadRequest, "wrong current password")
 			}

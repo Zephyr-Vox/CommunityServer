@@ -3,8 +3,8 @@
 
 CREATE TABLE IF NOT EXISTS users (
     id            INTEGER PRIMARY KEY CHECK (id > 0),
-    username      TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT    NOT NULL,
+    auth_source   TEXT    NOT NULL CHECK (auth_source IN ('local', 'zephyrpass')),
+    username      TEXT    NOT NULL,
     nickname      TEXT    NOT NULL,
     avatar        TEXT,
     auth_version  INTEGER NOT NULL DEFAULT 0 CHECK (auth_version >= 0),
@@ -13,6 +13,36 @@ CREATE TABLE IF NOT EXISTS users (
     created_at    INTEGER NOT NULL CHECK (created_at >= 0),
     updated_at    INTEGER NOT NULL CHECK (updated_at >= 0)
 ) STRICT;
+
+-- Only local accounts enforce case-insensitive username uniqueness; ZephyrPass
+-- cached usernames may temporarily collide during concurrent remote renames.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_local_username
+    ON users(username COLLATE NOCASE) WHERE auth_source = 'local';
+CREATE INDEX IF NOT EXISTS idx_users_username_nocase
+    ON users(username COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS local_credentials (
+    user_id       INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    password_hash TEXT    NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS zephyrpass_accounts (
+    user_id             INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    sub                 TEXT    NOT NULL UNIQUE,
+    avatar_hash         TEXT,
+    profile_version     INTEGER NOT NULL DEFAULT 0 CHECK (profile_version >= 0),
+    remote_status       TEXT    NOT NULL DEFAULT 'active',
+    remote_auth_version INTEGER NOT NULL DEFAULT 0 CHECK (remote_auth_version >= 0),
+    synced_at           INTEGER NOT NULL CHECK (synced_at >= 0)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS consumed_ticket_jtis (
+    jti        TEXT    PRIMARY KEY,
+    expires_at INTEGER NOT NULL CHECK (expires_at >= 0)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_consumed_ticket_jtis_expires
+    ON consumed_ticket_jtis(expires_at);
 
 CREATE TABLE IF NOT EXISTS roles (
     key          TEXT    PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 64),
@@ -166,9 +196,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS moderation_mutes_channel_unique
     ON moderation_mutes(channel_id, user_id, kind) WHERE scope_type = 'channel';
 
 CREATE TABLE IF NOT EXISTS installation_state (
-    id              INTEGER PRIMARY KEY CHECK (id = 1),
-    installation_id TEXT    NOT NULL UNIQUE CHECK (length(installation_id) = 32 AND installation_id NOT GLOB '*[^0-9a-f]*'),
-    initialized     INTEGER NOT NULL DEFAULT 0 CHECK (initialized IN (0, 1))
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    installation_id   TEXT    NOT NULL UNIQUE CHECK (length(installation_id) = 32 AND installation_id NOT GLOB '*[^0-9a-f]*'),
+    initialized       INTEGER NOT NULL DEFAULT 0 CHECK (initialized IN (0, 1)),
+    zephyrpass_issuer TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS sessions (

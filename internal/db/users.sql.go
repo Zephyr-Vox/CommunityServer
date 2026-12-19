@@ -37,27 +37,42 @@ func (q *Queries) CountUsers(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const createLocalCredential = `-- name: CreateLocalCredential :exec
+INSERT INTO local_credentials (user_id, password_hash)
+VALUES (?, ?)
+`
+
+type CreateLocalCredentialParams struct {
+	UserID       int64  `json:"user_id"`
+	PasswordHash string `json:"password_hash"`
+}
+
+func (q *Queries) CreateLocalCredential(ctx context.Context, arg CreateLocalCredentialParams) error {
+	_, err := q.db.ExecContext(ctx, createLocalCredential, arg.UserID, arg.PasswordHash)
+	return err
+}
+
 const createUser = `-- name: CreateUser :one
-INSERT INTO users (id, username, password_hash, nickname, avatar, created_at, updated_at)
+INSERT INTO users (id, auth_source, username, nickname, avatar, created_at, updated_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
-RETURNING id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type CreateUserParams struct {
-	ID           int64          `json:"id"`
-	Username     string         `json:"username"`
-	PasswordHash string         `json:"password_hash"`
-	Nickname     string         `json:"nickname"`
-	Avatar       sql.NullString `json:"avatar"`
-	CreatedAt    int64          `json:"created_at"`
-	UpdatedAt    int64          `json:"updated_at"`
+	ID         int64          `json:"id"`
+	AuthSource string         `json:"auth_source"`
+	Username   string         `json:"username"`
+	Nickname   string         `json:"nickname"`
+	Avatar     sql.NullString `json:"avatar"`
+	CreatedAt  int64          `json:"created_at"`
+	UpdatedAt  int64          `json:"updated_at"`
 }
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, error) {
 	row := q.db.QueryRowContext(ctx, createUser,
 		arg.ID,
+		arg.AuthSource,
 		arg.Username,
-		arg.PasswordHash,
 		arg.Nickname,
 		arg.Avatar,
 		arg.CreatedAt,
@@ -66,8 +81,8 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 	var i User
 	err := row.Scan(
 		&i.ID,
+		&i.AuthSource,
 		&i.Username,
-		&i.PasswordHash,
 		&i.Nickname,
 		&i.Avatar,
 		&i.AuthVersion,
@@ -90,17 +105,56 @@ func (q *Queries) DeleteUser(ctx context.Context, id int64) (int64, error) {
 	return id_2, err
 }
 
-const getUserByID = `-- name: GetUserByID :one
-SELECT id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users WHERE id = ?
+const getLocalPasswordHash = `-- name: GetLocalPasswordHash :one
+SELECT password_hash FROM local_credentials WHERE user_id = ?
 `
 
-func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
-	row := q.db.QueryRowContext(ctx, getUserByID, id)
-	var i User
+func (q *Queries) GetLocalPasswordHash(ctx context.Context, userID int64) (string, error) {
+	row := q.db.QueryRowContext(ctx, getLocalPasswordHash, userID)
+	var password_hash string
+	err := row.Scan(&password_hash)
+	return password_hash, err
+}
+
+const getLocalUserByUsername = `-- name: GetLocalUserByUsername :one
+SELECT
+    u.id,
+    u.auth_source,
+    u.username,
+    u.nickname,
+    u.avatar,
+    u.auth_version,
+    u.banned_at,
+    u.last_login_at,
+    u.created_at,
+    u.updated_at,
+    lc.password_hash
+FROM users u
+JOIN local_credentials lc ON lc.user_id = u.id
+WHERE u.auth_source = 'local' AND u.username = ? COLLATE NOCASE
+`
+
+type GetLocalUserByUsernameRow struct {
+	ID           int64          `json:"id"`
+	AuthSource   string         `json:"auth_source"`
+	Username     string         `json:"username"`
+	Nickname     string         `json:"nickname"`
+	Avatar       sql.NullString `json:"avatar"`
+	AuthVersion  int64          `json:"auth_version"`
+	BannedAt     sql.NullInt64  `json:"banned_at"`
+	LastLoginAt  sql.NullInt64  `json:"last_login_at"`
+	CreatedAt    int64          `json:"created_at"`
+	UpdatedAt    int64          `json:"updated_at"`
+	PasswordHash string         `json:"password_hash"`
+}
+
+func (q *Queries) GetLocalUserByUsername(ctx context.Context, username string) (GetLocalUserByUsernameRow, error) {
+	row := q.db.QueryRowContext(ctx, getLocalUserByUsername, username)
+	var i GetLocalUserByUsernameRow
 	err := row.Scan(
 		&i.ID,
+		&i.AuthSource,
 		&i.Username,
-		&i.PasswordHash,
 		&i.Nickname,
 		&i.Avatar,
 		&i.AuthVersion,
@@ -108,21 +162,22 @@ func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.PasswordHash,
 	)
 	return i, err
 }
 
-const getUserByUsername = `-- name: GetUserByUsername :one
-SELECT id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users WHERE username = ?
+const getUserByID = `-- name: GetUserByID :one
+SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users WHERE id = ?
 `
 
-func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User, error) {
-	row := q.db.QueryRowContext(ctx, getUserByUsername, username)
+func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
+	row := q.db.QueryRowContext(ctx, getUserByID, id)
 	var i User
 	err := row.Scan(
 		&i.ID,
+		&i.AuthSource,
 		&i.Username,
-		&i.PasswordHash,
 		&i.Nickname,
 		&i.Avatar,
 		&i.AuthVersion,
@@ -135,7 +190,7 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User,
 }
 
 const listAllUsers = `-- name: ListAllUsers :many
-SELECT id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
+SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
 ORDER BY id
 `
 
@@ -150,8 +205,8 @@ func (q *Queries) ListAllUsers(ctx context.Context) ([]User, error) {
 		var i User
 		if err := rows.Scan(
 			&i.ID,
+			&i.AuthSource,
 			&i.Username,
-			&i.PasswordHash,
 			&i.Nickname,
 			&i.Avatar,
 			&i.AuthVersion,
@@ -174,7 +229,7 @@ func (q *Queries) ListAllUsers(ctx context.Context) ([]User, error) {
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
+SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
 ORDER BY created_at DESC
 LIMIT ? OFFSET ?
 `
@@ -195,8 +250,8 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 		var i User
 		if err := rows.Scan(
 			&i.ID,
+			&i.AuthSource,
 			&i.Username,
-			&i.PasswordHash,
 			&i.Nickname,
 			&i.Avatar,
 			&i.AuthVersion,
@@ -218,11 +273,30 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 	return items, nil
 }
 
+const setLocalPasswordHash = `-- name: SetLocalPasswordHash :execrows
+UPDATE local_credentials
+SET password_hash = ?
+WHERE user_id = ?
+`
+
+type SetLocalPasswordHashParams struct {
+	PasswordHash string `json:"password_hash"`
+	UserID       int64  `json:"user_id"`
+}
+
+func (q *Queries) SetLocalPasswordHash(ctx context.Context, arg SetLocalPasswordHashParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setLocalPasswordHash, arg.PasswordHash, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const setUserAvatar = `-- name: SetUserAvatar :one
 UPDATE users
 SET avatar = ?, updated_at = ?
 WHERE id = ?
-RETURNING id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type SetUserAvatarParams struct {
@@ -236,8 +310,8 @@ func (q *Queries) SetUserAvatar(ctx context.Context, arg SetUserAvatarParams) (U
 	var i User
 	err := row.Scan(
 		&i.ID,
+		&i.AuthSource,
 		&i.Username,
-		&i.PasswordHash,
 		&i.Nickname,
 		&i.Avatar,
 		&i.AuthVersion,
@@ -266,26 +340,6 @@ func (q *Queries) SetUserBanned(ctx context.Context, arg SetUserBannedParams) er
 	return err
 }
 
-const setUserPasswordHash = `-- name: SetUserPasswordHash :execrows
-UPDATE users
-SET password_hash = ?, auth_version = auth_version + 1, updated_at = ?
-WHERE id = ?
-`
-
-type SetUserPasswordHashParams struct {
-	PasswordHash string `json:"password_hash"`
-	UpdatedAt    int64  `json:"updated_at"`
-	ID           int64  `json:"id"`
-}
-
-func (q *Queries) SetUserPasswordHash(ctx context.Context, arg SetUserPasswordHashParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, setUserPasswordHash, arg.PasswordHash, arg.UpdatedAt, arg.ID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const touchUserLastLogin = `-- name: TouchUserLastLogin :exec
 UPDATE users
 SET last_login_at = ?, updated_at = ?
@@ -303,11 +357,43 @@ func (q *Queries) TouchUserLastLogin(ctx context.Context, arg TouchUserLastLogin
 	return err
 }
 
+const updateUserIdentity = `-- name: UpdateUserIdentity :one
+UPDATE users
+SET username = ?, nickname = ?, updated_at = ?
+WHERE id = ?
+RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+`
+
+type UpdateUserIdentityParams struct {
+	Username  string `json:"username"`
+	Nickname  string `json:"nickname"`
+	UpdatedAt int64  `json:"updated_at"`
+	ID        int64  `json:"id"`
+}
+
+func (q *Queries) UpdateUserIdentity(ctx context.Context, arg UpdateUserIdentityParams) (User, error) {
+	row := q.db.QueryRowContext(ctx, updateUserIdentity, arg.Username, arg.Nickname, arg.UpdatedAt, arg.ID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.AuthSource,
+		&i.Username,
+		&i.Nickname,
+		&i.Avatar,
+		&i.AuthVersion,
+		&i.BannedAt,
+		&i.LastLoginAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const updateUserNickname = `-- name: UpdateUserNickname :one
 UPDATE users
 SET nickname = ?, updated_at = ?
 WHERE id = ?
-RETURNING id, username, password_hash, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type UpdateUserNicknameParams struct {
@@ -321,8 +407,8 @@ func (q *Queries) UpdateUserNickname(ctx context.Context, arg UpdateUserNickname
 	var i User
 	err := row.Scan(
 		&i.ID,
+		&i.AuthSource,
 		&i.Username,
-		&i.PasswordHash,
 		&i.Nickname,
 		&i.Avatar,
 		&i.AuthVersion,

@@ -43,11 +43,11 @@ func TestChannelHTTPCreateAndVisibility(t *testing.T) {
 		t.Fatalf("owner filtered channel list status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	registerRec := postJSON(t, app, "/api/v1/auth/register", `{"username":"member","password":"secret123"}`)
+	registerRec := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"member","password":"secret123"}`)
 	if registerRec.Code != http.StatusCreated {
 		t.Fatalf("register member status = %d, body = %s", registerRec.Code, registerRec.Body.String())
 	}
-	loginRec := postJSON(t, app, "/api/v1/auth/login", `{"username":"member","password":"secret123","device_id":"member-device"}`)
+	loginRec := postJSON(t, app, "/api/v1/auth/local/login", `{"username":"member","password":"secret123","device_id":"member-device"}`)
 	if loginRec.Code != http.StatusOK {
 		t.Fatalf("member login status = %d, body = %s", loginRec.Code, loginRec.Body.String())
 	}

@@ -107,6 +107,7 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 	switch mode {
 	case config.TLSModeOff:
 		// Plaintext only: no certificate is loaded or generated.
+		a.serverFP.Store("")
 		if runOpts.ForceRegenerateCert {
 			ln.Close()
 			return errors.New("server: -force-regenerate-cert requires tls_mode required")
@@ -129,6 +130,7 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 			Certificates: []tls.Certificate{bundle.Certificate},
 		}
 		ln = tls.NewListener(ln, tlsCfg)
+		a.serverFP.Store(bundle.Fingerprint)
 		joinHosts := serverCardHosts(a.cfg.Server.Host)
 		joinURLs := make([]string, 0, len(joinHosts))
 		for _, host := range joinHosts {
@@ -176,6 +178,19 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 	default:
 		ln.Close()
 		return fmt.Errorf("server: invalid tls_mode %q", mode)
+	}
+	if a.zpClient != nil {
+		running.supervisor.Go("zephyrpass jwks refresh", func(loopCtx context.Context) error {
+			a.zpClient.RunJWKSLoop(loopCtx, func(err error) {
+				a.logger.Warn("zephyrpass jwks refresh failed", "module", "zephyrpass", "err", err)
+			})
+			return nil
+		})
+		if a.zpClient.Verified() {
+			running.supervisor.Go("zephyrpass directory sync", a.runZephyrPassSyncLoop)
+		} else {
+			running.supervisor.Go("zephyrpass ticket cleanup", a.runTicketJTICleanupLoop)
+		}
 	}
 	if err := a.voice.Start(running.supervisor.Context(), a.cfg.Server.Host, a.cfg.Server.VoicePort, running.supervisor); err != nil {
 		ln.Close()

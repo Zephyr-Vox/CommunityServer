@@ -94,3 +94,8 @@ INSERT OR IGNORE INTO installation_state (id, installation_id, initialized) VALU
 UPDATE installation_state
 SET initialized = ?
 WHERE id = 1 AND initialized = ?;
+
+-- name: SetInstallationZephyrPassIssuer :execrows
+UPDATE installation_state
+SET zephyrpass_issuer = ?
+WHERE id = 1 AND zephyrpass_issuer IS NULL;

@@ -43,11 +43,13 @@ type inviteCreateResponse struct {
 
 type meResponse struct {
 	userResponse
+	AuthSource  string   `json:"auth_source"`
 	Permissions []string `json:"permissions"`
 }
 
 type userDetailResponse struct {
 	userResponse
+	AuthSource  string   `json:"auth_source"`
 	Roles       []string `json:"roles"`
 	Banned      bool     `json:"banned"`
 	LastLoginAt *int64   `json:"last_login_at"`
@@ -67,6 +69,7 @@ func newUserDetailResponse(u *UserWithRoles) userDetailResponse {
 	}
 	return userDetailResponse{
 		userResponse: newUserResponse(u.User),
+		AuthSource:   u.User.AuthSource,
 		Roles:        roles,
 		Banned:       u.User.BannedAt.Valid,
 		LastLoginAt:  lastLoginAt,

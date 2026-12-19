@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,10 +23,12 @@ var defaultAppTOML []byte
 // App is the validated server configuration loaded from zephyr.toml.
 type App struct {
 	JWTSecret        string
+	AuthMode         string // "local_only", "hybrid", or "zephyrpass_only"
 	AccessTokenTTL   time.Duration
 	RefreshTokenTTL  time.Duration
 	LoginRateLimit   float64 // requests per minute
 	RegistrationMode string  // "open" or "invite"
+	ZephyrPass       ZephyrPassConfig
 	Server           ServerConfig
 	Storage          StorageConfig
 	Avatar           AvatarConfig
@@ -34,6 +37,16 @@ type App struct {
 }
 
 const (
+	// AuthModeLocalOnly accepts only local username/password authentication.
+	AuthModeLocalOnly = "local_only"
+	// AuthModeHybrid accepts both local credentials and ZephyrPass tickets.
+	AuthModeHybrid = "hybrid"
+	// AuthModeZephyrPassOnly accepts only ZephyrPass ticket authentication.
+	AuthModeZephyrPassOnly = "zephyrpass_only"
+
+	// DefaultZephyrPassIssuer is the official ZephyrPass identity provider URL.
+	DefaultZephyrPassIssuer = "https://pass.zephyrvox.top"
+
 	// TLSModeOff disables TLS entirely: the control plane is plaintext and no
 	// certificate is generated or loaded.
 	TLSModeOff = "off"
@@ -45,6 +58,35 @@ const (
 	// same private key, so key lifetime is controlled by rotation policy.
 	defaultTLSCertValidYears = 10
 )
+
+// ZephyrPassConfig configures integration with a ZephyrPass identity provider.
+// ClientID and ClientSecret are optional; when both are set, the server uses
+// verified ticket redemption (/api/v1/tokens/verify) and periodic profile
+// refresh (/api/v1/users/batch).
+type ZephyrPassConfig struct {
+	Issuer              string
+	ClientID            string
+	ClientSecret        string
+	JWKSRefreshInterval time.Duration
+	ProfileSyncInterval time.Duration
+	RequestTimeout      time.Duration
+}
+
+// AuthAllowsLocal reports whether local username/password auth is permitted.
+func (a *App) AuthAllowsLocal() bool {
+	return a.AuthMode == AuthModeLocalOnly || a.AuthMode == AuthModeHybrid
+}
+
+// AuthAllowsZephyrPass reports whether ZephyrPass ticket auth is permitted.
+func (a *App) AuthAllowsZephyrPass() bool {
+	return a.AuthMode == AuthModeHybrid || a.AuthMode == AuthModeZephyrPassOnly
+}
+
+// ZephyrPassVerified reports whether confidential AppID/AppSecret credentials
+// are configured for remote ticket verification and background user sync.
+func (z ZephyrPassConfig) Verified() bool {
+	return z.ClientID != "" && z.ClientSecret != ""
+}
 
 // ServerConfig configures the listeners. HTTP binds today; voice_port is
 // reserved for the future voice channel and is not used by the server yet
@@ -143,11 +185,20 @@ type appConfig struct {
 		} `mapstructure:"limits"`
 	} `mapstructure:"voice"`
 	Auth struct {
+		Mode             string  `mapstructure:"mode"`
 		AccessTokenTTL   string  `mapstructure:"access_token_ttl"`
 		RefreshTokenTTL  string  `mapstructure:"refresh_token_ttl"`
 		LoginRateLimit   float64 `mapstructure:"login_rate_limit"`
 		RegistrationMode string  `mapstructure:"registration_mode"`
 	} `mapstructure:"auth"`
+	ZephyrPass struct {
+		Issuer              *string `mapstructure:"issuer"`
+		ClientID            string  `mapstructure:"client_id"`
+		ClientSecret        string  `mapstructure:"client_secret"`
+		JWKSRefreshInterval *string `mapstructure:"jwks_refresh_interval"`
+		ProfileSyncInterval *string `mapstructure:"profile_sync_interval"`
+		RequestTimeout      *string `mapstructure:"request_timeout"`
+	} `mapstructure:"zephyrpass"`
 	Log struct {
 		Level       string  `mapstructure:"level"`
 		Path        *string `mapstructure:"path"`
@@ -198,16 +249,22 @@ func newApp(cfg appConfig) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	authMode, zpCfg, err := validateZephyrPass(cfg)
+	if err != nil {
+		return nil, err
+	}
 	mode := cfg.Auth.RegistrationMode
 	if mode == "" {
 		mode = "invite"
 	}
 	return &App{
 		JWTSecret:        cfg.JWTSecret,
+		AuthMode:         authMode,
 		AccessTokenTTL:   accessTTL,
 		RefreshTokenTTL:  refreshTTL,
 		LoginRateLimit:   cfg.Auth.LoginRateLimit,
 		RegistrationMode: mode,
+		ZephyrPass:       zpCfg,
 		Server:           serverCfg,
 		Storage:          StorageConfig{BaseDir: cfg.Storage.BaseDir},
 		Avatar:           avatar,
@@ -436,6 +493,64 @@ func validateApp(cfg appConfig) (accessTTL, refreshTTL time.Duration, err error)
 		return 0, 0, errors.New("config: storage.base_dir must not be empty")
 	}
 	return accessTTL, refreshTTL, nil
+}
+
+// validateZephyrPass normalizes auth.mode and validates the [zephyrpass] block.
+// An unset auth.mode defaults to hybrid using DefaultZephyrPassIssuer so new
+// servers integrate seamlessly with ZephyrPass unless configured otherwise.
+func validateZephyrPass(cfg appConfig) (string, ZephyrPassConfig, error) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
+	if mode == "" {
+		mode = AuthModeHybrid
+	}
+	switch mode {
+	case AuthModeLocalOnly, AuthModeHybrid, AuthModeZephyrPassOnly:
+	default:
+		return "", ZephyrPassConfig{}, fmt.Errorf(`config: auth.mode must be %q, %q, or %q`, AuthModeLocalOnly, AuthModeHybrid, AuthModeZephyrPassOnly)
+	}
+
+	z := ZephyrPassConfig{
+		Issuer:              DefaultZephyrPassIssuer,
+		ClientID:            strings.TrimSpace(cfg.ZephyrPass.ClientID),
+		ClientSecret:        strings.TrimSpace(cfg.ZephyrPass.ClientSecret),
+		JWKSRefreshInterval: 5 * time.Minute,
+		ProfileSyncInterval: 15 * time.Minute,
+		RequestTimeout:      10 * time.Second,
+	}
+	if cfg.ZephyrPass.Issuer != nil {
+		z.Issuer = strings.TrimRight(strings.TrimSpace(*cfg.ZephyrPass.Issuer), "/")
+	}
+	if (z.ClientID == "") != (z.ClientSecret == "") {
+		return "", ZephyrPassConfig{}, errors.New("config: zephyrpass.client_id and zephyrpass.client_secret must both be set or both be empty")
+	}
+	if cfg.ZephyrPass.JWKSRefreshInterval != nil {
+		d, err := time.ParseDuration(*cfg.ZephyrPass.JWKSRefreshInterval)
+		if err != nil || d <= 0 {
+			return "", ZephyrPassConfig{}, errors.New("config: zephyrpass.jwks_refresh_interval must be a positive duration")
+		}
+		z.JWKSRefreshInterval = d
+	}
+	if cfg.ZephyrPass.ProfileSyncInterval != nil {
+		d, err := time.ParseDuration(*cfg.ZephyrPass.ProfileSyncInterval)
+		if err != nil || d <= 0 {
+			return "", ZephyrPassConfig{}, errors.New("config: zephyrpass.profile_sync_interval must be a positive duration")
+		}
+		z.ProfileSyncInterval = d
+	}
+	if cfg.ZephyrPass.RequestTimeout != nil {
+		d, err := time.ParseDuration(*cfg.ZephyrPass.RequestTimeout)
+		if err != nil || d <= 0 {
+			return "", ZephyrPassConfig{}, errors.New("config: zephyrpass.request_timeout must be a positive duration")
+		}
+		z.RequestTimeout = d
+	}
+	if mode != AuthModeLocalOnly {
+		parsed, err := url.Parse(z.Issuer)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return "", ZephyrPassConfig{}, errors.New("config: zephyrpass.issuer must be a valid http or https URL")
+		}
+	}
+	return mode, z, nil
 }
 
 // validateAvatar parses the [avatar] section. Pointers distinguish "unset"

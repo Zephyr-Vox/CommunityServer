@@ -202,11 +202,11 @@ func liveData[T any](t *testing.T, body []byte) T {
 // through the public HTTP API, then returns both live access-token identities.
 func bootstrapLiveUsers(t *testing.T, run *liveRun) (liveUser, liveUser) {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/admin/activate", "", "live-activate-0001", "", `{"code":"`+run.activationCode+`","username":"boss","password":"secret123"}`, nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/admin/activate/local", "", "live-activate-0001", "", `{"code":"`+run.activationCode+`","username":"boss","password":"secret123"}`, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("activate status = %d, body = %s", status, body)
 	}
-	status, _, body = liveRequest(t, run, http.MethodPost, "/api/v1/auth/register", "", "live-register-0001", "", `{"username":"member","password":"secret123"}`, nil)
+	status, _, body = liveRequest(t, run, http.MethodPost, "/api/v1/auth/local/register", "", "live-register-0001", "", `{"username":"member","password":"secret123"}`, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("register status = %d, body = %s", status, body)
 	}
@@ -219,7 +219,7 @@ func bootstrapLiveUsers(t *testing.T, run *liveRun) (liveUser, liveUser) {
 // snowflake identity plus bearer token.
 func liveLogin(t *testing.T, run *liveRun, username, password, deviceID string) liveUser {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/auth/login", "", "", "", fmt.Sprintf(`{"username":%q,"password":%q,"device_id":%q}`, username, password, deviceID), nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/auth/local/login", "", "", "", fmt.Sprintf(`{"username":%q,"password":%q,"device_id":%q}`, username, password, deviceID), nil)
 	if status != http.StatusOK {
 		t.Fatalf("login %s status = %d, body = %s", username, status, body)
 	}

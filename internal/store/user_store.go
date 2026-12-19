@@ -8,7 +8,20 @@ import (
 	"zephyr.vox/server/ce/internal/snowflake"
 )
 
-// UserStore provides persistence for user accounts and their roles.
+const (
+	// AuthSourceLocal marks accounts backed by local_credentials.
+	AuthSourceLocal = "local"
+	// AuthSourceZephyrPass marks accounts backed by zephyrpass_accounts.
+	AuthSourceZephyrPass = "zephyrpass"
+)
+
+// LocalUser pairs a core user row with its local password hash.
+type LocalUser struct {
+	User         *db.User
+	PasswordHash string
+}
+
+// UserStore provides persistence for user accounts and their credentials.
 type UserStore struct {
 	conn  *sql.DB
 	q     *db.Queries
@@ -16,27 +29,108 @@ type UserStore struct {
 	now   func() int64
 }
 
-// CreateUser inserts a new user with a fresh snowflake ID and returns it.
-// A duplicate username (case-insensitive) is reported as ErrConflict.
+// CreateUser inserts a local user and its credential row inside one
+// transaction and returns the created user. A duplicate local username
+// (case-insensitive) is reported as ErrConflict.
 func (s *UserStore) CreateUser(ctx context.Context, username, passwordHash, nickname string, avatar *string) (*db.User, error) {
 	id, err := s.idGen.Next()
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
-	user, err := s.q.CreateUser(ctx, db.CreateUserParams{
-		ID:           id,
-		Username:     username,
-		PasswordHash: passwordHash,
-		Nickname:     nickname,
-		Avatar:       nullString(avatar),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	})
-	if err != nil {
-		return nil, mapError(err)
+	insert := func(q *db.Queries) (*db.User, error) {
+		user, err := q.CreateUser(ctx, db.CreateUserParams{
+			ID:         id,
+			AuthSource: AuthSourceLocal,
+			Username:   username,
+			Nickname:   nickname,
+			Avatar:     nullString(avatar),
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		})
+		if err != nil {
+			return nil, mapError(err)
+		}
+		if err := q.CreateLocalCredential(ctx, db.CreateLocalCredentialParams{
+			UserID:       user.ID,
+			PasswordHash: passwordHash,
+		}); err != nil {
+			return nil, mapError(err)
+		}
+		return &user, nil
 	}
-	return &user, nil
+	if s.conn == nil {
+		return insert(s.q)
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	user, err := insert(db.New(tx))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
+// CreateZephyrPassUser inserts a ZephyrPass-backed user row and its linked
+// zephyrpass_accounts metadata inside one transaction. A duplicate sub is
+// reported as ErrConflict.
+func (s *UserStore) CreateZephyrPassUser(
+	ctx context.Context,
+	sub, username, nickname string,
+	profileVersion, remoteAuthVersion int64,
+) (*db.User, *db.ZephyrpassAccount, error) {
+	id, err := s.idGen.Next()
+	if err != nil {
+		return nil, nil, err
+	}
+	now := s.now()
+	insert := func(q *db.Queries) (*db.User, *db.ZephyrpassAccount, error) {
+		user, err := q.CreateUser(ctx, db.CreateUserParams{
+			ID:         id,
+			AuthSource: AuthSourceZephyrPass,
+			Username:   username,
+			Nickname:   nickname,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		})
+		if err != nil {
+			return nil, nil, mapError(err)
+		}
+		acct, err := q.CreateZephyrPassAccount(ctx, db.CreateZephyrPassAccountParams{
+			UserID:            user.ID,
+			Sub:               sub,
+			ProfileVersion:    profileVersion,
+			RemoteStatus:      "active",
+			RemoteAuthVersion: remoteAuthVersion,
+			SyncedAt:          now,
+		})
+		if err != nil {
+			return nil, nil, mapError(err)
+		}
+		return &user, &acct, nil
+	}
+	if s.conn == nil {
+		return insert(s.q)
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	user, acct, err := insert(db.New(tx))
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return user, acct, nil
 }
 
 // GetUserByID returns the user with the given ID, or ErrNotFound.
@@ -48,19 +142,59 @@ func (s *UserStore) GetUserByID(ctx context.Context, id int64) (*db.User, error)
 	return &user, nil
 }
 
-// GetUserByUsername looks up a user by case-insensitive username, or ErrNotFound.
-func (s *UserStore) GetUserByUsername(ctx context.Context, username string) (*db.User, error) {
-	user, err := s.q.GetUserByUsername(ctx, username)
+// GetLocalUserByUsername looks up a local account by case-insensitive username
+// together with its Argon2id password hash, or returns ErrNotFound.
+func (s *UserStore) GetLocalUserByUsername(ctx context.Context, username string) (*LocalUser, error) {
+	row, err := s.q.GetLocalUserByUsername(ctx, username)
 	if err != nil {
 		return nil, mapError(err)
 	}
-	return &user, nil
+	return &LocalUser{
+		User: &db.User{
+			ID:          row.ID,
+			AuthSource:  row.AuthSource,
+			Username:    row.Username,
+			Nickname:    row.Nickname,
+			Avatar:      row.Avatar,
+			AuthVersion: row.AuthVersion,
+			BannedAt:    row.BannedAt,
+			LastLoginAt: row.LastLoginAt,
+			CreatedAt:   row.CreatedAt,
+			UpdatedAt:   row.UpdatedAt,
+		},
+		PasswordHash: row.PasswordHash,
+	}, nil
+}
+
+// GetLocalPasswordHash returns the password hash for a local account, or
+// ErrNotFound when the user does not exist or is externally managed.
+func (s *UserStore) GetLocalPasswordHash(ctx context.Context, userID int64) (string, error) {
+	hash, err := s.q.GetLocalPasswordHash(ctx, userID)
+	if err != nil {
+		return "", mapError(err)
+	}
+	return hash, nil
 }
 
 // UpdateNickname changes a user's nickname and returns the updated user.
 // It never touches the avatar column; avatar changes go through SetAvatar.
 func (s *UserStore) UpdateNickname(ctx context.Context, id int64, nickname string) (*db.User, error) {
 	user, err := s.q.UpdateUserNickname(ctx, db.UpdateUserNicknameParams{
+		Nickname:  nickname,
+		UpdatedAt: s.now(),
+		ID:        id,
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return &user, nil
+}
+
+// UpdateIdentity updates both username and nickname for a user (used when
+// mirroring ZephyrPass public profile updates).
+func (s *UserStore) UpdateIdentity(ctx context.Context, id int64, username, nickname string) (*db.User, error) {
+	user, err := s.q.UpdateUserIdentity(ctx, db.UpdateUserIdentityParams{
+		Username:  username,
 		Nickname:  nickname,
 		UpdatedAt: s.now(),
 		ID:        id,
@@ -85,22 +219,38 @@ func (s *UserStore) SetAvatar(ctx context.Context, id int64, avatar *string) (*d
 	return &user, nil
 }
 
-// SetPasswordHash replaces the password hash and bumps auth_version, which
-// invalidates previously issued access tokens. Full revocation (also deleting
-// sessions and invalidating the principal cache) is the auth service's job.
+// SetPasswordHash replaces a local user's password hash and bumps auth_version,
+// invalidating previously issued access tokens. It returns ErrNotFound when no
+// local credential row exists for id.
 func (s *UserStore) SetPasswordHash(ctx context.Context, id int64, passwordHash string) error {
-	rows, err := s.q.SetUserPasswordHash(ctx, db.SetUserPasswordHashParams{
-		PasswordHash: passwordHash,
-		UpdatedAt:    s.now(),
-		ID:           id,
-	})
+	update := func(q *db.Queries) error {
+		rows, err := q.SetLocalPasswordHash(ctx, db.SetLocalPasswordHashParams{
+			PasswordHash: passwordHash,
+			UserID:       id,
+		})
+		if err != nil {
+			return mapError(err)
+		}
+		if rows == 0 {
+			return ErrNotFound
+		}
+		return mapError(q.BumpUserAuthVersion(ctx, db.BumpUserAuthVersionParams{
+			UpdatedAt: s.now(),
+			ID:        id,
+		}))
+	}
+	if s.conn == nil {
+		return update(s.q)
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
 	if err != nil {
-		return mapError(err)
+		return err
 	}
-	if rows == 0 {
-		return ErrNotFound
+	defer tx.Rollback()
+	if err := update(db.New(tx)); err != nil {
+		return err
 	}
-	return nil
+	return tx.Commit()
 }
 
 // TouchLastLogin records the current time as last_login_at.
@@ -171,8 +321,8 @@ func (s *UserStore) ListAll(ctx context.Context) ([]db.User, error) {
 	return users, nil
 }
 
-// Delete removes a user row. Sessions and role bindings cascade; invites the
-// user created remain with created_by set to NULL.
+// Delete removes a user row. Credentials, ZephyrPass account metadata, sessions,
+// and role bindings cascade; invites created by the user keep created_by NULL.
 func (s *UserStore) Delete(ctx context.Context, id int64) error {
 	_, err := s.q.DeleteUser(ctx, id)
 	return mapError(err)

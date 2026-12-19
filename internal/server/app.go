@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/labstack/echo/v5"
@@ -27,6 +28,7 @@ import (
 	"zephyr.vox/server/ce/internal/snowflake"
 	"zephyr.vox/server/ce/internal/store"
 	"zephyr.vox/server/ce/internal/validation"
+	"zephyr.vox/server/ce/internal/zephyrpass"
 )
 
 // App is the fully assembled HTTP application: database, stores, services,
@@ -37,6 +39,8 @@ type App struct {
 	stores         *store.Stores
 	principals     *auth.PrincipalCache
 	authSvc        *auth.AuthService
+	zpClient       *zephyrpass.Client
+	zpSvc          *auth.ZephyrPassService
 	register       *auth.RegisterService
 	users          *auth.UserService
 	invites        *auth.InviteService
@@ -54,24 +58,29 @@ type App struct {
 	upgrades       *realtime.UpgradeLimiter
 	metadata       realtime.Metadata
 
-	runtimeMu            sync.RWMutex
-	stopMu               sync.Mutex
-	state                *realtime.StateStore
-	publication          *realtime.StatePublication
-	eventBus             *realtime.EventBus
-	sequencer            *realtime.PostCommitSequencer
-	syncStrategy         realtime.StateSyncStrategy
-	connectionState      *realtime.ConnectionStatePublisher
-	mutationGate         *realtime.MutationGate
-	deadlines            *realtime.DeadlineScheduler
+	runtimeMu       sync.RWMutex
+	stopMu          sync.Mutex
+	state           *realtime.StateStore
+	publication     *realtime.StatePublication
+	eventBus        *realtime.EventBus
+	sequencer       *realtime.PostCommitSequencer
+	syncStrategy    realtime.StateSyncStrategy
+	connectionState *realtime.ConnectionStatePublisher
+	mutationGate    *realtime.MutationGate
+	deadlines       *realtime.DeadlineScheduler
 	commands        *requestAdmission
 	durableCommands *realtime.DurableIdempotency
 
-	lifecycleMu sync.Mutex
-	running     *appRun
-	closing     bool
-	dbCloseOnce sync.Once
-	dbCloseErr  error
+	lifecycleMu  sync.Mutex
+	running      *appRun
+	closing      bool
+	dbCloseOnce  sync.Once
+	dbCloseErr   error
+	serverFP     atomic.Value
+	avatarMu     sync.Mutex
+	avatarCtx    context.Context
+	avatarCancel context.CancelFunc
+	avatarWG     sync.WaitGroup
 
 	fatalMu       sync.RWMutex
 	realtimeFatal func(error)
@@ -111,10 +120,58 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("server: seed installation: %w", err)
 	}
 
+	authModeStr := cfg.AuthMode
+	if authModeStr == "" {
+		authModeStr = config.AuthModeHybrid
+	}
+	authMode := auth.AuthMode(authModeStr)
+	regMode := auth.RegistrationMode(cfg.RegistrationMode)
+
+	var zpClient *zephyrpass.Client
+	var zpVerifier zephyrpass.TicketVerifier
+	if authMode.AllowsZephyrPass() {
+		if err := stores.Installation.SetOrVerifyZephyrPassIssuer(context.Background(), cfg.ZephyrPass.Issuer); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("server: zephyrpass issuer mismatch: %w", err)
+		}
+		zpClient, err = zephyrpass.NewClient(zephyrpass.ClientConfig{
+			Issuer:              cfg.ZephyrPass.Issuer,
+			ClientID:            cfg.ZephyrPass.ClientID,
+			ClientSecret:        cfg.ZephyrPass.ClientSecret,
+			JWKSRefreshInterval: cfg.ZephyrPass.JWKSRefreshInterval,
+			RequestTimeout:      cfg.ZephyrPass.RequestTimeout,
+		})
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("server: zephyrpass client: %w", err)
+		}
+		// Fail fast on startup when ZephyrPass discovery or JWKS cannot be loaded.
+		bootstrapTimeout := cfg.ZephyrPass.RequestTimeout
+		if bootstrapTimeout <= 0 {
+			bootstrapTimeout = 10 * time.Second
+		}
+		bootCtx, bootCancel := context.WithTimeout(context.Background(), bootstrapTimeout)
+		bootErr := zpClient.Bootstrap(bootCtx)
+		bootCancel()
+		if bootErr != nil {
+			conn.Close()
+			return nil, fmt.Errorf("server: zephyrpass bootstrap failed: %w", bootErr)
+		}
+		if zpClient.Verified() {
+			zpVerifier = zephyrpass.NewRemoteVerifier(zpClient)
+		} else {
+			zpVerifier = zephyrpass.NewLocalJWKSVerifier(zpClient, stores.ZephyrPass, time.Now)
+		}
+	}
+
 	principals := auth.NewPrincipalCache(stores, time.Minute)
+	principals.SetAuthMode(authMode)
 	secret := []byte(cfg.JWTSecret)
 	authSvc := auth.NewAuthService(stores, principals, secret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL, now)
-	register := auth.NewRegisterService(stores, auth.RegistrationMode(cfg.RegistrationMode))
+	authSvc.SetAuthMode(authMode)
+	zpSvc := auth.NewZephyrPassService(stores, authSvc, principals, zpVerifier, authMode, regMode)
+	register := auth.NewRegisterService(stores, regMode)
+	register.SetAuthMode(authMode)
 	objects, err := oss.NewLocalObjectStorage(cfg.Storage.BaseDir, conn, now)
 	if err != nil {
 		conn.Close()
@@ -129,6 +186,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		return nil, fmt.Errorf("server: voice runtime: %w", err)
 	}
 	authSvc.SetConnectionRevoker(connections)
+	zpSvc.SetConnectionRevoker(connections)
 	users.SetConnectionRevoker(connections)
 	connectionAuth := auth.NewConnectionAuthenticator(secret, principals, stores.Sessions, now)
 	upgrades := realtime.NewUpgradeLimiter(time.Now)
@@ -138,6 +196,8 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		conn.Close()
 		return nil, fmt.Errorf("server: activation manager: %w", err)
 	}
+	activate.SetAuthMode(authMode)
+	activate.SetZephyrPassVerifier(zpVerifier)
 	requestSigner, err := realtime.NewRequestIdentitySigner(secret)
 	if err != nil {
 		conn.Close()
@@ -171,14 +231,30 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	}
 	// Metadata advertises only application surfaces that are mounted and
 	// usable. The UDP transport is paired with channel join/leave below.
+	metadata.Auth.Mode = string(authMode)
 	metadata.Auth.RegistrationMode = auth.WireRegistrationMode(cfg.RegistrationMode)
+	if authMode.AllowsZephyrPass() {
+		inst, err := stores.Installation.Get(context.Background())
+		if err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("server: load installation metadata: %w", err)
+		}
+		metadata.Auth.ZephyrPass = &realtime.MetadataAuthZephyrPass{
+			Issuer:         cfg.ZephyrPass.Issuer,
+			InstallationID: inst.InstallationID,
+			VerifiedClient: cfg.ZephyrPass.Verified(),
+		}
+	}
 	metadata.Features = []string{"voice", "temporary_channels"}
+	avatarCtx, avatarCancel := context.WithCancel(context.Background())
 	app := &App{
 		cfg:             cfg,
 		conn:            conn,
 		stores:          stores,
 		principals:      principals,
 		authSvc:         authSvc,
+		zpClient:        zpClient,
+		zpSvc:           zpSvc,
 		register:        register,
 		users:           users,
 		invites:         invites,
@@ -196,9 +272,15 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		mutationGate:    realtime.NewMutationGate(),
 		commands:        newRequestAdmission(),
 		durableCommands: durableCommands,
+		avatarCtx:       avatarCtx,
+		avatarCancel:    avatarCancel,
 		echo:            e,
 		logger:          logger,
 	}
+	zpSvc.SetServerFingerprintProvider(app.currentServerFP)
+	zpSvc.SetAvatarMirror(app.scheduleAvatarMirror)
+	activate.SetServerFingerprintProvider(app.currentServerFP)
+	activate.SetAvatarMirror(app.scheduleAvatarMirror)
 	app.metrics.connections = connections
 	app.metrics.voice = voice
 	app.voice.diagnostics = newVoiceDiagnostics()
@@ -255,6 +337,8 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	invites.SetStateCommandRuntime(accountRuntime)
 	authSvc.SetStateMutationGate(app.mutationGate)
 	authSvc.SetStateCommandRuntime(accountRuntime)
+	zpSvc.SetStateMutationGate(app.mutationGate)
+	zpSvc.SetStateCommandRuntime(accountRuntime)
 	avatarSvc.SetStateMutationGate(app.mutationGate)
 	avatarSvc.SetStateMutationPreparer(accountRuntime.PrepareHTTPMutation)
 	avatarSvc.SetStateMutationExecutor(func(ctx context.Context, userID int64, mutate image.StateMutationFunc, value any) error {
@@ -367,7 +451,14 @@ func (a *App) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	a.avatarMu.Lock()
+	avatarCancel := a.avatarCancel
+	a.avatarMu.Unlock()
+	if avatarCancel != nil {
+		avatarCancel()
+	}
 	connectionsErr := a.ShutdownConnections(ctx)
+	a.avatarWG.Wait()
 	realtimeErr := a.stopRealtime(ctx)
 	if connectionsErr != nil || realtimeErr != nil {
 		return errors.Join(connectionsErr, realtimeErr)

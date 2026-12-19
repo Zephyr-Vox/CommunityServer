@@ -101,9 +101,9 @@ func TestMePasswordHandlerDeletedUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := e.conn.Exec(`CREATE TRIGGER delete_user_before_password_update
-		BEFORE UPDATE OF password_hash ON users
+		BEFORE UPDATE OF password_hash ON local_credentials
 		BEGIN
-			DELETE FROM users WHERE id = OLD.id;
+			DELETE FROM users WHERE id = OLD.user_id;
 		END`)
 	if err != nil {
 		t.Fatal(err)

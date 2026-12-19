@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -74,7 +75,12 @@ func (s *AvatarService) SetStateMutationPreparer(preparer StateMutationPreparer)
 	s.prepareState = preparer
 }
 
-var ErrTranscodeBusy = errors.New("image: transcode capacity exhausted")
+var (
+	// ErrTranscodeBusy is returned when all concurrent avatar transcode slots are occupied.
+	ErrTranscodeBusy = errors.New("image: transcode capacity exhausted")
+	// ErrManagedExternally is returned when a ZephyrPass-backed user attempts a local avatar mutation.
+	ErrManagedExternally = errors.New("image: profile managed externally")
+)
 
 // AvatarOption configures an AvatarService after its defaults are applied.
 // Options exist so tests can replace the converter or the transcode
@@ -145,6 +151,9 @@ func (s *AvatarService) upload(ctx context.Context, userID int64, src io.Reader)
 	user, err := s.users.GetUserByID(ctx, userID)
 	if err != nil {
 		return "", err
+	}
+	if user.AuthSource != store.AuthSourceLocal {
+		return "", ErrManagedExternally
 	}
 	select {
 	case s.transcodeSlots <- struct{}{}:
@@ -235,6 +244,9 @@ func (s *AvatarService) Reset(ctx context.Context, userID int64) error {
 	if err != nil {
 		return err
 	}
+	if user.AuthSource != store.AuthSourceLocal {
+		return ErrManagedExternally
+	}
 
 	if s.executeState != nil {
 		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
@@ -258,6 +270,108 @@ func (s *AvatarService) Reset(ctx context.Context, userID int64) error {
 	}
 	if user.Avatar.Valid {
 		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String) // best-effort
+	}
+	return nil
+}
+
+// StoreMirroredAvatar stores an already-verified JPEG avatar fetched from
+// ZephyrPass under the immutable content-addressed filename
+// "<userID>-<hash16>.jpg", commits both users.avatar and
+// zephyrpass_accounts.avatar_hash in one transaction, and cleans up the old
+// cached object best-effort.
+func (s *AvatarService) StoreMirroredAvatar(ctx context.Context, userID int64, avatarHash string, data []byte) (string, error) {
+	unlock := s.userLocks.lock(userID)
+	defer unlock()
+	user, err := s.users.GetUserByID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if user.AuthSource != store.AuthSourceZephyrPass {
+		return "", ErrManagedExternally
+	}
+	hash := strings.ToLower(strings.TrimSpace(avatarHash))
+	if len(hash) != 64 {
+		return "", errors.New("image: invalid mirrored avatar hash")
+	}
+	name := fmt.Sprintf("%d-%s.jpg", userID, hash[:16])
+	if user.Avatar.Valid && user.Avatar.String == name {
+		// Re-ensure avatar_hash matches in case a prior run stored the object cleanly.
+		if s.executeState != nil {
+			err = s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
+				return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
+			}, name)
+			return name, err
+		}
+		return name, nil
+	}
+	if _, err := s.objects.Put(ctx, AvatarBucket, name, bytes.NewReader(data), oss.PutOptions{
+		ContentType: "image/jpeg",
+	}); err != nil {
+		return "", err
+	}
+	if s.executeState != nil {
+		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
+			if _, err := txStores.Users.SetAvatar(commandCtx, userID, &name); err != nil {
+				return err
+			}
+			return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
+		}, name); err != nil {
+			if !errors.Is(err, realtime.ErrSequencerFailed) && !errors.Is(err, realtime.ErrCommandPanic) {
+				_ = s.objects.Delete(ctx, AvatarBucket, name)
+			}
+			return "", err
+		}
+	} else {
+		release, err := acquireMutation(ctx, s.gate)
+		if err != nil {
+			_ = s.objects.Delete(ctx, AvatarBucket, name)
+			return "", err
+		}
+		defer release()
+		if _, err := s.users.SetAvatar(ctx, userID, &name); err != nil {
+			_ = s.objects.Delete(ctx, AvatarBucket, name)
+			return "", err
+		}
+	}
+	if user.Avatar.Valid && user.Avatar.String != name {
+		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String)
+	}
+	return name, nil
+}
+
+// ClearMirroredAvatar clears a ZephyrPass user's cached avatar object and
+// avatar_hash when the remote profile removes its avatar.
+func (s *AvatarService) ClearMirroredAvatar(ctx context.Context, userID int64) error {
+	unlock := s.userLocks.lock(userID)
+	defer unlock()
+	user, err := s.users.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if user.AuthSource != store.AuthSourceZephyrPass {
+		return ErrManagedExternally
+	}
+	if s.executeState != nil {
+		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
+			if _, err := txStores.Users.SetAvatar(commandCtx, userID, nil); err != nil {
+				return err
+			}
+			return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, nil)
+		}, nil); err != nil {
+			return err
+		}
+	} else {
+		release, err := acquireMutation(ctx, s.gate)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if _, err := s.users.SetAvatar(ctx, userID, nil); err != nil {
+			return err
+		}
+	}
+	if user.Avatar.Valid && user.Avatar.String != "" {
+		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String)
 	}
 	return nil
 }

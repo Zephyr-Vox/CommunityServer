@@ -107,6 +107,8 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 					switch {
 					case errors.Is(err, store.ErrNotFound):
 						return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
+					case errors.Is(err, ErrManagedExternally):
+						return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "profile managed by zephyrpass")
 					case errors.Is(err, ErrImageTooLarge):
 						return api.NewError(api.CodeAvatarTooLarge, http.StatusBadRequest, "image dimensions exceed limit")
 					case errors.Is(err, ErrTranscodeBusy):
@@ -202,6 +204,9 @@ func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 		if err := svc.Reset(ctx, p.UserID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
+			}
+			if errors.Is(err, ErrManagedExternally) {
+				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "profile managed by zephyrpass")
 			}
 			return err
 		}

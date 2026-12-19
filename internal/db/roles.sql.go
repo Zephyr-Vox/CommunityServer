@@ -119,13 +119,13 @@ func (q *Queries) DeleteServerRoleBindingsForUser(ctx context.Context, userID in
 }
 
 const getInstallationState = `-- name: GetInstallationState :one
-SELECT id, installation_id, initialized FROM installation_state WHERE id = 1
+SELECT id, installation_id, initialized, zephyrpass_issuer FROM installation_state WHERE id = 1
 `
 
 func (q *Queries) GetInstallationState(ctx context.Context) (InstallationState, error) {
 	row := q.db.QueryRowContext(ctx, getInstallationState)
 	var i InstallationState
-	err := row.Scan(&i.ID, &i.InstallationID, &i.Initialized)
+	err := row.Scan(&i.ID, &i.InstallationID, &i.Initialized, &i.ZephyrpassIssuer)
 	return i, err
 }
 
@@ -486,6 +486,20 @@ type SetInstallationInitializedParams struct {
 
 func (q *Queries) SetInstallationInitialized(ctx context.Context, arg SetInstallationInitializedParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setInstallationInitialized, arg.Initialized, arg.Initialized_2)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setInstallationZephyrPassIssuer = `-- name: SetInstallationZephyrPassIssuer :execrows
+UPDATE installation_state
+SET zephyrpass_issuer = ?
+WHERE id = 1 AND zephyrpass_issuer IS NULL
+`
+
+func (q *Queries) SetInstallationZephyrPassIssuer(ctx context.Context, zephyrpassIssuer sql.NullString) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setInstallationZephyrPassIssuer, zephyrpassIssuer)
 	if err != nil {
 		return 0, err
 	}

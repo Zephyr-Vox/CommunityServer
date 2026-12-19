@@ -161,7 +161,7 @@ func TestProtocolV1RefreshGraceReplayAndReuseRevokesLiveWS(t *testing.T) {
 	run := startLiveRun(t)
 	_, _ = bootstrapLiveUsers(t, run)
 
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/auth/login", "", "", "", `{"username":"member","password":"secret123","device_id":"refresh-dev"}`, nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/auth/local/login", "", "", "", `{"username":"member","password":"secret123","device_id":"refresh-dev"}`, nil)
 	if status != http.StatusOK {
 		t.Fatalf("login status = %d, body = %s", status, body)
 	}

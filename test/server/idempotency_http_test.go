@@ -19,7 +19,7 @@ func TestAccountMutationsRequireAndReplayDurably(t *testing.T) {
 	app := newTestApp(t)
 	_, ownerToken := activateAdmin(t, app)
 
-	missing := httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", strings.NewReader(`{"username":"missing","password":"secret123"}`))
+	missing := httptest.NewRequest(http.MethodPost, "/api/v1/auth/local/register", strings.NewReader(`{"username":"missing","password":"secret123"}`))
 	missing.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	missingRec := httptest.NewRecorder()
 	app.Echo().ServeHTTP(missingRec, missing)
@@ -28,8 +28,8 @@ func TestAccountMutationsRequireAndReplayDurably(t *testing.T) {
 	}
 
 	registerBody := `{"username":"account-idem","password":"secret123","nickname":"First"}`
-	registerFirst := postJSONIdempotency(t, app, "/api/v1/auth/register", "account-register-0001", registerBody)
-	registerReplay := postJSONIdempotency(t, app, "/api/v1/auth/register", "account-register-0001", registerBody)
+	registerFirst := postJSONIdempotency(t, app, "/api/v1/auth/local/register", "account-register-0001", registerBody)
+	registerReplay := postJSONIdempotency(t, app, "/api/v1/auth/local/register", "account-register-0001", registerBody)
 	assertSameCommandReplay(t, registerFirst, registerReplay)
 
 	profileBody := `{"nickname":"Second"}`
@@ -228,7 +228,7 @@ func assertSameCommandReplay(t *testing.T, first, replay *httptest.ResponseRecor
 // canonical decimal snowflake ID string for moderation and RBAC commands.
 func registerForIdempotency(t *testing.T, app *server.App, username string) string {
 	t.Helper()
-	registered := postJSON(t, app, "/api/v1/auth/register", `{"username":"`+username+`","password":"secret123"}`)
+	registered := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"`+username+`","password":"secret123"}`)
 	if registered.Code != http.StatusCreated {
 		t.Fatalf("register target = %d %s", registered.Code, registered.Body.String())
 	}

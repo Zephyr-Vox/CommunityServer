@@ -18,7 +18,7 @@ func newAuthEcho(e *env) *echo.Echo {
 	app := echo.New()
 	app.Validator = validation.New()
 	app.HTTPErrorHandler = newErrorHandler()
-	app.POST("/api/v1/auth/login", auth.LoginHandler(e.svc), auth.IPRateLimit(1))
+	app.POST("/api/v1/auth/local/login", auth.LoginHandler(e.svc), auth.IPRateLimit(1))
 	app.POST("/api/v1/auth/refresh", auth.RefreshHandler(e.svc))
 	app.POST("/api/v1/auth/logout", auth.LogoutHandler(e.svc))
 	return app
@@ -50,7 +50,7 @@ func TestLoginHandler(t *testing.T) {
 	app := newAuthEcho(e)
 	e.createUser(t, "alice", "secret123", "member")
 
-	rec := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "secret123", "dev-1"))
+	rec := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "secret123", "dev-1"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -69,7 +69,7 @@ func TestLoginHandlerMissingDeviceID(t *testing.T) {
 	app := newAuthEcho(e)
 	e.createUser(t, "alice", "secret123", "member")
 
-	rec := postJSON(t, app, "/api/v1/auth/login", `{"username":"alice","password":"secret123"}`)
+	rec := postJSON(t, app, "/api/v1/auth/local/login", `{"username":"alice","password":"secret123"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", rec.Code)
 	}
@@ -80,7 +80,7 @@ func TestLoginHandlerWrongPassword(t *testing.T) {
 	app := newAuthEcho(e)
 	e.createUser(t, "alice", "secret123", "member")
 
-	rec := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "wrong", "dev-1"))
+	rec := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "wrong", "dev-1"))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
@@ -94,7 +94,7 @@ func TestLoginHandlerBanned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "secret123", "dev-1"))
+	rec := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "secret123", "dev-1"))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)
 	}
@@ -108,12 +108,12 @@ func TestLoginHandlerRateLimit(t *testing.T) {
 	// Protocol v1 IPRateLimit enforces burst >= 5, so 5 failed attempts succeed
 	// (returning 401) before the 6th hits 429 with Retry-After.
 	for i := range 5 {
-		res := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "wrong", "dev-1"))
+		res := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "wrong", "dev-1"))
 		if res.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d status = %d, want 401", i+1, res.Code)
 		}
 	}
-	sixth := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "wrong", "dev-1"))
+	sixth := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "wrong", "dev-1"))
 	if sixth.Code != http.StatusTooManyRequests {
 		t.Fatalf("sixth status = %d, want 429", sixth.Code)
 	}
@@ -151,7 +151,7 @@ func TestRefreshHandler(t *testing.T) {
 	app := newAuthEcho(e)
 	e.createUser(t, "alice", "secret123", "member")
 
-	login := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "secret123", "dev-1"))
+	login := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "secret123", "dev-1"))
 	data := decodeEnvelopeData(t, login)
 	refreshToken, _ := data["refresh_token"].(string)
 
@@ -178,7 +178,7 @@ func TestLogoutHandler(t *testing.T) {
 	app := newAuthEcho(e)
 	e.createUser(t, "alice", "secret123", "member")
 
-	login := postJSON(t, app, "/api/v1/auth/login", loginBody("alice", "secret123", "dev-1"))
+	login := postJSON(t, app, "/api/v1/auth/local/login", loginBody("alice", "secret123", "dev-1"))
 	data := decodeEnvelopeData(t, login)
 	refreshToken, _ := data["refresh_token"].(string)
 

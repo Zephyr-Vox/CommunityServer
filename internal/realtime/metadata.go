@@ -36,11 +36,21 @@ type MetadataServer struct {
 	Version string `json:"version"`
 }
 
-// MetadataAuth reports public bootstrap and registration settings so clients
-// complete discovery and onboarding in a single RTT.
+// MetadataAuth reports public bootstrap, auth policy, and registration settings
+// so clients complete discovery and onboarding in a single RTT.
 type MetadataAuth struct {
-	RegistrationMode   string `json:"registration_mode"`
-	ActivationRequired bool   `json:"activation_required"`
+	Mode               string                  `json:"mode"`
+	RegistrationMode   string                  `json:"registration_mode"`
+	ActivationRequired bool                    `json:"activation_required"`
+	ZephyrPass         *MetadataAuthZephyrPass `json:"zephyrpass,omitempty"`
+}
+
+// MetadataAuthZephyrPass describes the ZephyrPass identity provider accepted by
+// this server when auth.mode is hybrid or zephyrpass_only.
+type MetadataAuthZephyrPass struct {
+	Issuer         string `json:"issuer"`
+	InstallationID string `json:"installation_id"`
+	VerifiedClient bool   `json:"verified_client"`
 }
 
 // MetadataRealtime publishes authoritative WebSocket transport and sync
@@ -134,6 +144,7 @@ func NewMetadataFromRegistry(advertisedHost string, voicePort int, registry *pro
 			Version: versioninfo.Version,
 		},
 		Auth: MetadataAuth{
+			Mode:               "hybrid",
 			RegistrationMode:   "invite_only",
 			ActivationRequired: false,
 		},

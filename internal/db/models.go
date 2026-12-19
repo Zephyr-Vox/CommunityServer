@@ -89,9 +89,10 @@ type GroupAccess struct {
 }
 
 type InstallationState struct {
-	ID             int64  `json:"id"`
-	InstallationID string `json:"installation_id"`
-	Initialized    int64  `json:"initialized"`
+	ID               int64          `json:"id"`
+	InstallationID   string         `json:"installation_id"`
+	Initialized      int64          `json:"initialized"`
+	ZephyrpassIssuer sql.NullString `json:"zephyrpass_issuer"`
 }
 
 type Invite struct {
@@ -177,17 +178,37 @@ type Session struct {
 	CreatedAt     int64          `json:"created_at"`
 }
 
+type ConsumedTicketJti struct {
+	Jti       string `json:"jti"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+type LocalCredential struct {
+	UserID       int64  `json:"user_id"`
+	PasswordHash string `json:"password_hash"`
+}
+
 type User struct {
-	ID           int64          `json:"id"`
-	Username     string         `json:"username"`
-	PasswordHash string         `json:"password_hash"`
-	Nickname     string         `json:"nickname"`
-	Avatar       sql.NullString `json:"avatar"`
-	AuthVersion  int64          `json:"auth_version"`
-	BannedAt     sql.NullInt64  `json:"banned_at"`
-	LastLoginAt  sql.NullInt64  `json:"last_login_at"`
-	CreatedAt    int64          `json:"created_at"`
-	UpdatedAt    int64          `json:"updated_at"`
+	ID          int64          `json:"id"`
+	AuthSource  string         `json:"auth_source"`
+	Username    string         `json:"username"`
+	Nickname    string         `json:"nickname"`
+	Avatar      sql.NullString `json:"avatar"`
+	AuthVersion int64          `json:"auth_version"`
+	BannedAt    sql.NullInt64  `json:"banned_at"`
+	LastLoginAt sql.NullInt64  `json:"last_login_at"`
+	CreatedAt   int64          `json:"created_at"`
+	UpdatedAt   int64          `json:"updated_at"`
+}
+
+type ZephyrpassAccount struct {
+	UserID            int64          `json:"user_id"`
+	Sub               string         `json:"sub"`
+	AvatarHash        sql.NullString `json:"avatar_hash"`
+	ProfileVersion    int64          `json:"profile_version"`
+	RemoteStatus      string         `json:"remote_status"`
+	RemoteAuthVersion int64          `json:"remote_auth_version"`
+	SyncedAt          int64          `json:"synced_at"`
 }
 
 type UserRoleBinding struct {

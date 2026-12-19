@@ -14,6 +14,7 @@ import (
 	"zephyr.vox/server/ce/internal/db"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/store"
+	"zephyr.vox/server/ce/internal/zephyrpass"
 )
 
 var (
@@ -36,10 +37,44 @@ type ActivationManager struct {
 	mu       sync.Mutex
 	stores   *store.Stores
 	codeHash string
+	authMode AuthMode
+	verifier zephyrpass.TicketVerifier
+	serverFP func() string
+	mirror   AvatarMirror
 	durable  *realtime.DurableActivationIdempotency
 	gate     MutationGate
 	runtime  *StateMutationRuntime
 	cursors  realtime.StateCursorIssuer
+}
+
+// SetAuthMode configures which activation methods are accepted.
+func (m *ActivationManager) SetAuthMode(mode AuthMode) {
+	if mode == "" {
+		mode = AuthModeHybrid
+	}
+	m.authMode = mode
+}
+
+// SetZephyrPassVerifier installs the TicketVerifier used by ActivateZephyrPass.
+func (m *ActivationManager) SetZephyrPassVerifier(verifier zephyrpass.TicketVerifier) {
+	m.verifier = verifier
+}
+
+// SetServerFingerprintProvider installs the callback returning the active TLS
+// leaf certificate SPKI SHA-256 fingerprint, or empty when TLS is off.
+func (m *ActivationManager) SetServerFingerprintProvider(fn func() string) {
+	m.serverFP = fn
+}
+
+// SetAvatarMirror installs the optional post-commit avatar mirroring callback.
+func (m *ActivationManager) SetAvatarMirror(fn AvatarMirror) { m.mirror = fn }
+
+// currentServerFP returns the active TLS certificate SPKI fingerprint, or empty.
+func (m *ActivationManager) currentServerFP() string {
+	if m.serverFP == nil {
+		return ""
+	}
+	return m.serverFP()
 }
 
 // SetStateMutationGate installs the process-wide persistent mutation gate.
@@ -69,7 +104,7 @@ func NewActivationManager(stores *store.Stores, identityKey []byte) (*Activation
 	if err != nil {
 		return nil, err
 	}
-	return &ActivationManager{stores: stores, durable: durable}, nil
+	return &ActivationManager{stores: stores, durable: durable, authMode: AuthModeHybrid}, nil
 }
 
 // EnsureCode is called at startup. It returns ok=false when the installation is
@@ -123,11 +158,185 @@ type ActivationResult struct {
 // win. A retry must provide the original key, code and validated account DTO;
 // only their hashes and the canonical response are persisted.
 func (m *ActivationManager) Activate(ctx context.Context, idempotencyKey, code, username, password, nickname string) (ActivationResult, error) {
+	if !m.authMode.AllowsLocal() {
+		return ActivationResult{}, ErrMethodDisabled
+	}
 	if !realtime.IdempotencyKeyValid(idempotencyKey) {
 		return ActivationResult{}, ErrActivationIdempotencyKey
 	}
 	result, err := m.activate(ctx, idempotencyKey, code, username, password, nickname)
 	return result, err
+}
+
+// ActivateZephyrPass performs or replays first-owner activation using a
+// ZephyrPass ticket instead of local username/password credentials. Wrong
+// activation codes are rejected before verifying or consuming the ticket.
+func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyKey, code, rawTicket, deviceID string) (ActivationResult, error) {
+	if !m.authMode.AllowsZephyrPass() || m.verifier == nil {
+		return ActivationResult{}, ErrMethodDisabled
+	}
+	if !realtime.IdempotencyKeyValid(idempotencyKey) {
+		return ActivationResult{}, ErrActivationIdempotencyKey
+	}
+	code = normalizeCode(code)
+	identity, err := m.zephyrPassActivationIdentity(ctx, code, rawTicket, deviceID)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
+		return ActivationResult{}, err
+	} else if found {
+		user, err := userFromActivationResult(replay.Body)
+		if err != nil {
+			return ActivationResult{}, err
+		}
+		return m.activationReplayResult(user, replay), nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
+		return ActivationResult{}, err
+	} else if found {
+		user, err := userFromActivationResult(replay.Body)
+		if err != nil {
+			return ActivationResult{}, err
+		}
+		return m.activationReplayResult(user, replay), nil
+	}
+	if m.codeHash == "" {
+		return ActivationResult{}, ErrInvalidActivationCode
+	}
+	if subtle.ConstantTimeCompare([]byte(sha256Hex(code)), []byte(m.codeHash)) != 1 {
+		return ActivationResult{}, ErrInvalidActivationCode
+	}
+	state, err := m.stores.Installation.Get(ctx)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	owners, err := m.stores.Installation.CountOwners(ctx)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	if state.Initialized == 1 || owners != 0 {
+		m.codeHash = ""
+		return ActivationResult{}, ErrOwnerAlreadyExists
+	}
+
+	ticket, consumeFn, err := m.verifier.Verify(ctx, rawTicket, state.InstallationID, m.currentServerFP())
+	if err != nil {
+		return ActivationResult{}, mapTicketErr(err)
+	}
+	username, nickname := resolveDisplayNickname(ticket.Profile)
+	if username == "" {
+		return ActivationResult{}, ErrTicketInvalid
+	}
+
+	createOwner := func(txCtx context.Context, txStores *store.Stores) (*db.User, error) {
+		if consumeFn != nil {
+			if err := consumeFn(txCtx, txStores); err != nil {
+				return nil, mapTicketErr(err)
+			}
+		}
+		user, _, err := txStores.Users.CreateZephyrPassUser(txCtx, ticket.Sub, username, nickname, ticket.ProfileVersion, ticket.AuthVersion)
+		if err != nil {
+			return nil, err
+		}
+		if err := txStores.ActivateFirstOwner(txCtx, user.ID); err != nil {
+			return nil, err
+		}
+		return user, nil
+	}
+
+	if m.runtime != nil {
+		var activation ActivationResult
+		value, err := m.runtime.Run(ctx, nil, func(commandCtx context.Context, txStores *store.Stores) (AccountMutationResult, error) {
+			if err := m.durable.Admit(commandCtx, txStores); err != nil {
+				return AccountMutationResult{}, err
+			}
+			user, err := createOwner(commandCtx, txStores)
+			if err != nil {
+				return AccountMutationResult{}, err
+			}
+			body, err := json.Marshal(newUserResponse(user))
+			if err != nil {
+				return AccountMutationResult{}, err
+			}
+			activation.User = user
+			return AccountMutationResult{
+				Value:  &activation,
+				Change: StateChange{EventType: "user.created", UserID: user.ID},
+				BeforeCommit: func(commitCtx context.Context, commitStores *store.Stores, commandID int64, publication realtime.PublicationResult) error {
+					if m.cursors == nil || publication.Version == nil {
+						return errors.New("auth: activation state cursor issuer unavailable")
+					}
+					cursor, err := m.cursors.IssueStateCursor(user.ID, publication.Version)
+					if err != nil {
+						return err
+					}
+					activation.CommandID = commandID
+					activation.Checkpoint = publication.Checkpoint
+					activation.StateCursor = cursor
+					return m.durable.Save(commitCtx, commitStores, identity, idempotencyKey, realtime.ActivationCommandResult{
+						CommandID: commandID, Status: 201, Body: body,
+						Checkpoint: publication.Checkpoint, StateCursor: cursor,
+					})
+				},
+			}, nil
+		})
+		if err != nil {
+			return ActivationResult{}, err
+		}
+		result, ok := value.(*ActivationResult)
+		if !ok || result == nil || result.User == nil || result.CommandID <= 0 {
+			return ActivationResult{}, errors.New("auth: activation runtime returned invalid result")
+		}
+		m.codeHash = ""
+		if m.mirror != nil && avatarDiffers("", ticket.Profile.AvatarHash) {
+			m.mirror(result.User.ID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
+		}
+		return *result, nil
+	}
+	release, err := acquireMutation(ctx, m.gate)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	defer release()
+	commandID, err := m.stores.NextID()
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	tx, err := m.stores.BeginTx(ctx)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	defer tx.Rollback()
+	txStores := m.stores.WithTx(tx)
+	if err := m.durable.Admit(ctx, txStores); err != nil {
+		return ActivationResult{}, err
+	}
+	user, err := createOwner(ctx, txStores)
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	body, err := json.Marshal(newUserResponse(user))
+	if err != nil {
+		return ActivationResult{}, err
+	}
+	if err := m.durable.Save(ctx, txStores, identity, idempotencyKey, realtime.ActivationCommandResult{
+		CommandID: commandID,
+		Status:    201,
+		Body:      body,
+	}); err != nil {
+		return ActivationResult{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ActivationResult{}, err
+	}
+	m.codeHash = ""
+	if m.mirror != nil && avatarDiffers("", ticket.Profile.AvatarHash) {
+		m.mirror(user.ID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
+	}
+	return ActivationResult{User: user, CommandID: commandID}, nil
 }
 
 // activate performs the shared locked activation and replay flow.
@@ -325,7 +534,33 @@ func (m *ActivationManager) activationIdentity(ctx context.Context, code, userna
 		InstallationID:     state.InstallationID,
 		ActivationCodeHash: sha256Hex(code),
 		Method:             "POST",
-		RouteTemplate:      "/api/v1/admin/activate",
+		RouteTemplate:      "/api/v1/admin/activate/local",
+		CanonicalDTO:       dto,
+	}, nil
+}
+
+// zephyrPassActivationIdentity builds the canonical request identity for
+// POST /api/v1/admin/activate/zephyrpass.
+func (m *ActivationManager) zephyrPassActivationIdentity(ctx context.Context, code, ticket, deviceID string) (realtime.InstallationCommandIdentity, error) {
+	state, err := m.stores.Installation.Get(ctx)
+	if err != nil {
+		return realtime.InstallationCommandIdentity{}, err
+	}
+	dto, err := json.Marshal(struct {
+		TicketHash string `json:"ticket_hash"`
+		DeviceID   string `json:"device_id"`
+	}{
+		TicketHash: sha256Hex(ticket),
+		DeviceID:   deviceID,
+	})
+	if err != nil {
+		return realtime.InstallationCommandIdentity{}, err
+	}
+	return realtime.InstallationCommandIdentity{
+		InstallationID:     state.InstallationID,
+		ActivationCodeHash: sha256Hex(code),
+		Method:             "POST",
+		RouteTemplate:      "/api/v1/admin/activate/zephyrpass",
 		CanonicalDTO:       dto,
 	}, nil
 }

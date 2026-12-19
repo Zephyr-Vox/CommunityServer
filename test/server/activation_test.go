@@ -37,7 +37,7 @@ func TestEnsureActivationCode(t *testing.T) {
 	}
 
 	// Redeem the code through the API, then no code may be pending anymore.
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/activate",
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/activate/local",
 		strings.NewReader(`{"code":"`+code+`","username":"boss","password":"secret123"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req.Header.Set("Idempotency-Key", "activate-owner-0001")
@@ -62,7 +62,7 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 	}
 	const key = "activate-replay-0001"
 	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v1/admin/activate", key, body)
+	first := postJSONIdempotency(t, app, "/api/v1/admin/activate/local", key, body)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
 	}
@@ -81,14 +81,14 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 	}
 
 	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, body)
+	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, body)
 	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != firstCommandID || replay.Body.String() != firstBody {
 		t.Fatalf("activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
 	}
 	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-State-Epoch") != "" || replay.Header().Get("X-Zephyr-State-GEID") != "" {
 		t.Fatalf("activation restart headers = %v", replay.Header())
 	}
-	mismatch := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss"}`)
+	mismatch := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss"}`)
 	if mismatch.Code != http.StatusConflict {
 		t.Fatalf("activation mismatch = %d %s", mismatch.Code, mismatch.Body.String())
 	}
@@ -123,7 +123,7 @@ func TestLegacyActivationReplayRequiresSync(t *testing.T) {
 	}
 	const key = "activate-legacy-0001"
 	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v1/admin/activate", key, body)
+	first := postJSONIdempotency(t, app, "/api/v1/admin/activate/local", key, body)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
 	}
@@ -162,7 +162,7 @@ func TestLegacyActivationReplayRequiresSync(t *testing.T) {
 	}
 
 	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate", key, body)
+	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, body)
 	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != commandID {
 		t.Fatalf("legacy activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
 	}
@@ -177,7 +177,7 @@ func TestActivationRequiresIdempotencyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := postJSON(t, app, "/api/v1/admin/activate", `{"code":"`+code+`","username":"boss","password":"secret123"}`)
+	rec := postJSON(t, app, "/api/v1/admin/activate/local", `{"code":"`+code+`","username":"boss","password":"secret123"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"request.invalid_parameters"`) || !strings.Contains(rec.Body.String(), `"Idempotency-Key"`) {
 		t.Fatalf("missing activation idempotency key = %d %s", rec.Code, rec.Body.String())
 	}

@@ -10,6 +10,7 @@ import (
 	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/rbac"
 	rbacecho "zephyr.vox/server/ce/internal/rbac/echo"
+	"zephyr.vox/server/ce/internal/store"
 )
 
 // NewPrincipalResolver builds the rbac PrincipalResolver from an
@@ -33,8 +34,14 @@ func NewPrincipalResolver(principals *PrincipalCache) rbacecho.PrincipalResolver
 		if claims.Ver != snap.AuthVersion {
 			return nil, ErrTokenRevoked
 		}
+		if !principals.AllowsAuthSource(snap.AuthSource) {
+			return nil, api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
+		}
 		if snap.Banned {
 			return nil, api.NewError(api.CodeAccountBanned, http.StatusForbidden, "account banned")
+		}
+		if snap.AuthSource == store.AuthSourceZephyrPass && snap.RemoteStatus != "active" {
+			return nil, api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
 		}
 		if expiresAt, ok := snap.Sessions[claims.LoginSessionID]; !ok || expiresAt <= principals.nowMillis() {
 			return nil, ErrTokenRevoked

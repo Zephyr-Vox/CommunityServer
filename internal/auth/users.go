@@ -144,6 +144,13 @@ func (s *UserService) UpdateProfile(ctx context.Context, userID int64, nickname 
 	}
 	if s.runtime != nil {
 		value, err := s.runtime.Run(ctx, []int64{userID}, func(commandCtx context.Context, txStores *store.Stores) (AccountMutationResult, error) {
+			current, err := txStores.Users.GetUserByID(commandCtx, userID)
+			if err != nil {
+				return AccountMutationResult{}, err
+			}
+			if current.AuthSource != store.AuthSourceLocal {
+				return AccountMutationResult{}, ErrManagedExternally
+			}
 			user, err := txStores.Users.UpdateNickname(commandCtx, userID, nickname)
 			if err != nil {
 				return AccountMutationResult{}, err
@@ -170,6 +177,13 @@ func (s *UserService) UpdateProfile(ctx context.Context, userID int64, nickname 
 		return nil, err
 	}
 	defer release()
+	current, err := s.users.GetUserByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if current.AuthSource != store.AuthSourceLocal {
+		return nil, ErrManagedExternally
+	}
 	updated, err := s.users.UpdateNickname(ctx, userID, nickname)
 	if err != nil {
 		return nil, err
@@ -213,8 +227,12 @@ func (s *UserService) UpdateManagedProfile(ctx context.Context, actorID, userID 
 			if err := requireServerPermission(commandCtx, txStores, actorID, rbac.PermUserUpdate); err != nil {
 				return AccountMutationResult{}, err
 			}
-			if _, err := txStores.Users.GetUserByID(commandCtx, userID); err != nil {
+			target, err := txStores.Users.GetUserByID(commandCtx, userID)
+			if err != nil {
 				return AccountMutationResult{}, err
+			}
+			if target.AuthSource != store.AuthSourceLocal {
+				return AccountMutationResult{}, ErrManagedExternally
 			}
 			user, err := txStores.Users.UpdateNickname(commandCtx, userID, nickname)
 			if err != nil {
@@ -253,6 +271,9 @@ func (s *UserService) UpdateManagedProfile(ctx context.Context, actorID, userID 
 		user, err = tx.Users.GetUserByID(ctx, userID)
 		if err != nil {
 			return err
+		}
+		if user.AuthSource != store.AuthSourceLocal {
+			return ErrManagedExternally
 		}
 		user, err = tx.Users.UpdateNickname(ctx, userID, nickname)
 		return err

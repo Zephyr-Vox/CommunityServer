@@ -138,9 +138,17 @@ func (a *ConnectionAuthenticator) AcquireCurrent(ctx context.Context, userID, lo
 		release()
 		return nil, err
 	}
+	if !a.principals.AllowsAuthSource(snapshot.AuthSource) {
+		release()
+		return nil, ErrMethodDisabled
+	}
 	if snapshot.Banned {
 		release()
 		return nil, ErrUserBanned
+	}
+	if snapshot.AuthSource == store.AuthSourceZephyrPass && snapshot.RemoteStatus != "active" {
+		release()
+		return nil, ErrRemoteAccountUnavailable
 	}
 	session, err := a.sessions.GetByID(ctx, loginSessionID)
 	if err != nil {
@@ -167,8 +175,14 @@ func (a *ConnectionAuthenticator) validate(ctx context.Context, claims *Claims, 
 		if err != nil {
 			return err
 		}
+		if !a.principals.AllowsAuthSource(snapshot.AuthSource) {
+			return ErrMethodDisabled
+		}
 		if snapshot.Banned {
 			return ErrUserBanned
+		}
+		if snapshot.AuthSource == store.AuthSourceZephyrPass && snapshot.RemoteStatus != "active" {
+			return ErrRemoteAccountUnavailable
 		}
 		if snapshot.AuthVersion != claims.Ver {
 			return ErrTokenRevoked

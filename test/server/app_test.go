@@ -53,6 +53,7 @@ func testConfig(dir string, httpPort int) *config.App {
 func testConfigFull(dir string, httpPort int, registrationMode string, loginRateLimit float64) *config.App {
 	return &config.App{
 		JWTSecret:        "0123456789abcdef0123456789abcdef0123456789abcdef",
+		AuthMode:         config.AuthModeLocalOnly,
 		AccessTokenTTL:   15 * time.Minute,
 		RefreshTokenTTL:  30 * 24 * time.Hour,
 		LoginRateLimit:   loginRateLimit,

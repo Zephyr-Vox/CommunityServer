@@ -12,6 +12,7 @@ import (
 type Querier interface {
 	BumpUserAuthVersion(ctx context.Context, arg BumpUserAuthVersionParams) error
 	ConsumeInvite(ctx context.Context, arg ConsumeInviteParams) (Invite, error)
+	ConsumeTicketJTI(ctx context.Context, arg ConsumeTicketJTIParams) (int64, error)
 	CountActiveMutes(ctx context.Context, expiresAt sql.NullInt64) (int64, error)
 	CountChannelAccess(ctx context.Context, channelID int64) (int64, error)
 	CountChannelGroups(ctx context.Context) (int64, error)
@@ -28,8 +29,10 @@ type Querier interface {
 	CreateChannel(ctx context.Context, arg CreateChannelParams) (Channel, error)
 	CreateChannelGroup(ctx context.Context, arg CreateChannelGroupParams) (ChannelGroup, error)
 	CreateInvite(ctx context.Context, arg CreateInviteParams) (Invite, error)
+	CreateLocalCredential(ctx context.Context, arg CreateLocalCredentialParams) error
 	CreateRole(ctx context.Context, arg CreateRoleParams) (Role, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
+	CreateZephyrPassAccount(ctx context.Context, arg CreateZephyrPassAccountParams) (ZephyrpassAccount, error)
 	DeleteChannel(ctx context.Context, id int64) (int64, error)
 	DeleteChannelAccess(ctx context.Context, arg DeleteChannelAccessParams) (ChannelAccess, error)
 	DeleteChannelGroup(ctx context.Context, id int64) (int64, error)
@@ -38,6 +41,7 @@ type Querier interface {
 	DeleteExpiredCommandIdempotency(ctx context.Context, expiresAt int64) (int64, error)
 	DeleteExpiredRegistrationIdempotency(ctx context.Context, expiresAt int64) (int64, error)
 	DeleteExpiredSessions(ctx context.Context, expiresAt int64) (int64, error)
+	DeleteExpiredTicketJTIs(ctx context.Context, expiresAt int64) (int64, error)
 	DeleteGroupAccess(ctx context.Context, arg DeleteGroupAccessParams) (GroupAccess, error)
 	DeleteGroupPermissionConfig(ctx context.Context, groupID sql.NullInt64) (sql.NullInt64, error)
 	DeleteInvite(ctx context.Context, id int64) (int64, error)
@@ -60,6 +64,8 @@ type Querier interface {
 	GetGroupPermissionConfig(ctx context.Context, groupID sql.NullInt64) (ScopePermissionConfig, error)
 	GetInstallationState(ctx context.Context) (InstallationState, error)
 	GetInviteByCodeHash(ctx context.Context, arg GetInviteByCodeHashParams) (Invite, error)
+	GetLocalPasswordHash(ctx context.Context, userID int64) (string, error)
+	GetLocalUserByUsername(ctx context.Context, username string) (GetLocalUserByUsernameRow, error)
 	GetMute(ctx context.Context, id int64) (ModerationMute, error)
 	GetObject(ctx context.Context, arg GetObjectParams) (Object, error)
 	GetOwnerBinding(ctx context.Context) (UserRoleBinding, error)
@@ -72,7 +78,9 @@ type Querier interface {
 	GetSessionByID(ctx context.Context, id int64) (Session, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error)
 	GetUserByID(ctx context.Context, id int64) (User, error)
-	GetUserByUsername(ctx context.Context, username string) (User, error)
+	GetZephyrPassAccountBySub(ctx context.Context, sub string) (ZephyrpassAccount, error)
+	GetZephyrPassAccountByUserID(ctx context.Context, userID int64) (ZephyrpassAccount, error)
+	HasConsumedTicketJTI(ctx context.Context, jti string) (int64, error)
 	InsertActivationIdempotency(ctx context.Context, arg InsertActivationIdempotencyParams) error
 	InsertChannelAccess(ctx context.Context, arg InsertChannelAccessParams) (ChannelAccess, error)
 	InsertCommandIdempotency(ctx context.Context, arg InsertCommandIdempotencyParams) error
@@ -98,14 +106,16 @@ type Querier interface {
 	ListSessionsByUser(ctx context.Context, userID int64) ([]Session, error)
 	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
 	ListUsersWithRoleBindings(ctx context.Context) ([]int64, error)
+	ListZephyrPassAccounts(ctx context.Context) ([]ZephyrpassAccount, error)
 	RotateSession(ctx context.Context, arg RotateSessionParams) (Session, error)
 	SeedInstallationState(ctx context.Context, installationID string) (int64, error)
 	SeedRole(ctx context.Context, arg SeedRoleParams) error
 	SeedServerPermissionConfig(ctx context.Context, arg SeedServerPermissionConfigParams) error
 	SetInstallationInitialized(ctx context.Context, arg SetInstallationInitializedParams) (int64, error)
+	SetInstallationZephyrPassIssuer(ctx context.Context, zephyrpassIssuer sql.NullString) (int64, error)
+	SetLocalPasswordHash(ctx context.Context, arg SetLocalPasswordHashParams) (int64, error)
 	SetUserAvatar(ctx context.Context, arg SetUserAvatarParams) (User, error)
 	SetUserBanned(ctx context.Context, arg SetUserBannedParams) error
-	SetUserPasswordHash(ctx context.Context, arg SetUserPasswordHashParams) (int64, error)
 	TouchChannel(ctx context.Context, arg TouchChannelParams) (Channel, error)
 	TouchChannelGroup(ctx context.Context, arg TouchChannelGroupParams) (ChannelGroup, error)
 	TouchUserLastLogin(ctx context.Context, arg TouchUserLastLoginParams) error
@@ -114,7 +124,12 @@ type Querier interface {
 	UpdateMute(ctx context.Context, arg UpdateMuteParams) (ModerationMute, error)
 	UpdateRole(ctx context.Context, arg UpdateRoleParams) (Role, error)
 	UpdateServerPermissionConfig(ctx context.Context, arg UpdateServerPermissionConfigParams) (ScopePermissionConfig, error)
+	UpdateUserIdentity(ctx context.Context, arg UpdateUserIdentityParams) (User, error)
 	UpdateUserNickname(ctx context.Context, arg UpdateUserNicknameParams) (User, error)
+	UpdateZephyrPassAvatarHash(ctx context.Context, arg UpdateZephyrPassAvatarHashParams) error
+	UpdateZephyrPassProfileVersion(ctx context.Context, arg UpdateZephyrPassProfileVersionParams) error
+	UpdateZephyrPassRemoteAuthVersion(ctx context.Context, arg UpdateZephyrPassRemoteAuthVersionParams) error
+	UpdateZephyrPassRemoteStatus(ctx context.Context, arg UpdateZephyrPassRemoteStatusParams) error
 	UpsertChannelPermissionConfig(ctx context.Context, arg UpsertChannelPermissionConfigParams) (ScopePermissionConfig, error)
 	UpsertGroupPermissionConfig(ctx context.Context, arg UpsertGroupPermissionConfigParams) (ScopePermissionConfig, error)
 	UpsertObject(ctx context.Context, arg UpsertObjectParams) (Object, error)

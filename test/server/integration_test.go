@@ -22,7 +22,7 @@ func postJSON(t *testing.T, app *server.App, path, body string) *httptest.Respon
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
-	if path == "/api/v1/auth/register" {
+	if path == "/api/v1/auth/local/register" {
 		req.Header.Set("Idempotency-Key", fmt.Sprintf("test-register-%016d", testCommandKeyCounter.Add(1)))
 	}
 	rec := httptest.NewRecorder()
@@ -112,12 +112,12 @@ func activateAdmin(t *testing.T, app *server.App) (code, token string) {
 	if err != nil || !ok {
 		t.Fatalf("EnsureActivationCode = (_, %v, %v)", ok, err)
 	}
-	rec := postJSONIdempotency(t, app, "/api/v1/admin/activate", "activate-owner-0001",
+	rec := postJSONIdempotency(t, app, "/api/v1/admin/activate/local", "activate-owner-0001",
 		`{"code":"`+code+`","username":"boss","password":"secret123"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("activate status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	rec = postJSON(t, app, "/api/v1/auth/login",
+	rec = postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"boss","password":"secret123","device_id":"dev-admin"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin login status = %d, body = %s", rec.Code, rec.Body.String())
@@ -174,7 +174,7 @@ func TestRoleBindingsAndOwnerTransfer(t *testing.T) {
 
 	register := func(username string) (string, string) {
 		t.Helper()
-		rec := postJSON(t, app, "/api/v1/auth/register", `{"username":"`+username+`","password":"secret123"}`)
+		rec := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"`+username+`","password":"secret123"}`)
 		if rec.Code != http.StatusCreated {
 			t.Fatalf("register %s status = %d, body = %s", username, rec.Code, rec.Body.String())
 		}
@@ -183,7 +183,7 @@ func TestRoleBindingsAndOwnerTransfer(t *testing.T) {
 		if !ok || id == "" {
 			t.Fatalf("register %s ID = %v (body=%s)", username, user["id"], rec.Body.String())
 		}
-		rec = postJSON(t, app, "/api/v1/auth/login", `{"username":"`+username+`","password":"secret123","device_id":"`+username+`-device"}`)
+		rec = postJSON(t, app, "/api/v1/auth/local/login", `{"username":"`+username+`","password":"secret123","device_id":"`+username+`-device"}`)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("login %s status = %d, body = %s", username, rec.Code, rec.Body.String())
 		}
@@ -307,12 +307,12 @@ func TestUserManagementFlow(t *testing.T) {
 	app := newTestApp(t)
 	_, adminToken := activateAdmin(t, app)
 
-	rec := postJSON(t, app, "/api/v1/auth/register",
+	rec := postJSON(t, app, "/api/v1/auth/local/register",
 		`{"username":"alice","password":"secret123"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("register status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	rec = postJSON(t, app, "/api/v1/auth/login",
+	rec = postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"alice","password":"secret123","device_id":"dev-1"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("alice login status = %d, body = %s", rec.Code, rec.Body.String())
@@ -360,7 +360,7 @@ func TestUserManagementFlow(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("ban status = %d", rec.Code)
 	}
-	rec = postJSON(t, app, "/api/v1/auth/login",
+	rec = postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"alice","password":"secret123","device_id":"dev-1"}`)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("banned login status = %d, want 403", rec.Code)
@@ -371,7 +371,7 @@ func TestUserManagementFlow(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("unban status = %d", rec.Code)
 	}
-	rec = postJSON(t, app, "/api/v1/auth/login",
+	rec = postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"alice","password":"secret123","device_id":"dev-1"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unbanned login status = %d, want 200", rec.Code)
@@ -402,12 +402,12 @@ func TestInviteLifecycle(t *testing.T) {
 		t.Fatal("plaintext invite code missing")
 	}
 
-	rec = postJSON(t, app, "/api/v1/auth/register",
+	rec = postJSON(t, app, "/api/v1/auth/local/register",
 		`{"username":"alice","password":"secret123","invite":"`+code+`"}`)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("invite register status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	rec = postJSON(t, app, "/api/v1/auth/login",
+	rec = postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"alice","password":"secret123","device_id":"dev-1"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("member login status = %d", rec.Code)
@@ -446,7 +446,7 @@ func TestInviteLifecycle(t *testing.T) {
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("delete invite status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	rec = postJSON(t, app, "/api/v1/auth/register",
+	rec = postJSON(t, app, "/api/v1/auth/local/register",
 		`{"username":"bob","password":"secret123","invite":"`+code+`"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("redeem deleted invite status = %d, want 400", rec.Code)
@@ -457,7 +457,7 @@ func TestEnvelopeContract(t *testing.T) {
 	app := newTestApp(t)
 
 	// Validation failures render as request.invalid_parameters with data.fields.
-	rec := postJSON(t, app, "/api/v1/auth/register",
+	rec := postJSON(t, app, "/api/v1/auth/local/register",
 		`{"username":"x","password":"secret"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("weak register status = %d", rec.Code)
@@ -485,13 +485,13 @@ func TestRateLimitEnvelope(t *testing.T) {
 	app := newTestAppWith(t, t.TempDir(), "open", 1)
 
 	for i := range 5 {
-		res := postJSON(t, app, "/api/v1/auth/login",
+		res := postJSON(t, app, "/api/v1/auth/local/login",
 			`{"username":"nobody","password":"wrong123","device_id":"dev-1"}`)
 		if res.Code != http.StatusUnauthorized {
 			t.Fatalf("login %d status = %d, want 401", i+1, res.Code)
 		}
 	}
-	limited := postJSON(t, app, "/api/v1/auth/login",
+	limited := postJSON(t, app, "/api/v1/auth/local/login",
 		`{"username":"nobody","password":"wrong123","device_id":"dev-1"}`)
 	if limited.Code != http.StatusTooManyRequests {
 		t.Fatalf("6th login status = %d, want 429", limited.Code)
@@ -508,30 +508,30 @@ func TestPublicRateLimitsAreEndpointIsolated(t *testing.T) {
 	app := newTestAppWith(t, t.TempDir(), "open", 1)
 
 	for range 5 {
-		_ = postJSON(t, app, "/api/v1/auth/login", `{"username":"nobody","password":"wrong123","device_id":"dev-1"}`)
+		_ = postJSON(t, app, "/api/v1/auth/local/login", `{"username":"nobody","password":"wrong123","device_id":"dev-1"}`)
 	}
-	if rec := postJSON(t, app, "/api/v1/auth/login", `{"username":"nobody","password":"wrong123","device_id":"dev-1"}`); rec.Code != http.StatusTooManyRequests {
+	if rec := postJSON(t, app, "/api/v1/auth/local/login", `{"username":"nobody","password":"wrong123","device_id":"dev-1"}`); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("login status = %d, want 429", rec.Code)
 	}
 
-	if rec := postJSON(t, app, "/api/v1/auth/register", `{"username":"alice","password":"secret123"}`); rec.Code != http.StatusCreated {
+	if rec := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"alice","password":"secret123"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("register consumed login budget: status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	for i := range 4 {
-		_ = postJSON(t, app, "/api/v1/auth/register", fmt.Sprintf(`{"username":"user%d","password":"secret123"}`, i))
+		_ = postJSON(t, app, "/api/v1/auth/local/register", fmt.Sprintf(`{"username":"user%d","password":"secret123"}`, i))
 	}
-	if rec := postJSON(t, app, "/api/v1/auth/register", `{"username":"bob","password":"secret123"}`); rec.Code != http.StatusTooManyRequests {
+	if rec := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"bob","password":"secret123"}`); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("6th register status = %d, want 429", rec.Code)
 	} else if resp := decode(t, rec); resp["code"] != "server.rate_limited" {
 		t.Fatalf("6th register code = %v, want server.rate_limited", resp["code"])
 	}
 
 	for i := range 5 {
-		if rec := postJSON(t, app, "/api/v1/admin/activate", `{"code":"wrong","username":"boss","password":"secret123"}`); rec.Code == http.StatusTooManyRequests {
+		if rec := postJSON(t, app, "/api/v1/admin/activate/local", `{"code":"wrong","username":"boss","password":"secret123"}`); rec.Code == http.StatusTooManyRequests {
 			t.Fatalf("activate %d consumed login or register budget", i+1)
 		}
 	}
-	if rec := postJSON(t, app, "/api/v1/admin/activate", `{"code":"wrong","username":"boss","password":"secret123"}`); rec.Code != http.StatusTooManyRequests {
+	if rec := postJSON(t, app, "/api/v1/admin/activate/local", `{"code":"wrong","username":"boss","password":"secret123"}`); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("6th activate status = %d, want 429", rec.Code)
 	} else if resp := decode(t, rec); resp["code"] != "server.rate_limited" {
 		t.Fatalf("6th activate code = %v, want server.rate_limited", resp["code"])
@@ -542,11 +542,11 @@ func TestInviteRegistrationIsRateLimited(t *testing.T) {
 	app := newTestAppWith(t, t.TempDir(), "invite", 1)
 	request := `{"username":"alice","password":"secret123","invite":"invalid"}`
 	for i := range 5 {
-		if rec := postJSON(t, app, "/api/v1/auth/register", request); rec.Code == http.StatusTooManyRequests {
+		if rec := postJSON(t, app, "/api/v1/auth/local/register", request); rec.Code == http.StatusTooManyRequests {
 			t.Fatalf("invite registration %d unexpectedly limited: %s", i+1, rec.Body.String())
 		}
 	}
-	if rec := postJSON(t, app, "/api/v1/auth/register", request); rec.Code != http.StatusTooManyRequests {
+	if rec := postJSON(t, app, "/api/v1/auth/local/register", request); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("6th invite registration status = %d, want 429", rec.Code)
 	} else if resp := decode(t, rec); resp["code"] != "server.rate_limited" {
 		t.Fatalf("6th invite registration code = %v, want server.rate_limited", resp["code"])

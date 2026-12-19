@@ -3,10 +3,19 @@
 jwt_secret = ""
 
 [auth]
+mode = "hybrid"              # local_only | hybrid | zephyrpass_only
 access_token_ttl = "15m"
 refresh_token_ttl = "720h"
 login_rate_limit = 10
 registration_mode = "invite"
+
+[zephyrpass]
+issuer = "https://pass.zephyrvox.top"
+client_id = ""               # optional; set together with client_secret for verified mode (/tokens/verify + /users/batch)
+client_secret = ""           # optional
+jwks_refresh_interval = "5m"
+profile_sync_interval = "15m"
+request_timeout = "10s"
 
 [server]
 host = "0.0.0.0"   # 监听地址；wildcard 会公布 localhost/loopback join URL，公网部署请配置实际可达地址

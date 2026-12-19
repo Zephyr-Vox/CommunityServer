@@ -66,12 +66,21 @@ type AuthService struct {
 	secret       []byte
 	accessTTL    time.Duration
 	refreshTTL   time.Duration
+	authMode     AuthMode
 	now          func() int64 // Unix milliseconds, injectable for tests
 	connections  ConnectionRevoker
 	gate         MutationGate
 	runtime      *StateMutationRuntime
 	graceMu      sync.Mutex
 	refreshGrace map[refreshGraceKey]refreshGraceEntry
+}
+
+// SetAuthMode configures which auth sources Login and Refresh accept.
+func (s *AuthService) SetAuthMode(mode AuthMode) {
+	if mode == "" {
+		mode = AuthModeHybrid
+	}
+	s.authMode = mode
 }
 
 // SetConnectionRevoker installs the lifecycle owner used by session and
@@ -107,15 +116,19 @@ func NewAuthService(
 		secret:       secret,
 		accessTTL:    accessTTL,
 		refreshTTL:   refreshTTL,
+		authMode:     AuthModeHybrid,
 		now:          now,
 		refreshGrace: make(map[refreshGraceKey]refreshGraceEntry),
 	}
 }
 
-// Login authenticates a user, creates (or replaces) the session for the
+// Login authenticates a local user, creates (or replaces) the session for the
 // device, and returns a token pair.
 func (s *AuthService) Login(ctx context.Context, username, password, deviceID string) (*LoginResult, error) {
-	user, err := s.users.GetUserByUsername(ctx, username)
+	if !s.authMode.AllowsLocal() {
+		return nil, ErrMethodDisabled
+	}
+	local, err := s.users.GetLocalUserByUsername(ctx, username)
 	if errors.Is(err, store.ErrNotFound) {
 		// Burn the same argon2id cost as a real password check so the
 		// response time does not let unauthenticated callers enumerate
@@ -127,24 +140,24 @@ func (s *AuthService) Login(ctx context.Context, username, password, deviceID st
 		return nil, err
 	}
 
-	ok, err := VerifyPassword(password, user.PasswordHash)
+	ok, err := VerifyPassword(password, local.PasswordHash)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, ErrInvalidCredentials
 	}
-	if user.BannedAt.Valid {
+	if local.User.BannedAt.Valid {
 		return nil, ErrUserBanned
 	}
 
 	s.cleanupExpired(ctx, s.now())
-	pair, err := s.issue(ctx, user.ID, user.AuthVersion, deviceID)
+	pair, err := s.issue(ctx, local.User.ID, local.User.AuthVersion, deviceID)
 	if err != nil {
 		return nil, err
 	}
-	_ = s.users.TouchLastLogin(ctx, user.ID) // best-effort bookkeeping
-	return &LoginResult{TokenPair: *pair, User: user}, nil
+	_ = s.users.TouchLastLogin(ctx, local.User.ID) // best-effort bookkeeping
+	return &LoginResult{TokenPair: *pair, User: local.User}, nil
 }
 
 // Refresh rotates the session to a new refresh token and issues a fresh
@@ -198,12 +211,8 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey 
 				if err != nil {
 					return nil, err
 				}
-				if user.BannedAt.Valid {
-					_ = s.sessions.Delete(ctx, current.ID)
-					s.clearRefreshGrace(current.ID)
-					s.principals.Invalidate(current.UserID)
-					s.disconnectLoginSession(current.UserID, current.ID, "banned")
-					return nil, ErrUserBanned
+				if err := s.checkRefreshAllowed(ctx, current.UserID, current.ID, user); err != nil {
+					return nil, err
 				}
 				replayed := entry.pair
 				replayed.ServerTime = now
@@ -238,14 +247,8 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey 
 	if err != nil {
 		return nil, err
 	}
-	if user.BannedAt.Valid {
-		// The account was banned after the session was created: revoke the
-		// session and report the canonical 403 auth.account_banned error.
-		_ = s.sessions.Delete(ctx, sess.ID)
-		s.clearRefreshGrace(sess.ID)
-		s.principals.Invalidate(sess.UserID)
-		s.disconnectLoginSession(sess.UserID, sess.ID, "banned")
-		return nil, ErrUserBanned
+	if err := s.checkRefreshAllowed(ctx, sess.UserID, sess.ID, user); err != nil {
+		return nil, err
 	}
 	s.principals.Invalidate(sess.UserID)
 
@@ -403,14 +406,14 @@ func (s *AuthService) changePasswordWithExpectedHash(ctx context.Context, userID
 	if s.runtime != nil {
 		_, err := s.runtime.Run(ctx, []int64{userID}, func(commandCtx context.Context, txStores *store.Stores) (AccountMutationResult, error) {
 			if expectedHash != "" {
-				current, err := txStores.Users.GetUserByID(commandCtx, userID)
+				currentHash, err := txStores.Users.GetLocalPasswordHash(commandCtx, userID)
 				if errors.Is(err, store.ErrNotFound) {
 					return AccountMutationResult{}, ErrInvalidCredentials
 				}
 				if err != nil {
 					return AccountMutationResult{}, err
 				}
-				if current.PasswordHash != expectedHash {
+				if currentHash != expectedHash {
 					return AccountMutationResult{}, ErrWrongPassword
 				}
 			}
@@ -442,14 +445,14 @@ func (s *AuthService) changePasswordWithExpectedHash(ctx context.Context, userID
 	defer release()
 	if err := runTx(ctx, s.stores, func(tx *store.Stores) error {
 		if expectedHash != "" {
-			current, err := tx.Users.GetUserByID(ctx, userID)
+			currentHash, err := tx.Users.GetLocalPasswordHash(ctx, userID)
 			if errors.Is(err, store.ErrNotFound) {
 				return ErrInvalidCredentials
 			}
 			if err != nil {
 				return err
 			}
-			if current.PasswordHash != expectedHash {
+			if currentHash != expectedHash {
 				return ErrWrongPassword
 			}
 		}
@@ -485,6 +488,13 @@ func (s *AuthService) ResetPassword(ctx context.Context, actorID, userID int64, 
 			}
 			if owner {
 				return AccountMutationResult{}, ErrOwnerProtected
+			}
+			target, err := txStores.Users.GetUserByID(commandCtx, userID)
+			if err != nil {
+				return AccountMutationResult{}, err
+			}
+			if target.AuthSource != store.AuthSourceLocal {
+				return AccountMutationResult{}, ErrManagedExternally
 			}
 			if err := txStores.Users.SetPasswordHash(commandCtx, userID, hash); err != nil {
 				return AccountMutationResult{}, err
@@ -523,6 +533,13 @@ func (s *AuthService) ResetPassword(ctx context.Context, actorID, userID int64, 
 		if owner {
 			return ErrOwnerProtected
 		}
+		target, err := tx.Users.GetUserByID(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if target.AuthSource != store.AuthSourceLocal {
+			return ErrManagedExternally
+		}
 		if err := tx.Users.SetPasswordHash(ctx, userID, hash); err != nil {
 			return err
 		}
@@ -548,14 +565,23 @@ func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPa
 		verifyErr = ErrInvalidCredentials
 	} else if err != nil {
 		return err
+	} else if user.AuthSource != store.AuthSourceLocal {
+		verifyErr = ErrManagedExternally
 	} else {
-		observedHash = user.PasswordHash
-		ok, err := VerifyPassword(oldPassword, user.PasswordHash)
-		if err != nil {
+		passwordHash, err := s.users.GetLocalPasswordHash(ctx, userID)
+		if errors.Is(err, store.ErrNotFound) {
+			verifyErr = ErrManagedExternally
+		} else if err != nil {
 			return err
-		}
-		if !ok {
-			verifyErr = ErrWrongPassword
+		} else {
+			observedHash = passwordHash
+			ok, err := VerifyPassword(oldPassword, passwordHash)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				verifyErr = ErrWrongPassword
+			}
 		}
 	}
 	if verifyErr != nil {
@@ -579,6 +605,40 @@ func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPa
 		return err
 	}
 	return s.changePasswordWithExpectedHash(ctx, userID, observedHash, hash)
+}
+
+// checkRefreshAllowed enforces auth.mode, local ban state, and cached
+// ZephyrPass remote_status during token refresh. Disallowed sessions are
+// revoked immediately and their sockets are torn down.
+func (s *AuthService) checkRefreshAllowed(ctx context.Context, userID, sessionID int64, user *db.User) error {
+	if !s.authMode.AllowsSource(user.AuthSource) {
+		_ = s.sessions.Delete(ctx, sessionID)
+		s.clearRefreshGrace(sessionID)
+		s.principals.Invalidate(userID)
+		s.disconnectLoginSession(userID, sessionID, "method_disabled")
+		return ErrMethodDisabled
+	}
+	if user.BannedAt.Valid {
+		_ = s.sessions.Delete(ctx, sessionID)
+		s.clearRefreshGrace(sessionID)
+		s.principals.Invalidate(userID)
+		s.disconnectLoginSession(userID, sessionID, "banned")
+		return ErrUserBanned
+	}
+	if user.AuthSource == store.AuthSourceZephyrPass {
+		acct, err := s.stores.ZephyrPass.GetByUserID(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if acct.RemoteStatus != "active" {
+			_ = s.sessions.Delete(ctx, sessionID)
+			s.clearRefreshGrace(sessionID)
+			s.principals.Invalidate(userID)
+			s.disconnectLoginSession(userID, sessionID, "remote_account_unavailable")
+			return ErrRemoteAccountUnavailable
+		}
+	}
+	return nil
 }
 
 // runTx executes fn on stores bound to one transaction and commits it; the
