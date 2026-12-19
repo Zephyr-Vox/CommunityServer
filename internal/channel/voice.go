@@ -40,7 +40,7 @@ const (
 	voiceCreateKeyCap = 8192
 )
 
-// voiceCreateLimiter applies the v1 new-session budget independently for each
+// voiceCreateLimiter applies the new-session budget independently for each
 // user and source IP. It records only timestamps and never stores secrets.
 type voiceCreateLimiter struct {
 	mu      sync.Mutex
@@ -155,7 +155,7 @@ func (s *Service) VoiceAuthorityProjection() realtime.VoiceAuthorityProjection {
 // PrepareVoiceAccessLoss removes every authority (attached or detached) that
 // is no longer visible in the candidate projection and returns one
 // publication-time Manager/coordinator revoke. Emits channel.member.left
-// strictly before voice.authority.updated per Protocol v1.
+// strictly before voice.authority.updated using unified Protocol v2 reasons.
 func (s *Service) PrepareVoiceAccessLoss(candidate *realtime.StateCandidate) ([]realtime.StateEventTemplate, func() (func(), error), error) {
 	if s == nil || candidate == nil || s.voiceManager == nil || s.connections == nil || s.visibility == nil {
 		return nil, nil, nil
@@ -189,7 +189,7 @@ func (s *Service) PrepareVoiceAccessLoss(candidate *realtime.StateCandidate) ([]
 		if err := candidate.SetVoiceAuthority(authority.UserID, nil); err != nil {
 			return nil, nil, err
 		}
-		reason := "channel_access_lost"
+		reason := "access_lost"
 		if !exists {
 			reason = "channel_deleted"
 		} else {
@@ -259,21 +259,17 @@ func (s *Service) PrepareVoiceAccessLoss(candidate *realtime.StateCandidate) ([]
 	}, nil
 }
 
-// JoinVoiceWS executes the Protocol v1 WebSocket voice.join command for one
-// live control connection. Same-connection moves reuse the active UDP session
-// (action: "reused", no key); cross-device conflicts without force_new return
-// voice.takeover_required with the active holder's channel_id, voice_session_id,
-// and device_id.
+// JoinVoiceWS executes the Protocol v2 WebSocket voice.join command for one
+// live control connection. Same-connection channel moves reuse the active UDP
+// session (action: "moved", no key); same-channel rejoins return action:
+// "reused"; new allocations return action: "created" with key (when encrypted).
+// Cross-device conflicts without force_new return voice.takeover_required.
 func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectionRef, sourceIP string, req realtime.VoiceJoinRequest) (realtime.VoiceJoinReply, error) {
 	if ctx == nil || s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || s.connections == nil || s.voiceManager == nil || ref.UserID <= 0 || req.ChannelID <= 0 {
 		return realtime.VoiceJoinReply{}, &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
 	}
 	actorID := ref.UserID
 	channelID := req.ChannelID
-	expectedID, err := parseVoiceSessionID(req.ExpectedVoiceSessionID)
-	if err != nil {
-		return realtime.VoiceJoinReply{}, &realtime.WSCommandError{Code: api.CodeInvalidParameters, Message: "invalid expected_voice_session_id"}
-	}
 
 	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
@@ -291,7 +287,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				unlock()
 			}, nil
 		},
-		Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+		Execute: func(_ context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			joinedAt := s.voiceNowMillis()
 			version, err := s.currentVersion()
 			if err != nil {
@@ -315,22 +311,14 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				previousProjected = &projected
 			}
 			var pendingTeardown *realtime.VoiceAuthority
-			pendingTeardownReason := "detach_timeout"
+			pendingTeardownReason := "expired"
 			if !hasCurrent && previousProjected != nil {
-				if tombstone, reason, ok := s.connections.PendingVoiceAuthorityTombstone(actorID); ok && tombstone == *previousProjected {
+				if tombstone, reason, ok := s.connections.PendingVoiceAuthorityTombstone(actorID); ok && tombstone.VoiceSessionID == previousProjected.VoiceSessionID && tombstone.ChannelID == previousProjected.ChannelID {
 					pending := tombstone
 					pendingTeardown = &pending
 					if reason != "" {
 						pendingTeardownReason = reason
 					}
-				}
-			}
-
-			if expectedID != ([16]byte{}) {
-				matchesCurrent := hasCurrent && current.VoiceSessionID == expectedID
-				matchesPending := !hasCurrent && pendingTeardown != nil && pendingTeardown.VoiceSessionID == expectedID
-				if !matchesCurrent && !matchesPending {
-					return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "expected voice session is stale"}
 				}
 			}
 
@@ -345,10 +333,9 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 					return realtime.CommandOutput{}, &realtime.WSCommandError{
 						Code:    api.CodeVoiceTakeoverRequired,
 						Message: "voice session is active on another device",
-						Data: map[string]string{
+						Details: map[string]string{
+							"active_device_id": current.DeviceID,
 							"channel_id":       strconv.FormatInt(current.ChannelID, 10),
-							"voice_session_id": hex.EncodeToString(current.VoiceSessionID[:]),
-							"device_id":        current.DeviceID,
 						},
 					}
 				}
@@ -381,12 +368,12 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 						return realtime.CommandOutput{}, err
 					}
 					return realtime.CommandOutput{Value: wsVoiceJoinOutcome{
-						reply: buildVoiceJoinReply(false, channelID, protocol.SessionInfo{
+						reply: s.buildVoiceJoinReply(commandID, "reused", channelID, protocol.SessionInfo{
 							ID:        snapshot.ID,
 							UserID:    snapshot.UserID,
 							Encrypted: snapshot.Encrypted,
 							ExpiresAt: snapshot.ExpiresAt,
-						}),
+						}, targetSelfState),
 					}}, nil
 				}
 			}
@@ -427,7 +414,12 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 
 			if needNewSession {
 				if !s.voiceCreateLimiter.Allow(actorID, sourceIP, time.UnixMilli(joinedAt)) {
-					return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeRateLimited, Message: "voice session creation rate limited", Retryable: true}
+					return realtime.CommandOutput{}, &realtime.WSCommandError{
+						Code:         api.CodeRateLimited,
+						Message:      "voice session creation rate limited",
+						Retryable:    true,
+						RetryAfterMS: 5000,
+					}
 				}
 				prepared, err = s.voiceManager.Prepare(actorID, owner.DeviceID, s.voiceEncrypted)
 				if err != nil {
@@ -477,7 +469,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 				}
 			}
 
-			// Protocol v1 §4.6 ordering: strictly channel.member.* before voice.authority.updated.
+			// Emit channel.member.* strictly before voice.authority.updated.
 			events := make([]realtime.StateEventTemplate, 0, 4)
 			memberLeft := false
 			if pendingTeardown != nil {
@@ -499,7 +491,7 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 					return realtime.CommandOutput{}, leftErr
 				}
 				events = append(events, left)
-				expiryEvents, expiryErr := realtime.VoiceAuthorityEventTemplates(expected, nil, "udp_timeout")
+				expiryEvents, expiryErr := realtime.VoiceAuthorityEventTemplates(expected, nil, "expired")
 				if expiryErr != nil {
 					return realtime.CommandOutput{}, expiryErr
 				}
@@ -525,9 +517,9 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 			authorityReason := "joined"
 			if hasCurrent && !naturalExpiry {
 				if current.VoiceSessionID != proposed.VoiceSessionID {
-					authorityReason = "session_replaced"
+					authorityReason = "replaced"
 				} else if current.ChannelID != proposed.ChannelID {
-					authorityReason = "channel_moved"
+					authorityReason = "moved"
 				}
 			}
 			var authorityEvents []realtime.StateEventTemplate
@@ -541,11 +533,15 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 			}
 			events = append(events, authorityEvents...)
 
+			action := "reused"
 			info := reusedInfo
-			if prepared != nil {
+			if created && prepared != nil {
+				action = "created"
 				info = prepared.Info()
+			} else if hasCurrent && current.ChannelID != channelID {
+				action = "moved"
 			}
-			reply := buildVoiceJoinReply(created, channelID, info)
+			reply := s.buildVoiceJoinReply(commandID, action, channelID, info, targetSelfState)
 
 			if _, err := execution.Reserve(realtime.PublicationRequest{
 				Candidate: candidate,
@@ -613,9 +609,9 @@ func (s *Service) JoinVoiceWS(ctx context.Context, ref realtime.ControlConnectio
 	return outcome.reply, nil
 }
 
-// AttachVoiceWS executes the Protocol v1 WebSocket voice.attach command,
+// AttachVoiceWS executes the Protocol v2 WebSocket voice.attach command,
 // reclaiming a detached voice authority belonging to the same LoginSessionID
-// with zero channel.member.* events and zero UDP audio interruption.
+// while optionally reconciling voluntary self_muted/self_deafened atomically.
 func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnectionRef, req realtime.VoiceAttachRequest) (realtime.VoiceAttachReply, error) {
 	if ctx == nil || s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || s.connections == nil || s.voiceManager == nil || ref.UserID <= 0 {
 		return realtime.VoiceAttachReply{}, &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
@@ -642,7 +638,7 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 				unlock()
 			}, nil
 		},
-		Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+		Execute: func(_ context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			nowMillis := s.voiceNowMillis()
 			version, err := s.currentVersion()
 			if err != nil {
@@ -669,20 +665,69 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 			if current.LoginSessionID != owner.LoginSessionID {
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionRevoked, Message: "voice session belongs to another device"}
 			}
+
+			desiredState := realtime.VoiceSelfState{
+				SelfMuted:    current.SelfMuted,
+				SelfDeafened: current.SelfDeafened,
+			}
+			stateSpecified := req.SelfMuted != nil || req.SelfDeafened != nil
+			if req.SelfMuted != nil {
+				desiredState.SelfMuted = *req.SelfMuted
+			}
+			if req.SelfDeafened != nil {
+				desiredState.SelfDeafened = *req.SelfDeafened
+			}
+			desiredState = desiredState.Normalized()
+
 			if current.State != realtime.VoiceAuthorityDetached {
 				if current.ControlConnectionID == owner.ControlConnectionID && current.ConnectionGeneration == owner.Generation {
 					snapshot, snapshotOK := s.voiceManager.Get(current.VoiceSessionID)
 					if !snapshotOK || snapshot.UserID != actorID {
 						return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionExpired, Message: "voice session has expired"}
 					}
-					if err := execution.MarkNoop(); err != nil {
+					if desiredState.SelfMuted == current.SelfMuted && desiredState.SelfDeafened == current.SelfDeafened {
+						if err := execution.MarkNoop(); err != nil {
+							return realtime.CommandOutput{}, err
+						}
+						return realtime.CommandOutput{Value: s.buildVoiceAttachReply(commandID, current, snapshot.Encrypted)}, nil
+					}
+					stage, err := s.connections.StageVoiceStateUpdate(owner, current, desiredState)
+					if err != nil {
+						return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice authority precondition failed"}
+					}
+					proposed, err := stage.ProposedAuthority()
+					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
-					return realtime.CommandOutput{Value: realtime.VoiceAttachReply{
-						VoiceSessionID: hex.EncodeToString(current.VoiceSessionID[:]),
-						ChannelID:      strconv.FormatInt(current.ChannelID, 10),
-						ExpiresAt:      snapshot.ExpiresAt,
-					}}, nil
+					candidate, err := s.state.BuildRuntimeCandidate()
+					if err != nil {
+						return realtime.CommandOutput{}, err
+					}
+					if err := candidate.SetVoiceAuthority(actorID, &proposed); err != nil {
+						return realtime.CommandOutput{}, err
+					}
+					if _, err := execution.Reserve(realtime.PublicationRequest{
+						Candidate: candidate,
+						CommitRuntime: func() (func(), error) {
+							commit, commitErr := stage.ApplyForPublicationWithGate()
+							if commitErr != nil {
+								if errors.Is(commitErr, realtime.ErrVoiceAuthorityPrecondition) {
+									return nil, fmt.Errorf("%w: %w", context.Canceled, ErrVoiceStale)
+								}
+								return nil, commitErr
+							}
+							if commit.Current != proposed {
+								return nil, realtime.ErrVoiceAuthorityPrecondition
+							}
+							return nil, nil
+						},
+					}); err != nil {
+						return realtime.CommandOutput{}, err
+					}
+					if err := execution.MarkRuntimeReady(); err != nil {
+						return realtime.CommandOutput{}, err
+					}
+					return realtime.CommandOutput{Value: s.buildVoiceAttachReply(commandID, proposed, snapshot.Encrypted)}, nil
 				}
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session is attached to another connection"}
 			}
@@ -695,7 +740,11 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionExpired, Message: "voice session has expired"}
 			}
 
-			stage, err := s.connections.StageVoiceAttach(owner, current)
+			var optSelfState *realtime.VoiceSelfState
+			if stateSpecified {
+				optSelfState = &desiredState
+			}
+			stage, err := s.connections.StageVoiceAttach(owner, current, optSelfState)
 			if err != nil {
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice attach precondition failed"}
 			}
@@ -710,7 +759,8 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 			if err := candidate.SetVoiceAuthority(actorID, &proposed); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			// Zero channel.member.* events on attach — user never left the channel.
+			// StatePublication derives channel.member.updated if reconciled self
+			// state changed effective mute/deafen; zero join/leave events occur.
 			events, err := realtime.VoiceAuthorityEventTemplates(&current, &proposed, "attached")
 			if err != nil {
 				return realtime.CommandOutput{}, err
@@ -737,11 +787,7 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 			if err := execution.MarkRuntimeReady(); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			return realtime.CommandOutput{Value: realtime.VoiceAttachReply{
-				VoiceSessionID: hex.EncodeToString(proposed.VoiceSessionID[:]),
-				ChannelID:      strconv.FormatInt(proposed.ChannelID, 10),
-				ExpiresAt:      snapshot.ExpiresAt,
-			}}, nil
+			return realtime.CommandOutput{Value: s.buildVoiceAttachReply(commandID, proposed, snapshot.Encrypted)}, nil
 		},
 	})
 	if err != nil {
@@ -760,17 +806,22 @@ func (s *Service) AttachVoiceWS(ctx context.Context, ref realtime.ControlConnect
 	return reply, nil
 }
 
-// LeaveVoiceWS executes the Protocol v1 WebSocket voice.leave command. Active
-// leave destroys the UDP session at 0ms (never entering detached grace) and is
-// idempotent when the user is already not in voice.
-func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnectionRef, req realtime.VoiceLeaveRequest) error {
+// LeaveVoiceWS executes the Protocol v2 WebSocket voice.leave command.
+// voice_session_id is optional: omitting it leaves the active session owned by
+// ref, while supplying a mismatched ID returns voice.session_stale. Active
+// leave destroys the UDP session at 0ms and returns the command ID.
+func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnectionRef, req realtime.VoiceLeaveRequest) (int64, error) {
 	if ctx == nil || s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || s.connections == nil || s.voiceManager == nil || ref.UserID <= 0 {
-		return &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
+		return 0, &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
 	}
 	actorID := ref.UserID
-	expectedID, err := parseVoiceSessionID(req.VoiceSessionID)
-	if err != nil || expectedID == ([16]byte{}) {
-		return &realtime.WSCommandError{Code: api.CodeInvalidParameters, Message: "invalid voice_session_id"}
+	var expectedID [16]byte
+	if req.VoiceSessionID != "" {
+		parsed, err := parseVoiceSessionID(req.VoiceSessionID)
+		if err != nil || parsed == ([16]byte{}) {
+			return 0, &realtime.WSCommandError{Code: api.CodeInvalidParameters, Message: "invalid voice_session_id"}
+		}
+		expectedID = parsed
 	}
 
 	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
@@ -803,9 +854,9 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 			current, hasCurrent := s.connections.VoiceAuthority(actorID)
 			if !hasCurrent {
 				if previousProjected, hasProjected := version.VoiceAuthority(actorID); hasProjected {
-					if tombstone, reason, ok := s.connections.PendingVoiceAuthorityTombstone(actorID); ok && tombstone == previousProjected {
+					if tombstone, reason, ok := s.connections.PendingVoiceAuthorityTombstone(actorID); ok && tombstone.VoiceSessionID == previousProjected.VoiceSessionID && tombstone.ChannelID == previousProjected.ChannelID {
 						if reason == "" {
-							reason = "detach_timeout"
+							reason = "expired"
 						}
 						candidate, err := s.state.BuildRuntimeCandidate()
 						if err != nil {
@@ -857,7 +908,7 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 				return realtime.CommandOutput{Value: wsVoiceLeaveOutcome{}}, nil
 			}
 
-			if current.VoiceSessionID != expectedID {
+			if expectedID != ([16]byte{}) && current.VoiceSessionID != expectedID {
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session does not match active authority"}
 			}
 			sameOwner := current.State != realtime.VoiceAuthorityDetached &&
@@ -888,7 +939,6 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			// Protocol v1 §4.6: channel.member.left strictly before voice.authority.updated.
 			eventPlan := append([]realtime.StateEventTemplate{left}, authorityEvents...)
 
 			var schedule *realtime.ExpirySchedule
@@ -926,31 +976,32 @@ func (s *Service) LeaveVoiceWS(ctx context.Context, ref realtime.ControlConnecti
 	})
 	if err != nil {
 		if errors.Is(err, ErrVoiceStale) {
-			return &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session state changed concurrently"}
+			return 0, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session state changed concurrently"}
 		}
-		return err
+		return 0, err
 	}
 	if outcome, ok := completion.Value.(wsVoiceLeaveOutcome); ok && outcome.schedule != nil {
 		s.scheduleTemporary(outcome.channelID, outcome.schedule)
 	}
-	return nil
+	return completion.CommandID, nil
 }
 
-// SetVoiceStateWS executes the Protocol v1 WebSocket voice.state.set command
-// for the active connection currently holding actorID's attached voice
-// authority. It updates voluntary SelfMuted/SelfDeafened in place without
-// rotating the UDP session or voice authority generation; StatePublication
-// emits channel.member.updated if and only if the public effective
-// (Muted, Deafened) projection changes.
+// SetVoiceStateWS executes the Protocol v2 WebSocket voice.state.set partial
+// patch command for the active connection holding actorID's attached voice
+// authority. self_deafened: true implies self_muted: true.
 func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConnectionRef, req realtime.VoiceStateSetRequest) (realtime.VoiceStateSetReply, error) {
 	if ctx == nil || s == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || s.connections == nil || ref.UserID <= 0 {
 		return realtime.VoiceStateSetReply{}, &realtime.WSCommandError{Code: api.CodeUnavailable, Message: "voice service unavailable", Retryable: true}
 	}
 	actorID := ref.UserID
-	targetState := (realtime.VoiceSelfState{
-		SelfMuted:    req.SelfMuted,
-		SelfDeafened: req.SelfDeafened,
-	}).Normalized()
+	var expectedID [16]byte
+	if req.VoiceSessionID != "" {
+		parsed, err := parseVoiceSessionID(req.VoiceSessionID)
+		if err != nil || parsed == ([16]byte{}) {
+			return realtime.VoiceStateSetReply{}, &realtime.WSCommandError{Code: api.CodeInvalidParameters, Message: "invalid voice_session_id"}
+		}
+		expectedID = parsed
+	}
 
 	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
 		QueueBytes: 1,
@@ -968,7 +1019,7 @@ func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConne
 				unlock()
 			}, nil
 		},
-		Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+		Execute: func(_ context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			nowMillis := s.voiceNowMillis()
 			owner, ok := s.connections.ActiveConnection(actorID, ref.ControlConnectionID)
 			if !ok || owner != ref || !s.connections.LeaseActive(owner, nowMillis) {
@@ -981,7 +1032,24 @@ func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConne
 			if !ownedBySelf {
 				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceNotInChannel, Message: "connection does not hold an active voice session"}
 			}
+			if expectedID != ([16]byte{}) && current.VoiceSessionID != expectedID {
+				return realtime.CommandOutput{}, &realtime.WSCommandError{Code: api.CodeVoiceSessionStale, Message: "voice session does not match active authority"}
+			}
+
+			targetState := realtime.VoiceSelfState{
+				SelfMuted:    current.SelfMuted,
+				SelfDeafened: current.SelfDeafened,
+			}
+			if req.SelfMuted != nil {
+				targetState.SelfMuted = *req.SelfMuted
+			}
+			if req.SelfDeafened != nil {
+				targetState.SelfDeafened = *req.SelfDeafened
+			}
+			targetState = targetState.Normalized()
+
 			reply := realtime.VoiceStateSetReply{
+				CommandID:    commandID,
 				SelfMuted:    targetState.SelfMuted,
 				SelfDeafened: targetState.SelfDeafened,
 			}
@@ -1006,8 +1074,6 @@ func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConne
 			if err := candidate.SetVoiceAuthority(actorID, &proposed); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			// StatePublication derives channel.member.updated automatically if and
-			// only if the public effective (Muted, Deafened) tuple changes.
 			if _, err := execution.Reserve(realtime.PublicationRequest{
 				Candidate: candidate,
 				CommitRuntime: func() (func(), error) {
@@ -1042,40 +1108,47 @@ func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConne
 	return reply, nil
 }
 
-func buildVoiceJoinReply(created bool, channelID int64, info protocol.SessionInfo) realtime.VoiceJoinReply {
-	action := "reused"
-	if created {
-		action = "created"
-	}
+func (s *Service) buildVoiceJoinReply(commandID int64, action string, channelID int64, info protocol.SessionInfo, selfState realtime.VoiceSelfState) realtime.VoiceJoinReply {
 	reply := realtime.VoiceJoinReply{
+		CommandID:      commandID,
 		Action:         action,
 		VoiceSessionID: hex.EncodeToString(info.ID[:]),
 		ChannelID:      strconv.FormatInt(channelID, 10),
+		Endpoint:       s.voiceEndpoint,
 		Encrypted:      info.Encrypted,
 		MaxPayload:     protocol.MaxPayload(info.Encrypted),
-		ExpiresAt:      info.ExpiresAt,
+		SelfMuted:      selfState.SelfMuted,
+		SelfDeafened:   selfState.SelfDeafened,
 	}
-	if !info.Encrypted {
-		reply.Warning = "plaintext_mode"
-	}
-	if created && info.Encrypted && len(info.MasterKey) > 0 {
+	if action == "created" && info.Encrypted && len(info.MasterKey) > 0 {
 		reply.Key = base64.StdEncoding.EncodeToString(info.MasterKey)
 	}
 	return reply
 }
 
-// voiceMemberEvent creates one channel-scoped membership upsert/delete. Left
-// events carry the before-visible recipient set so losing access cannot expose
-// a stale private-channel payload.
+func (s *Service) buildVoiceAttachReply(commandID int64, authority realtime.VoiceAuthority, encrypted bool) realtime.VoiceAttachReply {
+	return realtime.VoiceAttachReply{
+		CommandID:      commandID,
+		VoiceSessionID: hex.EncodeToString(authority.VoiceSessionID[:]),
+		ChannelID:      strconv.FormatInt(authority.ChannelID, 10),
+		Endpoint:       s.voiceEndpoint,
+		Encrypted:      encrypted,
+		MaxPayload:     protocol.MaxPayload(encrypted),
+		SelfMuted:      authority.SelfMuted,
+		SelfDeafened:   authority.SelfDeafened,
+	}
+}
+
+// voiceMemberEvent creates one flat channel-scoped membership join or leave
+// event. Left events carry the before-visible recipient set so losing access
+// cannot expose a stale private-channel payload.
 func voiceMemberEvent(authority realtime.VoiceAuthority, joined bool, version *realtime.StateVersion, nowMillis int64, visibility *realtime.VisibilityResolver) (realtime.StateEventTemplate, error) {
 	if !authority.Valid() || version == nil || visibility == nil {
 		return realtime.StateEventTemplate{}, realtime.ErrInvalidProjection
 	}
 	if joined {
 		membership := realtime.SnapshotVoiceMembershipFor(authority, version, nowMillis)
-		data, err := json.Marshal(struct {
-			Membership realtime.SnapshotVoiceMembership `json:"membership"`
-		}{Membership: membership})
+		data, err := json.Marshal(membership)
 		if err != nil {
 			return realtime.StateEventTemplate{}, err
 		}

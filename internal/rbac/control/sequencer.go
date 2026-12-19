@@ -12,53 +12,47 @@ import (
 )
 
 // mutationResult is the transaction-local outcome used to build a command's
-// HTTP result and state publication. No-op results deliberately roll back the
-// read-only transaction after MarkNoop, so they cannot create empty GEIDs.
+// HTTP result and state publication.
 type mutationResult struct {
 	value  any
 	change StateChange
 	noop   bool
 }
 
-// mutationCompletion pairs an RBAC operation's result with the command and
-// checkpoint headers that its HTTP adapter returns.
+// mutationCompletion pairs an RBAC operation's result with its command state.
 type mutationCompletion struct {
 	value any
 	state StateCommand
 }
 
-// bindingMutation preserves the existing binding handler's created/no-op
-// response distinction without making the sequencer interpret HTTP data.
+// bindingMutation preserves the binding handler's created/no-op distinction.
 type bindingMutation struct {
 	binding *db.UserRoleBinding
 	created bool
 }
 
-// transactionMutation performs exactly one rollbackable RBAC mutation through
-// a caller-owned transaction-bound Stores value.
+// transactionMutation performs one rollbackable RBAC mutation against
+// transaction-bound stores.
 type transactionMutation func(context.Context, *store.Stores) (mutationResult, error)
 
-// mutationResponse builds the successful API result stored for a durable HTTP
-// retry once the mutation's exact state checkpoint is reserved.
+// mutationResponse builds the successful API result stored for durable retry.
 type mutationResponse func(any) (int, any, store.IdempotencyHeaders)
 
 // runMutation executes one persistent RBAC mutation that cannot revoke channel
-// voice visibility (role metadata, permission configs, or additive bindings)
-// without stalling active voice relay workers.
+// voice visibility without stalling active voice relay workers.
 func (s *Service) runMutation(ctx context.Context, userIDs []int64, response mutationResponse, mutate transactionMutation) (mutationCompletion, error) {
 	return s.runMutationWithVoiceGate(ctx, userIDs, nil, response, mutate)
 }
 
 // runMutationWithVoiceGate executes one persistent RBAC mutation through the
 // process-wide sequencer while locking only the voice relay gates of users
-// whose channel visibility may be revoked (DeleteBinding target or demoted
-// previous owner in TransferOwner).
+// whose channel visibility may be revoked.
 func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGateUserIDs []int64, response mutationResponse, mutate transactionMutation) (mutationCompletion, error) {
 	if s == nil || s.stores == nil || s.principals == nil || s.state == nil || s.sequencer == nil || mutate == nil {
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
 	command, durableCommand := realtime.HTTPMutationCommandFromContext(ctx)
-	if durableCommand && (s.durable == nil || s.cursors == nil || response == nil || command.Identity.PrincipalID <= 0) {
+	if durableCommand && (s.durable == nil || response == nil || command.Identity.PrincipalID <= 0) {
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
 	userIDs = uniqueUserIDs(userIDs)
@@ -86,11 +80,7 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 		},
 		Execute: func(commandCtx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			if durableCommand {
-				version, err := s.currentState()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey)
 				if err != nil {
 					if errors.Is(err, realtime.ErrIdempotencyMismatch) {
 						if markErr := execution.MarkNoop(); markErr != nil {
@@ -125,27 +115,17 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 			}
 			if result.noop {
 				if durableCommand {
-					version, err := s.currentState()
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					state := StateCommand{CommandID: commandID, Checkpoint: version.Checkpoint()}
-					state.Cursor, err = s.cursors.IssueStateCursor(command.Identity.PrincipalID, version)
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
+					state := StateCommand{CommandID: commandID}
 					status, data, headers := response(result.value)
 					body, err := durableBody(status, data)
 					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
 					if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-						CommandID:   commandID,
-						Status:      status,
-						Body:        body,
-						Headers:     headers,
-						Checkpoint:  state.Checkpoint,
-						StateCursor: state.Cursor,
+						CommandID: commandID,
+						Status:    status,
+						Body:      body,
+						Headers:   headers,
 					}); err != nil {
 						return realtime.CommandOutput{}, err
 					}
@@ -187,10 +167,6 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 				events = orderedEvents
 				voiceCommit = commit
 			}
-			// Visibility depends only on role bindings and owner transfer, never
-			// on role metadata (display_name/rank) or permission config matrices.
-			// Binding and transfer commands already identify the exact affected
-			// user IDs in result.change.UserIDs.
 			var visibilityUserIDs []int64
 			if result.change.EventType == "rbac.binding.updated" || result.change.EventType == "owner.transferred" {
 				visibilityUserIDs = result.change.UserIDs
@@ -205,30 +181,16 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 			}
 			state := StateCommand{CommandID: commandID}
 			if durableCommand {
-				reserved, err := execution.ReservedResult()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				if reserved.Version == nil {
-					return realtime.CommandOutput{}, ErrRealtimeUnavailable
-				}
-				state.Checkpoint = reserved.Checkpoint
-				state.Cursor, err = s.cursors.IssueStateCursor(command.Identity.PrincipalID, reserved.Version)
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
 				status, data, headers := response(result.value)
 				body, err := durableBody(status, data)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
 				if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-					CommandID:   commandID,
-					Status:      status,
-					Body:        body,
-					Headers:     headers,
-					Checkpoint:  state.Checkpoint,
-					StateCursor: state.Cursor,
+					CommandID: commandID,
+					Status:    status,
+					Body:      body,
+					Headers:   headers,
 				}); err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -247,15 +209,11 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 	if !ok {
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
-	if result.state.Checkpoint.StreamEpoch != "" || completion.Publication.Version == nil {
-		return result, nil
-	}
-	result.state.Checkpoint = completion.Publication.Checkpoint
 	return result, nil
 }
 
 // durableBody preserves 204's empty wire body while encoding all other success
-// responses in the server-wide API envelope.
+// responses in the Protocol v2 disjoint success envelope.
 func durableBody(status int, data any) ([]byte, error) {
 	if status == http.StatusNoContent {
 		return nil, nil
@@ -295,8 +253,7 @@ func uniqueUserIDs(userIDs []int64) []int64 {
 	return result
 }
 
-// realtimeScope converts one nullable config scope into the StateStore scope
-// type after request validation has established its shape.
+// realtimeScope converts one nullable config scope into the StateStore scope.
 func realtimeScope(scope store.ConfigScope) realtime.Scope {
 	if scope.Type == "server" {
 		return realtime.Scope{Type: "server"}

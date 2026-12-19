@@ -2,12 +2,11 @@ package auth_test
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo-jwt/v5"
 	"github.com/labstack/echo/v5"
 
 	"zephyr.vox/server/ce/internal/api"
@@ -21,14 +20,49 @@ func newMeSelfEcho(t *testing.T, e *env, svc *auth.UserService) *echo.Echo {
 	app := echo.New()
 	app.Validator = validation.New()
 	app.HTTPErrorHandler = newErrorHandler()
-	app.Use(echojwt.WithConfig(echojwt.Config{
-		SigningKey:    e.secret,
-		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
-	}))
-	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
-	app.PATCH("/api/v1/me", auth.MeProfileHandler(svc))
-	app.POST("/api/v1/me/password", auth.MePasswordHandler(e.svc))
+	app.Use(newJWTMiddleware(e.secret, e.serverID))
+	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals, e.serverID)))
+	app.GET("/api/v2/me", auth.MeHandler(e.stores.Users))
+	app.PATCH("/api/v2/me", auth.MeProfileHandler(svc))
+	app.POST("/api/v2/me/password", auth.MePasswordHandler(e.svc))
+	app.GET("/api/v2/servers", auth.ServersHandler(e.serverID, "ZephyrVox", svc))
 	return app
+}
+
+func TestMeGetAndServersHandlers(t *testing.T) {
+	e := newEnv(t)
+	svc := newUserService(t, e)
+	app := newMeSelfEcho(t, e, svc)
+	u := e.createUser(t, "alice", "secret123", "member")
+	avatar := strconv.FormatInt(u.ID, 10) + "-0123456789abcdef.jpg"
+	avatarHash := strings.Repeat("b", 64)
+	if _, err := e.stores.Users.SetAvatar(context.Background(), u.ID, &avatar, &avatarHash); err != nil {
+		t.Fatal(err)
+	}
+	token := loginToken(t, e, "alice", "secret123")
+
+	rec := requestMethodWithToken(t, app, http.MethodGet, "/api/v2/me", token, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/me status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	data := decodeEnvelopeData(t, rec)
+	if data["id"] != strconv.FormatInt(u.ID, 10) || data["auth_source"] != "local" || data["username"] != "alice" || data["avatar"] != avatar || data["avatar_hash"] != avatarHash {
+		t.Fatalf("GET /api/v2/me data = %+v", data)
+	}
+
+	srvRec := requestMethodWithToken(t, app, http.MethodGet, "/api/v2/servers", token, "")
+	if srvRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/servers status = %d, body = %s", srvRec.Code, srvRec.Body.String())
+	}
+	srvData := decodeEnvelopeData(t, srvRec)
+	items, ok := srvData["items"].([]any)
+	if !ok || len(items) != 1 || srvData["next_cursor"] != nil || srvData["total"] != float64(1) {
+		t.Fatalf("GET /api/v2/servers data = %+v", srvData)
+	}
+	first, _ := items[0].(map[string]any)
+	if first["id"] != e.serverID {
+		t.Fatalf("server summary = %+v, want id=%q", first, e.serverID)
+	}
 }
 
 func TestMeProfileHandler(t *testing.T) {
@@ -38,28 +72,33 @@ func TestMeProfileHandler(t *testing.T) {
 	e.createUser(t, "alice", "secret123", "member")
 	token := loginToken(t, e, "alice", "secret123")
 
-	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v1/me", token,
+	rec := requestMethodWithToken(t, app, http.MethodPatch, "/api/v2/me", token,
 		`{"nickname":"Ali"}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	data := decodeEnvelopeData(t, rec)
-	if data["nickname"] != "Ali" || data["avatar"] != nil {
-		t.Fatalf("data = %v, want updated nickname with null avatar", data)
+	avatarHash, hasAvatarHash := data["avatar_hash"]
+	if data["nickname"] != "Ali" || data["avatar"] != nil || !hasAvatarHash || avatarHash != nil {
+		t.Fatalf("data = %v, want updated nickname with null avatar and avatar_hash", data)
 	}
 }
 
-func TestMePasswordHandlerWrongOldPassword(t *testing.T) {
+func TestMePasswordHandlerWrongCurrentPassword(t *testing.T) {
 	e := newEnv(t)
 	svc := newUserService(t, e)
 	app := newMeSelfEcho(t, e, svc)
 	e.createUser(t, "alice", "secret123", "member")
 	token := loginToken(t, e, "alice", "secret123")
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
-		`{"old_password":"wrong123","new_password":"newsecret123"}`)
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v2/me/password", token,
+		`{"current_password":"wrong123","new_password":"newsecret123"}`)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	errEnv := decodeErrorEnvelope(t, rec)
+	if errEnv["code"] != api.CodeInvalidPassword || errEnv["retryable"] != false {
+		t.Fatalf("error envelope = %+v, want %s", errEnv, api.CodeInvalidPassword)
 	}
 }
 
@@ -74,11 +113,12 @@ func TestMePasswordHandlerSuccessRevokesTokens(t *testing.T) {
 	}
 	token := login.AccessToken
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
-		`{"old_password":"secret123","new_password":"newsecret123"}`)
-	if rec.Code != http.StatusNoContent {
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v2/me/password", token,
+		`{"current_password":"secret123","new_password":"newsecret123"}`)
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
+	assertNoV1Headers(t, rec)
 
 	if rec := getWithToken(t, newProtectedEcho(e), token); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("old access status = %d, want 401", rec.Code)
@@ -109,18 +149,13 @@ func TestMePasswordHandlerDeletedUser(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v1/me/password", token,
-		`{"old_password":"secret123","new_password":"newsecret123"}`)
+	rec := requestMethodWithToken(t, app, http.MethodPost, "/api/v2/me/password", token,
+		`{"current_password":"secret123","new_password":"newsecret123"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401, body = %s", rec.Code, rec.Body.String())
 	}
-	var resp struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if resp.Code != api.CodeUnauthorized {
-		t.Fatalf("code = %s, want %s", resp.Code, api.CodeUnauthorized)
+	errEnv := decodeErrorEnvelope(t, rec)
+	if errEnv["code"] != api.CodeUnauthorized {
+		t.Fatalf("code = %v, want %s", errEnv["code"], api.CodeUnauthorized)
 	}
 }

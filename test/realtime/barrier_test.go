@@ -2,6 +2,7 @@ package realtime_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"runtime"
 	"strings"
@@ -78,10 +79,6 @@ func TestPersistentCommitPublicationBarrierAndGeidOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursorSigner, err := realtime.NewCursorSignerWithKey(testEpoch, []byte(strings.Repeat("c", 32)))
-	if err != nil {
-		t.Fatal(err)
-	}
 	requestSigner, err := realtime.NewRequestIdentitySigner([]byte(strings.Repeat("s", 32)))
 	if err != nil {
 		t.Fatal(err)
@@ -114,14 +111,13 @@ func TestPersistentCommitPublicationBarrierAndGeidOrder(t *testing.T) {
 			stores,
 			state,
 			durable,
-			cursorSigner,
-			user.ID,
 			"A",
 			"persistent-command-a",
 			realtime.HTTPCommandIdentity{
 				PrincipalID:   user.ID,
 				Method:        "POST",
-				RouteTemplate: "/api/v0/groups",
+				RouteTemplate: "/api/v2/servers/:server_id/groups",
+				PathIDs:       []realtime.CanonicalField{{Name: "server_id", Value: testServerID}},
 				CanonicalDTO:  []byte(`{"name":"A"}`),
 			},
 			persistentCommandOptions{beforeCommit: aCommit, afterCommit: aPublish, committed: aCommitted},
@@ -156,14 +152,13 @@ func TestPersistentCommitPublicationBarrierAndGeidOrder(t *testing.T) {
 			stores,
 			state,
 			durable,
-			cursorSigner,
-			user.ID,
 			"B",
 			"persistent-command-b",
 			realtime.HTTPCommandIdentity{
 				PrincipalID:   user.ID,
 				Method:        "POST",
-				RouteTemplate: "/api/v0/groups",
+				RouteTemplate: "/api/v2/servers/:server_id/groups",
+				PathIDs:       []realtime.CanonicalField{{Name: "server_id", Value: testServerID}},
 				CanonicalDTO:  []byte(`{"name":"B"}`),
 			},
 			persistentCommandOptions{start: bStart},
@@ -244,11 +239,11 @@ func TestPersistentCommitPublicationBarrierAndGeidOrder(t *testing.T) {
 		key      string
 		result   realtime.CommandCompletion
 	}{
-		{identity: realtime.HTTPCommandIdentity{PrincipalID: user.ID, Method: "POST", RouteTemplate: "/api/v0/groups", CanonicalDTO: []byte(`{"name":"A"}`)}, key: "persistent-command-a", result: a.completion},
-		{identity: realtime.HTTPCommandIdentity{PrincipalID: user.ID, Method: "POST", RouteTemplate: "/api/v0/groups", CanonicalDTO: []byte(`{"name":"B"}`)}, key: "persistent-command-b", result: b.completion},
+		{identity: realtime.HTTPCommandIdentity{PrincipalID: user.ID, Method: "POST", RouteTemplate: "/api/v2/servers/:server_id/groups", PathIDs: []realtime.CanonicalField{{Name: "server_id", Value: testServerID}}, CanonicalDTO: []byte(`{"name":"A"}`)}, key: "persistent-command-a", result: a.completion},
+		{identity: realtime.HTTPCommandIdentity{PrincipalID: user.ID, Method: "POST", RouteTemplate: "/api/v2/servers/:server_id/groups", PathIDs: []realtime.CanonicalField{{Name: "server_id", Value: testServerID}}, CanonicalDTO: []byte(`{"name":"B"}`)}, key: "persistent-command-b", result: b.completion},
 	} {
-		replay, found, lookupErr := durable.Lookup(ctx, item.identity, item.key, testEpoch)
-		if lookupErr != nil || !found || replay.CommandID != item.result.CommandID || replay.Checkpoint != item.result.Publication.Checkpoint || replay.StateCursor == "" {
+		replay, found, lookupErr := durable.Lookup(ctx, item.identity, item.key)
+		if lookupErr != nil || !found || replay.CommandID != item.result.CommandID || replay.Status != 201 || replay.Headers.ETag == "" {
 			t.Fatalf("durable replay key=%s found=%t err=%v replay=%+v result=%+v", item.key, found, lookupErr, replay, item.result)
 		}
 	}
@@ -378,7 +373,7 @@ type persistentCommandOptions struct {
 	committed    chan<- int64
 }
 
-func persistentGroupCommand(stores *store.Stores, state *realtime.StateStore, durable *realtime.DurableIdempotency, cursorSigner *realtime.CursorSigner, userID int64, name, key string, identity realtime.HTTPCommandIdentity, options persistentCommandOptions) realtime.PostCommitCommand {
+func persistentGroupCommand(stores *store.Stores, state *realtime.StateStore, durable *realtime.DurableIdempotency, name, key string, identity realtime.HTTPCommandIdentity, options persistentCommandOptions) realtime.PostCommitCommand {
 	return realtime.PostCommitCommand{
 		QueueBytes: 1,
 		Execute: func(ctx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
@@ -407,32 +402,41 @@ func persistentGroupCommand(stores *store.Stores, state *realtime.StateStore, du
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			reserved, err := execution.Reserve(realtime.PublicationRequest{
-				Candidate: candidate,
-				Events: []realtime.StateEventTemplate{{
-					EventType: "group.created",
-					Scope:     realtime.Scope{Type: "server"},
-					Data:      []byte(fmt.Sprintf(`{"group_id":"%d"}`, group.ID)),
-				}},
-			})
-			if err != nil {
-				return realtime.CommandOutput{}, err
-			}
-			cursor, err := cursorSigner.Issue(userID, reserved.Checkpoint, reserved.Version.VisibilityEpoch(userID))
-			if err != nil {
-				return realtime.CommandOutput{}, err
-			}
 			etag, err := realtime.NumericEntityETag("group", group.ID, 1)
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
+			groupDTO := realtime.SnapshotGroup{
+				ID:         fmt.Sprint(group.ID),
+				Name:       name,
+				Position:   1,
+				Visibility: "public",
+				Version:    1,
+				ETag:       etag,
+			}
+			flatGroup, err := json.Marshal(groupDTO)
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if _, err := execution.Reserve(realtime.PublicationRequest{
+				Candidate: candidate,
+				Events: []realtime.StateEventTemplate{{
+					EventType: "group.created",
+					Scope:     realtime.Scope{Type: "group", ID: group.ID},
+					Data:      flatGroup,
+				}},
+			}); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			body, err := realtime.CanonicalSuccessBody(groupDTO)
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
 			if err := durable.Save(ctx, txStores, identity, key, realtime.CanonicalCommandResult{
-				CommandID:   commandID,
-				Status:      201,
-				Body:        []byte(fmt.Sprintf(`{"group":{"id":"%d","name":"%s"}}`, group.ID, name)),
-				Headers:     store.IdempotencyHeaders{ETag: etag, Location: "/api/v0/groups/" + fmt.Sprint(group.ID)},
-				Checkpoint:  reserved.Checkpoint,
-				StateCursor: cursor,
+				CommandID: commandID,
+				Status:    201,
+				Body:      body,
+				Headers:   store.IdempotencyHeaders{ETag: etag, Location: "/api/v2/servers/" + testServerID + "/groups/" + fmt.Sprint(group.ID)},
 			}); err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -530,7 +534,7 @@ func waitForQueueDepth(t *testing.T, sequencer *realtime.PostCommitSequencer, wa
 // Acquire barriers (such as voiceRelayGates), preventing self-deadlock.
 func TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate(t *testing.T) {
 	state := newLifecycleTestState(t)
-	signer, err := realtime.NewCursorSigner(state.Current().Checkpoint().StreamEpoch)
+	signer, err := realtime.NewCursorSigner(testServerID, state.Current().Checkpoint().StreamEpoch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,12 +581,12 @@ func TestSlowVoiceOwnerDisconnectDoesNotDeadlockRelayGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	slow := newSyncConnectionRecorder(1, 1)
-	if _, err := strategy.OnHello(slow, 1, snapshot.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(slow, 1, "sub-slow-0000001", testServerID, snapshot.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
 	var resynced atomic.Bool
-	slow.SetResyncHook(func(uint64, string, int) {
-		coordinator.BeginDisconnect(ref, 4008, "slow_consumer")
+	slow.SetResyncHook(func(uint64, string, int, string) {
+		coordinator.BeginDisconnect(ref, 4003, "slow_consumer")
 		resynced.Store(true)
 	})
 	slow.SetReject(true)

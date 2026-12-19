@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +17,7 @@ import (
 
 	"zephyr.vox/server/ce/internal/config"
 	"zephyr.vox/server/ce/internal/protocol"
+	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/server"
 )
 
@@ -29,45 +28,43 @@ type liveRun struct {
 	app            *server.App
 	cfg            *config.App
 	baseURL        string
+	serverID       string
 	client         *http.Client
 	activationCode string
 	stop           func() error
 }
 
+func (r *liveRun) serverPath(suffix string) string {
+	return "/api/v2/servers/" + r.serverID + suffix
+}
+
 type liveUser struct {
-	id    int64
-	token string
+	id           int64
+	token        string
+	refreshToken string
 }
 
 type liveVoiceSession struct {
 	id        [16]byte
 	idHex     string
 	encrypted bool
+	endpoint  realtime.VoiceEndpoint
 }
 
 type liveEnvelope[T any] struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Data    T      `json:"data"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Data      T      `json:"data"`
 }
 
+// liveWSFrame decodes the Protocol v2 5-key WebSocket envelope.
 type liveWSFrame struct {
-	Type      string          `json:"type"`
-	RequestID string          `json:"request_id"`
-	Data      json.RawMessage `json:"data"`
-}
-
-func (f liveWSFrame) stateEventType() string {
-	if f.Type != "state.event" {
-		return ""
-	}
-	var ev struct {
-		EventType string `json:"event_type"`
-	}
-	if err := json.Unmarshal(f.Data, &ev); err != nil {
-		return ""
-	}
-	return ev.EventType
+	Op   string                `json:"op"`
+	ID   string                `json:"id,omitempty"`
+	Name string                `json:"name"`
+	Meta *realtime.WSFrameMeta `json:"meta,omitempty"`
+	Body json.RawMessage       `json:"body,omitempty"`
 }
 
 // startLiveRun starts the assembled application with real TCP and UDP
@@ -76,51 +73,7 @@ func (f liveWSFrame) stateEventType() string {
 // path; encrypted negotiation remains covered by channel/protocol tests.
 func startLiveRun(t *testing.T) *liveRun {
 	t.Helper()
-	dir := t.TempDir()
-	cfg := testConfig(dir, freePort(t))
-	cfg.Server.VoicePort = freeUDPPort(t)
-	app, err := server.New(cfg, testLogger(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	activationCode, ok, err := app.EnsureActivationCode(context.Background())
-	if err != nil || !ok {
-		app.Close()
-		t.Fatalf("EnsureActivationCode = (_, %v, %v)", ok, err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- app.Run(ctx) }()
-	run := &liveRun{
-		app:            app,
-		cfg:            cfg,
-		baseURL:        "http://" + net.JoinHostPort(cfg.Server.Host, fmt.Sprint(cfg.Server.HTTPPort)),
-		client:         &http.Client{Timeout: 3 * time.Second},
-		activationCode: activationCode,
-	}
-	var stopOnce sync.Once
-	var stopErr error
-	run.stop = func() error {
-		stopOnce.Do(func() {
-			cancel()
-			select {
-			case runErr := <-done:
-				stopErr = runErr
-			case <-time.After(15 * time.Second):
-				stopErr = errors.New("server Run did not stop within 15 seconds")
-			}
-			stopErr = errors.Join(stopErr, app.Close())
-		})
-		return stopErr
-	}
-	t.Cleanup(func() {
-		if err := run.stop(); err != nil {
-			t.Errorf("live server cleanup: %v", err)
-		}
-	})
-	waitReady(t, run.client, run.baseURL)
-	return run
+	return startLiveRunInDir(t, t.TempDir(), true)
 }
 
 // freeUDPPort reserves and releases one local UDP port for a real server
@@ -141,7 +94,7 @@ func freeUDPPort(t *testing.T) int {
 
 // liveRequest sends one HTTP request to the real application listener and
 // returns the complete response body for envelope or empty-body assertions.
-func liveRequest(t *testing.T, run *liveRun, method, path, token, idempotencyKey, controlID, body string, extra http.Header) (int, http.Header, []byte) {
+func liveRequest(t *testing.T, run *liveRun, method, path, token, idempotencyKey, body string, extra http.Header) (int, http.Header, []byte) {
 	t.Helper()
 	var reader io.Reader
 	if body != "" {
@@ -159,9 +112,6 @@ func liveRequest(t *testing.T, run *liveRun, method, path, token, idempotencyKey
 	}
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
-	}
-	if controlID != "" {
-		req.Header.Set("X-Zephyr-Control-Connection", controlID)
 	}
 	for key, values := range extra {
 		for index, value := range values {
@@ -199,27 +149,35 @@ func liveData[T any](t *testing.T, body []byte) T {
 }
 
 // bootstrapLiveUsers activates the first owner and registers a normal member
-// through the public HTTP API, then returns both live access-token identities.
+// via 1-RTT Protocol v2 endpoints, returning both live identities.
 func bootstrapLiveUsers(t *testing.T, run *liveRun) (liveUser, liveUser) {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/admin/activate/local", "", "live-activate-0001", "", `{"code":"`+run.activationCode+`","username":"boss","password":"secret123"}`, nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v2/admin/activate/local", "", "live-activate-0001", `{"code":"`+run.activationCode+`","username":"boss","password":"secret123","device_id":"live-owner-device"}`, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("activate status = %d, body = %s", status, body)
 	}
-	status, _, body = liveRequest(t, run, http.MethodPost, "/api/v1/auth/local/register", "", "live-register-0001", "", `{"username":"member","password":"secret123"}`, nil)
+	ownerData := liveData[liveLoginData](t, body)
+	if ownerData.AccessToken == "" || ownerData.User.ID <= 0 {
+		t.Fatalf("activate owner data = %+v", ownerData)
+	}
+
+	status, _, body = liveRequest(t, run, http.MethodPost, "/api/v2/auth/local/register", "", "live-register-0001", `{"username":"member","password":"secret123","device_id":"live-member-device"}`, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("register status = %d, body = %s", status, body)
 	}
-	owner := liveLogin(t, run, "boss", "secret123", "live-owner-device")
-	member := liveLogin(t, run, "member", "secret123", "live-member-device")
-	return owner, member
+	memberData := liveData[liveLoginData](t, body)
+	if memberData.AccessToken == "" || memberData.User.ID <= 0 {
+		t.Fatalf("register member data = %+v", memberData)
+	}
+	return liveUser{id: ownerData.User.ID, token: ownerData.AccessToken, refreshToken: ownerData.RefreshToken},
+		liveUser{id: memberData.User.ID, token: memberData.AccessToken, refreshToken: memberData.RefreshToken}
 }
 
 // liveLogin signs in one user through the real listener and returns its
-// snowflake identity plus bearer token.
+// snowflake identity plus bearer and refresh tokens.
 func liveLogin(t *testing.T, run *liveRun, username, password, deviceID string) liveUser {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/auth/local/login", "", "", "", fmt.Sprintf(`{"username":%q,"password":%q,"device_id":%q}`, username, password, deviceID), nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v2/auth/local/login", "", "", fmt.Sprintf(`{"username":%q,"password":%q,"device_id":%q}`, username, password, deviceID), nil)
 	if status != http.StatusOK {
 		t.Fatalf("login %s status = %d, body = %s", username, status, body)
 	}
@@ -227,12 +185,13 @@ func liveLogin(t *testing.T, run *liveRun, username, password, deviceID string) 
 	if data.AccessToken == "" || data.User.ID <= 0 {
 		t.Fatalf("login %s data = %+v", username, data)
 	}
-	return liveUser{id: data.User.ID, token: data.AccessToken}
+	return liveUser{id: data.User.ID, token: data.AccessToken, refreshToken: data.RefreshToken}
 }
 
 type liveLoginData struct {
-	AccessToken string `json:"access_token"`
-	User        struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	User         struct {
 		ID int64 `json:"id,string"`
 	} `json:"user"`
 }
@@ -241,7 +200,7 @@ type liveLoginData struct {
 // sequenced HTTP mutation path used by production clients.
 func createLiveVoiceChannel(t *testing.T, run *liveRun, owner liveUser) string {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodPost, "/api/v1/channels", owner.token, "live-channel-0001", "", `{"name":"live-voice","mode":"voice","temporary":false,"visibility":"public","capacity":2,"position":1,"pinned":false}`, nil)
+	status, _, body := liveRequest(t, run, http.MethodPost, run.serverPath("/channels"), owner.token, fmt.Sprintf("live-channel-%016d", testCommandKeyCounter.Add(1)), `{"name":"live-voice","mode":"voice","temporary":false,"visibility":"public","capacity":2,"position":1,"pinned":false}`, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("create channel status = %d, body = %s", status, body)
 	}
@@ -255,10 +214,10 @@ func createLiveVoiceChannel(t *testing.T, run *liveRun, owner liveUser) string {
 }
 
 // snapshotCursor captures a replacement snapshot cursor before the next
-// mutation. The subsequent WebSocket hello must replay every event after it.
+// mutation. The subsequent WebSocket sync.subscribe must replay every event after it.
 func snapshotCursor(t *testing.T, run *liveRun, user liveUser) string {
 	t.Helper()
-	status, _, body := liveRequest(t, run, http.MethodGet, "/api/v1/state/snapshot", user.token, "", "", "", nil)
+	status, _, body := liveRequest(t, run, http.MethodGet, run.serverPath("/snapshot"), user.token, "", "", nil)
 	if status != http.StatusOK {
 		t.Fatalf("snapshot status = %d, body = %s", status, body)
 	}
@@ -271,8 +230,8 @@ func snapshotCursor(t *testing.T, run *liveRun, user liveUser) string {
 	return data.Cursor
 }
 
-// openLiveWS upgrades one real control connection and returns the server-
-// assigned control ID.
+// openLiveWS upgrades one real Protocol v2 control connection and returns the
+// server-assigned control ID.
 func openLiveWS(t *testing.T, run *liveRun, user liveUser) (*websocket.Conn, string) {
 	return openLiveWSWithReplaces(t, run, user, "")
 }
@@ -281,7 +240,7 @@ func openLiveWS(t *testing.T, run *liveRun, user liveUser) (*websocket.Conn, str
 // a previous control_connection_id being replaced on the same login session.
 func openLiveWSWithReplaces(t *testing.T, run *liveRun, user liveUser, replaces string) (*websocket.Conn, string) {
 	t.Helper()
-	wsURL := "ws" + strings.TrimPrefix(run.baseURL, "http") + "/api/v1/ws"
+	wsURL := "ws" + strings.TrimPrefix(run.baseURL, "http") + "/api/v2/ws"
 	if replaces != "" {
 		wsURL += "?replaces=" + replaces
 	}
@@ -297,14 +256,14 @@ func openLiveWSWithReplaces(t *testing.T, run *liveRun, user liveUser, replaces 
 		conn.Close()
 		t.Fatal(err)
 	}
-	if frame.Type != "connection.ready" {
+	if frame.Op != "event" || frame.Name != "connection.ready" {
 		conn.Close()
-		t.Fatalf("first WS frame = %+v", frame)
+		t.Fatalf("first WS frame = %+v, want event connection.ready", frame)
 	}
 	var ready struct {
 		ControlConnectionID string `json:"control_connection_id"`
 	}
-	if err := json.Unmarshal(frame.Data, &ready); err != nil {
+	if err := json.Unmarshal(frame.Body, &ready); err != nil {
 		conn.Close()
 		t.Fatal(err)
 	}
@@ -336,85 +295,67 @@ func readLiveWSFrame(conn *websocket.Conn, timeout time.Duration) (liveWSFrame, 
 	return frame, nil
 }
 
-// syncLiveWS performs the v1 hello/replay/complete handshake with sync_id=1
-// and returns all event types observed in replay frames during that handoff.
-func syncLiveWS(t *testing.T, conn *websocket.Conn, cursor string) []string {
+// syncLiveWS performs the Protocol v2 sync.subscribe handshake and returns all
+// event names observed in sync.replay frames during that handoff.
+func syncLiveWS(t *testing.T, run *liveRun, conn *websocket.Conn, cursor string) []string {
 	t.Helper()
-	return syncLiveWSWithID(t, conn, 1, cursor, "")
+	return syncLiveWSWithOpts(t, run, conn, fmt.Sprintf("live-sync-sub-%08d", testCommandKeyCounter.Add(1)), cursor, "")
 }
 
-// syncLiveWSWithID performs a Protocol v1 sync.hello handshake with an explicit
-// sync_id and optional initial_presence.
-func syncLiveWSWithID(t *testing.T, conn *websocket.Conn, syncID int, cursor, initialPresence string) []string {
+// syncLiveWSWithOpts performs a Protocol v2 sync.subscribe handshake with an
+// explicit command id and optional initial_presence.
+func syncLiveWSWithOpts(t *testing.T, run *liveRun, conn *websocket.Conn, cmdID, cursor, initialPresence string) []string {
 	t.Helper()
-	data := map[string]any{
-		"sync_id": syncID,
-		"cursor":  cursor,
+	body := map[string]any{
+		"cursor": cursor,
 	}
 	if initialPresence != "" {
-		data["initial_presence"] = map[string]any{"status": initialPresence}
+		body["initial_presence"] = map[string]any{"status": initialPresence}
 	}
 	if err := conn.WriteJSON(map[string]any{
-		"type": "sync.hello",
-		"data": data,
+		"op":   "cmd",
+		"id":   cmdID,
+		"name": "sync.subscribe",
+		"meta": map[string]any{"server_id": run.serverID},
+		"body": body,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	eventTypes := make([]string, 0)
+	eventNames := make([]string, 0)
 	for {
 		frame, err := readLiveWSFrame(conn, 3*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		switch frame.Type {
-		case "sync.replay":
+		if frame.Op == "event" && frame.Name == "sync.replay" {
 			var replay struct {
-				SyncID int `json:"sync_id"`
-				Events []struct {
-					EventType string `json:"event_type"`
-				} `json:"events"`
+				Events []realtime.ReplayEventItem `json:"events"`
 			}
-			if err := json.Unmarshal(frame.Data, &replay); err != nil {
+			if err := json.Unmarshal(frame.Body, &replay); err != nil {
 				t.Fatal(err)
 			}
-			if replay.SyncID != syncID {
-				continue
+			for _, ev := range replay.Events {
+				eventNames = append(eventNames, ev.Name)
 			}
-			for _, event := range replay.Events {
-				eventTypes = append(eventTypes, event.EventType)
+			continue
+		}
+		if frame.Op == "ok" && frame.ID == cmdID && frame.Name == "sync.subscribe" {
+			if frame.Meta == nil || frame.Meta.Cursor == "" || frame.Meta.StreamEpoch == "" || frame.Meta.ServerID != run.serverID {
+				t.Fatalf("sync.subscribe ok missing meta fields: %+v", frame.Meta)
 			}
-		case "sync.complete":
-			var complete struct {
-				SyncID int    `json:"sync_id"`
-				Cursor string `json:"cursor"`
-			}
-			if err := json.Unmarshal(frame.Data, &complete); err != nil {
-				t.Fatal(err)
-			}
-			if complete.SyncID != syncID {
-				continue
-			}
-			if complete.Cursor == "" {
-				t.Fatal("sync.complete has empty cursor")
-			}
-			return eventTypes
-		case "state.event":
-			// During live in-place resync, ignore any already-queued live frames
-			// flushed before the new sync_id handoff batch.
-			if syncID > 1 {
-				continue
-			}
-			t.Fatalf("unexpected state.event during initial handshake = %+v", frame)
-		case "sync.required":
-			t.Fatalf("unexpected sync replacement request: %s", frame.Data)
-		default:
-			t.Fatalf("unexpected handshake frame = %+v", frame)
+			return eventNames
+		}
+		if frame.Op == "err" && frame.ID == cmdID {
+			t.Fatalf("unexpected sync.subscribe error: %s", frame.Body)
+		}
+		if frame.Op == "event" && frame.Name == "sync.required" {
+			t.Fatalf("unexpected sync.required during subscribe: %s", frame.Body)
 		}
 	}
 }
 
 // waitLiveEvent waits through unrelated ordered state events until one exact
-// event type is observed on a live control connection.
+// event name is observed on a live control connection.
 func waitLiveEvent(t *testing.T, conn *websocket.Conn, want string) liveWSFrame {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
@@ -423,21 +364,19 @@ func waitLiveEvent(t *testing.T, conn *websocket.Conn, want string) liveWSFrame 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == "state.event" && frame.stateEventType() == want {
+		if frame.Op == "event" && frame.Name == want {
 			return frame
 		}
-		if frame.Type == "sync.replay" {
+		if frame.Op == "event" && frame.Name == "sync.replay" {
 			var replay struct {
-				Events []struct {
-					EventType string `json:"event_type"`
-				} `json:"events"`
+				Events []realtime.ReplayEventItem `json:"events"`
 			}
-			if err := json.Unmarshal(frame.Data, &replay); err != nil {
+			if err := json.Unmarshal(frame.Body, &replay); err != nil {
 				t.Fatal(err)
 			}
 			for _, event := range replay.Events {
-				if event.EventType == want {
-					return frame
+				if event.Name == want {
+					return liveWSFrame{Op: "event", Name: event.Name, Meta: &event.Meta, Body: event.Body}
 				}
 			}
 		}
@@ -446,14 +385,16 @@ func waitLiveEvent(t *testing.T, conn *websocket.Conn, want string) liveWSFrame 
 	return liveWSFrame{}
 }
 
-// joinLiveVoice performs a Protocol v1 WS voice.join command on the live
+// joinLiveVoice performs a Protocol v2 WS voice.join command on the live
 // control connection and returns the negotiated UDP session tuple.
-func joinLiveVoice(t *testing.T, conn *websocket.Conn, channelID, requestID string) liveVoiceSession {
+func joinLiveVoice(t *testing.T, run *liveRun, conn *websocket.Conn, channelID, cmdID string) liveVoiceSession {
 	t.Helper()
 	if err := conn.WriteJSON(map[string]any{
-		"type":       "voice.join",
-		"request_id": requestID,
-		"data": map[string]any{
+		"op":   "cmd",
+		"id":   cmdID,
+		"name": "voice.join",
+		"meta": map[string]any{"server_id": run.serverID},
+		"body": map[string]any{
 			"channel_id": channelID,
 			"force_new":  false,
 		},
@@ -466,24 +407,24 @@ func joinLiveVoice(t *testing.T, conn *websocket.Conn, channelID, requestID stri
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == "command.error" && frame.RequestID == requestID {
-			t.Fatalf("voice.join %s failed: %s", requestID, frame.Data)
+		if frame.Op == "err" && frame.ID == cmdID {
+			t.Fatalf("voice.join %s failed: %s", cmdID, frame.Body)
 		}
-		if frame.Type != "command.ok" || frame.RequestID != requestID {
+		if frame.Op != "ok" || frame.ID != cmdID {
 			continue
 		}
 		var ack struct {
-			CommandType    string `json:"command_type"`
-			Action         string `json:"action"`
-			VoiceSessionID string `json:"voice_session_id"`
-			Encrypted      bool   `json:"encrypted"`
-			MaxPayload     int    `json:"max_payload"`
+			Action         string                 `json:"action"`
+			VoiceSessionID string                 `json:"voice_session_id"`
+			Endpoint       realtime.VoiceEndpoint `json:"endpoint"`
+			Encrypted      bool                   `json:"encrypted"`
+			MaxPayload     int                    `json:"max_payload"`
 		}
-		if err := json.Unmarshal(frame.Data, &ack); err != nil {
+		if err := json.Unmarshal(frame.Body, &ack); err != nil {
 			t.Fatal(err)
 		}
-		if ack.CommandType != "voice.join" || len(ack.VoiceSessionID) != 32 || ack.MaxPayload <= 0 {
-			t.Fatalf("voice.join ack = %+v (raw=%s)", ack, frame.Data)
+		if frame.Name != "voice.join" || len(ack.VoiceSessionID) != 32 || ack.MaxPayload <= 0 || ack.Endpoint.Host == "" || ack.Endpoint.Port == 0 {
+			t.Fatalf("voice.join ack = %+v (raw=%s)", ack, frame.Body)
 		}
 		var sessionID [16]byte
 		decoded, err := hex.DecodeString(ack.VoiceSessionID)
@@ -491,20 +432,22 @@ func joinLiveVoice(t *testing.T, conn *websocket.Conn, channelID, requestID stri
 			t.Fatalf("join session ID %q: %v", ack.VoiceSessionID, err)
 		}
 		copy(sessionID[:], decoded)
-		return liveVoiceSession{id: sessionID, idHex: ack.VoiceSessionID, encrypted: ack.Encrypted}
+		return liveVoiceSession{id: sessionID, idHex: ack.VoiceSessionID, encrypted: ack.Encrypted, endpoint: ack.Endpoint}
 	}
-	t.Fatalf("timed out waiting for voice.join %s ack", requestID)
+	t.Fatalf("timed out waiting for voice.join %s ack", cmdID)
 	return liveVoiceSession{}
 }
 
-// leaveLiveVoice performs a Protocol v1 WS voice.leave command on the live
-// control connection and waits for command.ok.
-func leaveLiveVoice(t *testing.T, conn *websocket.Conn, sessionIDHex, requestID string) {
+// leaveLiveVoice performs a Protocol v2 WS voice.leave command on the live
+// control connection and waits for op:"ok".
+func leaveLiveVoice(t *testing.T, run *liveRun, conn *websocket.Conn, sessionIDHex, cmdID string) {
 	t.Helper()
 	if err := conn.WriteJSON(map[string]any{
-		"type":       "voice.leave",
-		"request_id": requestID,
-		"data": map[string]any{
+		"op":   "cmd",
+		"id":   cmdID,
+		"name": "voice.leave",
+		"meta": map[string]any{"server_id": run.serverID},
+		"body": map[string]any{
 			"voice_session_id": sessionIDHex,
 		},
 	}); err != nil {
@@ -516,14 +459,14 @@ func leaveLiveVoice(t *testing.T, conn *websocket.Conn, sessionIDHex, requestID 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == "command.error" && frame.RequestID == requestID {
-			t.Fatalf("voice.leave %s failed: %s", requestID, frame.Data)
+		if frame.Op == "err" && frame.ID == cmdID {
+			t.Fatalf("voice.leave %s failed: %s", cmdID, frame.Body)
 		}
-		if frame.Type == "command.ok" && frame.RequestID == requestID {
+		if frame.Op == "ok" && frame.ID == cmdID {
 			return
 		}
 	}
-	t.Fatalf("timed out waiting for voice.leave %s ack", requestID)
+	t.Fatalf("timed out waiting for voice.leave %s ack", cmdID)
 }
 
 // openVoiceClient creates one real UDP peer for the process-wide voice port.
@@ -536,9 +479,20 @@ func openVoiceClient(t *testing.T, run *liveRun) *net.UDPConn {
 	return conn
 }
 
-// sendVoiceHeartbeat completes the ZVX1 v1 UDP PING -> PATH_CHALLENGE ->
-// PATH_RESPONSE -> PATH_CONFIRMED handshake so the server validates the peer
-// address before relaying audio.
+func testMediaHeader(seq uint16) protocol.MediaHeader {
+	return protocol.MediaHeader{
+		StreamType:  1,
+		CodecID:     protocol.CodecIDOpus,
+		PtimeMS:     20,
+		MediaFlags:  0,
+		StreamEpoch: 1,
+		ChannelSeq:  seq,
+	}
+}
+
+// sendVoiceHeartbeat completes the ZVX2 UDP PING -> PATH_CHALLENGE(purpose=0)
+// -> PATH_RESPONSE -> PATH_CONFIRMED handshake so the server validates the
+// peer address before relaying audio.
 func sendVoiceHeartbeat(t *testing.T, conn *net.UDPConn, session liveVoiceSession) {
 	t.Helper()
 	pingPayload := make([]byte, protocol.PingPayloadSize)
@@ -558,10 +512,10 @@ func sendVoiceHeartbeat(t *testing.T, conn *net.UDPConn, session liveVoiceSessio
 		t.Fatalf("read PATH_CHALLENGE: %v", err)
 	}
 	gotID, _, challenge, ok := protocol.DecodeS2CPacket(buf[:n], session.encrypted, nil)
-	if !ok || gotID != session.id || !challenge.Control || challenge.ControlOp != protocol.ControlOpPathChallenge || len(challenge.Payload) != protocol.PathTokenSize {
+	if !ok || gotID != session.id || !challenge.Control || challenge.ControlOp != protocol.ControlOpPathChallenge || len(challenge.Payload) != protocol.PathChallengePayloadSize || protocol.PathChallengePurpose(challenge.Payload[protocol.PathTokenSize]) != protocol.PathPurposeValidate {
 		t.Fatalf("unexpected PATH_CHALLENGE: ok=%v pkt=%+v", ok, challenge)
 	}
-	response, err := protocol.EncodeControlPacket(session.id, 2, session.encrypted, nil, protocol.ControlOpPathResponse, challenge.Payload)
+	response, err := protocol.EncodeControlPacket(session.id, 2, session.encrypted, nil, protocol.ControlOpPathResponse, challenge.Payload[:protocol.PathTokenSize])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,17 +536,17 @@ func sendVoiceHeartbeat(t *testing.T, conn *net.UDPConn, session liveVoiceSessio
 }
 
 // waitForRelayedAudio retries one source frame over a bounded interval until
-// the destination peer decodes the expected s2c packet. Sequence numbers stay
-// strictly increasing even when the first packets race UDP read scheduling.
+// the destination peer decodes the expected ZVX2 s2c packet. Sequence numbers
+// stay strictly increasing even when the first packets race UDP scheduling.
 func waitForRelayedAudio(t *testing.T, source, destination *net.UDPConn, sourceSession, destinationSession liveVoiceSession, sourceUserID int64, payload []byte, nextTransportSeq *uint64) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
-	mediaSeq := uint16(1)
+	hdr := testMediaHeader(1)
 	buffer := make([]byte, protocol.MaxPacketSize+1)
 	for time.Now().Before(deadline) {
 		transportSeq := *nextTransportSeq
 		*nextTransportSeq = transportSeq + 1
-		packet, err := protocol.EncodeC2SMediaPacket(sourceSession.id, transportSeq, sourceSession.encrypted, nil, 1, mediaSeq, 0, payload)
+		packet, err := protocol.EncodeC2SMediaPacket(sourceSession.id, transportSeq, sourceSession.encrypted, nil, hdr, payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -614,7 +568,7 @@ func waitForRelayedAudio(t *testing.T, source, destination *net.UDPConn, sourceS
 			t.Fatal(err)
 		}
 		gotID, _, got, ok := protocol.DecodeS2CPacket(buffer[:n], destinationSession.encrypted, nil)
-		if ok && !got.Control && gotID == destinationSession.id && got.StreamType == 1 && got.ChannelSeq == mediaSeq && got.SpeakerID == sourceUserID && bytes.Equal(got.Payload, payload) {
+		if ok && !got.Control && gotID == destinationSession.id && got.Media == hdr && got.SpeakerID == sourceUserID && bytes.Equal(got.Payload, payload) {
 			return
 		}
 	}
@@ -659,7 +613,7 @@ func expectNoUDPFrame(t *testing.T, conn *net.UDPConn, timeout time.Duration) {
 
 // TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke covers the
 // production process boundary: HTTP snapshot, WS replay and control identity,
-// WS voice activation, real UDP relay fanout, voluntary leave, and channel
+// WS voice activation, real ZVX2 UDP relay fanout, voluntary leave, and channel
 // visibility revocation triggering live in-place resync + stopping a stale
 // source session.
 func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
@@ -671,16 +625,16 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	memberCursor := snapshotCursor(t, run, member)
 	ownerWS, _ := openLiveWS(t, run, owner)
 	defer ownerWS.Close()
-	syncLiveWS(t, ownerWS, ownerCursor)
+	syncLiveWS(t, run, ownerWS, ownerCursor)
 
-	ownerSession := joinLiveVoice(t, ownerWS, channelID, "live-owner-join-0001")
+	ownerSession := joinLiveVoice(t, run, ownerWS, channelID, "live-owner-join-0001")
 	memberWS, _ := openLiveWS(t, run, member)
 	defer memberWS.Close()
-	memberReplay := syncLiveWS(t, memberWS, memberCursor)
+	memberReplay := syncLiveWS(t, run, memberWS, memberCursor)
 	if !containsString(memberReplay, "channel.member.joined") {
 		t.Fatalf("member replay = %v, want owner channel.member.joined", memberReplay)
 	}
-	memberSession := joinLiveVoice(t, memberWS, channelID, "live-member-join-0001")
+	memberSession := joinLiveVoice(t, run, memberWS, channelID, "live-member-join-0001")
 
 	ownerUDP := openVoiceClient(t, run)
 	defer ownerUDP.Close()
@@ -693,10 +647,10 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	waitForRelayedAudio(t, ownerUDP, memberUDP, ownerSession, memberSession, owner.id, []byte("owner-audio"), &ownerNextSeq)
 	drainUDP(t, memberUDP)
 
-	leaveLiveVoice(t, memberWS, memberSession.idHex, "live-member-leave-0001")
+	leaveLiveVoice(t, run, memberWS, memberSession.idHex, "live-member-leave-0001")
 	waitLiveEvent(t, ownerWS, "channel.member.left")
 	for index := 0; index < 3; index++ {
-		packet, err := protocol.EncodeC2SMediaPacket(ownerSession.id, ownerNextSeq, false, nil, 1, uint16(index+2), 0, []byte("after-leave"))
+		packet, err := protocol.EncodeC2SMediaPacket(ownerSession.id, ownerNextSeq, false, nil, testMediaHeader(uint16(index+2)), []byte("after-leave"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -709,14 +663,14 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 
 	// Rejoin on the still-live member WS so the same process test exercises both
 	// voluntary leave and a later access-loss revoke with a real recipient.
-	memberSession = joinLiveVoice(t, memberWS, channelID, "live-member-join-0002")
+	memberSession = joinLiveVoice(t, run, memberWS, channelID, "live-member-join-0002")
 	memberNextSeq = 3
 	sendVoiceHeartbeat(t, memberUDP, memberSession)
 	drainUDP(t, ownerUDP)
 	waitForRelayedAudio(t, memberUDP, ownerUDP, memberSession, ownerSession, member.id, []byte("member-audio"), &memberNextSeq)
 	drainUDP(t, ownerUDP)
 
-	status, headers, body := liveRequest(t, run, http.MethodGet, "/api/v1/channels/"+channelID, owner.token, "", "", "", nil)
+	status, headers, body := liveRequest(t, run, http.MethodGet, run.serverPath("/channels/"+channelID), owner.token, "", "", nil)
 	if status != http.StatusOK {
 		t.Fatalf("get channel status = %d, body = %s", status, body)
 	}
@@ -726,11 +680,11 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	}
 	extra := make(http.Header)
 	extra.Set("If-Match", etag)
-	status, _, body = liveRequest(t, run, http.MethodPatch, "/api/v1/channels/"+channelID, owner.token, "live-channel-private-0001", "", `{"visibility":"private"}`, extra)
+	status, _, body = liveRequest(t, run, http.MethodPatch, run.serverPath("/channels/"+channelID), owner.token, "live-channel-private-0001", `{"visibility":"private"}`, extra)
 	if status != http.StatusOK {
 		t.Fatalf("make channel private status = %d, body = %s", status, body)
 	}
-	// Protocol v1 downgrades memberWS in-place via sync.required(visibility_changed)
+	// Protocol v2 downgrades memberWS in-place via event sync.required(visibility_changed)
 	// while immediately revoking member's UDP session.
 	deadline := time.Now().Add(3 * time.Second)
 	sawResync := false
@@ -739,11 +693,11 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == "sync.required" {
+		if frame.Op == "event" && frame.Name == "sync.required" {
 			var req struct {
 				Reason string `json:"reason"`
 			}
-			if err := json.Unmarshal(frame.Data, &req); err != nil {
+			if err := json.Unmarshal(frame.Body, &req); err != nil {
 				t.Fatal(err)
 			}
 			if req.Reason != "visibility_changed" {
@@ -755,9 +709,9 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	if !sawResync {
 		t.Fatal("memberWS did not receive sync.required(visibility_changed)")
 	}
-	// Complete live in-place resync (sync_id=2) on the same WebSocket connection
-	// and confirm member's voice authority is cleared in the new snapshot.
-	status, _, snapBody := liveRequest(t, run, http.MethodGet, "/api/v1/state/snapshot", member.token, "", "", "", nil)
+	// Complete live in-place resync on the same WebSocket connection and confirm
+	// member's voice authority is cleared in the new snapshot.
+	status, _, snapBody := liveRequest(t, run, http.MethodGet, run.serverPath("/snapshot"), member.token, "", "", nil)
 	if status != http.StatusOK {
 		t.Fatalf("member resync snapshot status = %d, body = %s", status, snapBody)
 	}
@@ -772,10 +726,10 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 	if string(snap.State.Self.VoiceAuthority) != "null" && len(snap.State.Self.VoiceAuthority) != 0 {
 		t.Fatalf("member voice_authority after private channel revoke = %s, want null", snap.State.Self.VoiceAuthority)
 	}
-	syncLiveWSWithID(t, memberWS, 2, snap.Cursor, "")
+	syncLiveWSWithOpts(t, run, memberWS, "live-resync-sub-0002", snap.Cursor, "")
 
 	for index := 0; index < 3; index++ {
-		packet, err := protocol.EncodeC2SMediaPacket(memberSession.id, memberNextSeq, false, nil, 1, uint16(index+10), 0, []byte("after-revoke"))
+		packet, err := protocol.EncodeC2SMediaPacket(memberSession.id, memberNextSeq, false, nil, testMediaHeader(uint16(index+10)), []byte("after-revoke"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -788,7 +742,7 @@ func TestFinalIntegrationVoiceSnapshotReplayRelayLeaveAndRevoke(t *testing.T) {
 }
 
 // containsString reports whether one replay batch includes an exact event
-// type without coupling the test to unrelated presence events.
+// name without coupling the test to unrelated presence events.
 func containsString(values []string, want string) bool {
 	for _, value := range values {
 		if value == want {
@@ -800,7 +754,8 @@ func containsString(values []string, want string) bool {
 
 // TestFinalIntegrationShutdownClosesActiveWebSocketAndUDP verifies the
 // process lifecycle boundary with an authenticated control socket and an
-// active UDP voice session, then confirms the UDP port is reusable.
+// active UDP voice session, then confirms the UDP port is reusable and WS
+// receives RFC 6455 close code 1001 Going Away.
 func TestFinalIntegrationShutdownClosesActiveWebSocketAndUDP(t *testing.T) {
 	run := startLiveRun(t)
 	owner, _ := bootstrapLiveUsers(t, run)
@@ -808,8 +763,8 @@ func TestFinalIntegrationShutdownClosesActiveWebSocketAndUDP(t *testing.T) {
 	cursor := snapshotCursor(t, run, owner)
 	conn, _ := openLiveWS(t, run, owner)
 	defer conn.Close()
-	syncLiveWS(t, conn, cursor)
-	session := joinLiveVoice(t, conn, channelID, "live-shutdown-join-0001")
+	syncLiveWS(t, run, conn, cursor)
+	session := joinLiveVoice(t, run, conn, channelID, "live-shutdown-join-0001")
 	udp := openVoiceClient(t, run)
 	defer udp.Close()
 	sendVoiceHeartbeat(t, udp, session)
@@ -830,6 +785,9 @@ func TestFinalIntegrationShutdownClosesActiveWebSocketAndUDP(t *testing.T) {
 	case err := <-readDone:
 		if err == nil {
 			t.Fatal("active websocket read returned without a close/error")
+		}
+		if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok && closeErr.Code != websocket.CloseGoingAway {
+			t.Fatalf("shutdown close code = %d, want 1001", closeErr.Code)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("active websocket remained open after Run shutdown")

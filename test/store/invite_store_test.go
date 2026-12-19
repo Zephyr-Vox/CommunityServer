@@ -84,22 +84,25 @@ func TestListInvites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	invites, err := s.Invites.List(ctx, 2, 0)
+	invites, err := s.Invites.List(ctx, 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(invites) != 2 {
 		t.Fatalf("len = %d, want 2", len(invites))
 	}
-	if invites[0].CreatedAt < invites[1].CreatedAt {
+	if invites[0].ID < invites[1].ID {
 		t.Fatal("want newest first")
 	}
-	page2, err := s.Invites.List(ctx, 2, 2)
+	page2, err := s.Invites.List(ctx, invites[len(invites)-1].ID, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(page2) != 1 {
 		t.Fatalf("page2 len = %d, want 1", len(page2))
+	}
+	if page2[0].ID >= invites[len(invites)-1].ID {
+		t.Fatalf("page2 id %d should be < cursor %d", page2[0].ID, invites[len(invites)-1].ID)
 	}
 }
 

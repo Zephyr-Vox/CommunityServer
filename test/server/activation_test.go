@@ -36,15 +36,26 @@ func TestEnsureActivationCode(t *testing.T) {
 		t.Fatalf("second EnsureActivationCode = (%q, %v, %v), want pending without plaintext", code2, ok2, err)
 	}
 
-	// Redeem the code through the API, then no code may be pending anymore.
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/activate/local",
-		strings.NewReader(`{"code":"`+code+`","username":"boss","password":"secret123"}`))
+	// Redeem the code through the 1-RTT API, returning LoginResponse directly.
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/admin/activate/local",
+		strings.NewReader(`{"code":"`+code+`","username":"boss","password":"secret123","device_id":"activate-dev-1"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req.Header.Set("Idempotency-Key", "activate-owner-0001")
 	rec := httptest.NewRecorder()
 	app.Echo().ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("activate status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	data := dataOf(t, rec)
+	if tok, _ := data["access_token"].(string); tok == "" {
+		t.Fatalf("1-RTT activate missing access_token: %+v", data)
+	}
+	if rtok, _ := data["refresh_token"].(string); rtok == "" {
+		t.Fatalf("1-RTT activate missing refresh_token: %+v", data)
+	}
+	user, _ := data["user"].(map[string]any)
+	if user["username"] != "boss" || user["auth_source"] != "local" {
+		t.Fatalf("1-RTT activate user = %+v", user)
 	}
 
 	_, ok3, err := app.EnsureActivationCode(ctx)
@@ -61,34 +72,49 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 		t.Fatalf("EnsureActivationCode = (_, %t, %v)", pending, err)
 	}
 	const key = "activate-replay-0001"
-	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v1/admin/activate/local", key, body)
+	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss","device_id":"dev-boss"}`
+	first := postJSONIdempotency(t, app, "/api/v2/admin/activate/local", key, body)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
 	}
-	firstCommandID := first.Header().Get("X-Zephyr-Command-ID")
-	if firstCommandID == "" {
-		t.Fatal("first activation omitted command ID")
-	}
-	for _, header := range []string{"X-Zephyr-State-Cursor", "X-Zephyr-State-Epoch", "X-Zephyr-State-GEID"} {
-		if first.Header().Get(header) == "" {
-			t.Fatalf("first activation omitted %s", header)
+	for _, legacy := range []string{"X-Zephyr-Command-ID", "X-Zephyr-State-Cursor", "X-Zephyr-State-Epoch", "X-Zephyr-State-GEID", "X-Zephyr-Sync-Required"} {
+		if first.Header().Get(legacy) != "" {
+			t.Fatalf("unexpected legacy header %s=%q", legacy, first.Header().Get(legacy))
 		}
 	}
-	firstBody := first.Body.String()
+	firstData := dataOf(t, first)
+	firstAccess, _ := firstData["access_token"].(string)
+	firstRefresh, _ := firstData["refresh_token"].(string)
+	firstUser, _ := firstData["user"].(map[string]any)
+	firstUserID, _ := firstUser["id"].(string)
+	if firstAccess == "" || firstRefresh == "" || firstUserID == "" {
+		t.Fatalf("first 1-RTT activation incomplete: %+v", firstData)
+	}
 	if err := app.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, body)
-	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != firstCommandID || replay.Body.String() != firstBody {
-		t.Fatalf("activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
+	replay := postJSONIdempotency(t, restarted, "/api/v2/admin/activate/local", key, body)
+	if replay.Code != http.StatusCreated {
+		t.Fatalf("activation replay = %d body=%s", replay.Code, replay.Body.String())
 	}
-	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-State-Epoch") != "" || replay.Header().Get("X-Zephyr-State-GEID") != "" {
-		t.Fatalf("activation restart headers = %v", replay.Header())
+	replayData := dataOf(t, replay)
+	replayAccess, _ := replayData["access_token"].(string)
+	replayRefresh, _ := replayData["refresh_token"].(string)
+	replayUser, _ := replayData["user"].(map[string]any)
+	if replayUser["id"] != firstUserID || replayAccess == "" || replayRefresh == "" {
+		t.Fatalf("activation replay data = %+v, want user_id=%s and fresh tokens", replayData, firstUserID)
 	}
-	mismatch := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss"}`)
+	if replayRefresh == firstRefresh {
+		t.Fatal("durable activation replay must re-issue a fresh refresh token instead of persisting secrets")
+	}
+	// Fresh re-issued access token works immediately.
+	if me := getToken(t, restarted, "/api/v2/me", replayAccess); me.Code != http.StatusOK {
+		t.Fatalf("GET /api/v2/me with replayed token = %d %s", me.Code, me.Body.String())
+	}
+
+	mismatch := postJSONIdempotency(t, restarted, "/api/v2/admin/activate/local", key, `{"code":"`+code+`","username":"other","password":"secret123","nickname":"Boss","device_id":"dev-boss"}`)
 	if mismatch.Code != http.StatusConflict {
 		t.Fatalf("activation mismatch = %d %s", mismatch.Code, mismatch.Body.String())
 	}
@@ -109,65 +135,8 @@ func TestActivationResponseLossReplaysAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	persisted := strings.Join([]string{codeHash, requestHMAC, resultBody}, "\n")
-	if strings.Contains(persisted, code) || strings.Contains(persisted, "secret123") {
-		t.Fatalf("activation record contains plaintext secret: %s", persisted)
-	}
-}
-
-func TestLegacyActivationReplayRequiresSync(t *testing.T) {
-	dir := t.TempDir()
-	app := newAppAt(t, dir)
-	code, pending, err := app.EnsureActivationCode(context.Background())
-	if err != nil || !pending {
-		t.Fatalf("EnsureActivationCode = (_, %t, %v)", pending, err)
-	}
-	const key = "activate-legacy-0001"
-	body := `{"code":"` + code + `","username":"boss","password":"secret123","nickname":"Boss"}`
-	first := postJSONIdempotency(t, app, "/api/v1/admin/activate/local", key, body)
-	if first.Code != http.StatusCreated {
-		t.Fatalf("first activation = %d %s", first.Code, first.Body.String())
-	}
-	commandID := first.Header().Get("X-Zephyr-Command-ID")
-	if commandID == "" {
-		t.Fatal("first activation omitted command ID")
-	}
-	if err := app.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Replace the new wrapped result with the legacy user envelope to model a
-	// record created before activation checkpoint persistence was introduced.
-	conn, err := store.Open(filepath.Join(dir, "zephyr.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var storedBody string
-	if err := conn.QueryRow(`SELECT result_body FROM activation_idempotency WHERE idempotency_key = ?`, key).Scan(&storedBody); err != nil {
-		conn.Close()
-		t.Fatal(err)
-	}
-	var stored struct {
-		Body json.RawMessage `json:"body"`
-	}
-	if err := json.Unmarshal([]byte(storedBody), &stored); err != nil || len(stored.Body) == 0 {
-		conn.Close()
-		t.Fatalf("stored activation result = %s, want wrapped body", storedBody)
-	}
-	if _, err := conn.Exec(`UPDATE activation_idempotency SET result_body = ? WHERE idempotency_key = ?`, string(stored.Body), key); err != nil {
-		conn.Close()
-		t.Fatal(err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	restarted := newAppAt(t, dir)
-	replay := postJSONIdempotency(t, restarted, "/api/v1/admin/activate/local", key, body)
-	if replay.Code != http.StatusCreated || replay.Header().Get("X-Zephyr-Command-ID") != commandID {
-		t.Fatalf("legacy activation replay = %d command=%q body=%s", replay.Code, replay.Header().Get("X-Zephyr-Command-ID"), replay.Body.String())
-	}
-	if replay.Header().Get("X-Zephyr-Sync-Required") != "true" || replay.Header().Get("X-Zephyr-State-Cursor") != "" || replay.Header().Get("X-Zephyr-State-Epoch") != "" || replay.Header().Get("X-Zephyr-State-GEID") != "" {
-		t.Fatalf("legacy activation replay headers = %v", replay.Header())
+	if strings.Contains(persisted, code) || strings.Contains(persisted, "secret123") || strings.Contains(persisted, firstAccess) || strings.Contains(persisted, firstRefresh) {
+		t.Fatalf("activation record contains plaintext secret/token: %s", persisted)
 	}
 }
 
@@ -177,7 +146,7 @@ func TestActivationRequiresIdempotencyKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := postJSON(t, app, "/api/v1/admin/activate/local", `{"code":"`+code+`","username":"boss","password":"secret123"}`)
+	rec := postJSON(t, app, "/api/v2/admin/activate/local", `{"code":"`+code+`","username":"boss","password":"secret123","device_id":"dev-1"}`)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"request.invalid_parameters"`) || !strings.Contains(rec.Body.String(), `"Idempotency-Key"`) {
 		t.Fatalf("missing activation idempotency key = %d %s", rec.Code, rec.Body.String())
 	}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,16 +23,13 @@ import (
 )
 
 const (
-	// MaxInboundWebSocketMessage is the fixed v1 message-size limit. It is set
-	// on the underlying WebSocket before the read loop begins.
+	// MaxInboundWebSocketMessage is the fixed Protocol v2 inbound frame limit.
 	MaxInboundWebSocketMessage = 64 << 10
 	// MaxWebSocketStateItems and MaxWebSocketStateBytes bound regular
-	// state/control delivery. Response and terminal lanes are reserved outside
-	// this budget so a slow state consumer cannot strand a command ACK or close.
+	// state/control delivery on the shared ordered FIFO lane.
 	MaxWebSocketStateItems = 256
 	MaxWebSocketStateBytes = 1 << 20
-	// MaxWebSocketTelemetryBytes bounds the one latest-only voice.stats frame
-	// kept for a connection. Telemetry never consumes replay/control capacity.
+	// MaxWebSocketTelemetryBytes bounds the one latest-only voice.stats frame.
 	MaxWebSocketTelemetryBytes = 16 << 10
 
 	websocketHelloTimeout    = 10 * time.Second
@@ -44,43 +42,43 @@ const (
 	websocketCommandRate     = 20.0
 	websocketCommandBurst    = 40.0
 
-	// MaxWebSocketResponseItems and MaxWebSocketResponseBytes reserve delivery
-	// capacity for result-bearing command ACKs independently of the ordinary
-	// state/control queue.
-	MaxWebSocketResponseItems = 16
-	MaxWebSocketResponseBytes = 64 << 10
-	MaxWebSocketTerminalItems = 2
-	MaxWebSocketTerminalBytes = 8 << 10
+	// MaxWebSocketResponseItems and MaxWebSocketResponseBytes bound active
+	// inflight command replies on the shared ordered FIFO lane.
+	MaxWebSocketResponseItems     = 16
+	MaxWebSocketResponseBytes     = 64 << 10
+	maxWebSocketInflightOverflow  = 4
+	maxWebSocketResponseFrameSize = MaxWebSocketResponseBytes / MaxWebSocketResponseItems
+	MaxWebSocketTerminalItems     = 2
+	MaxWebSocketTerminalBytes     = 8 << 10
 
 	websocketMalformedCommandLimit = 3
 	websocketRateLimitCloseLimit   = 3
 
-	websocketCloseProtocol   = 4000
-	websocketCloseExpired    = 4001
-	websocketCloseRevoked    = 4002
-	websocketCloseAbuse      = 4003
-	websocketCloseSync       = 4004
-	websocketCloseShutdown   = 4005
-	websocketCloseSlow       = 4006
-	websocketCloseOverloaded = 4007
-	websocketCloseLiveness   = 4008
+	// Protocol v2 consolidated WebSocket close codes (§7.6).
+	websocketCloseProtocol     = 4000
+	websocketCloseExpired      = 4001
+	websocketCloseRevoked      = 4002
+	websocketCloseBackpressure = 4003
+	websocketCloseSync         = 4004
+	websocketCloseShutdown     = websocket.CloseGoingAway
 )
 
 var (
-	// ErrWSAccountBanned signals a banned account during WS handshake or lease update.
+	// ErrWSAccountBanned signals a locally banned account.
 	ErrWSAccountBanned = errors.New("realtime: ws account banned")
-	// ErrWSTokenExpired signals an expired access token during WS handshake or lease update.
+	// ErrWSRemoteAccountUnavailable signals a remote ZephyrPass account disabled/deleted.
+	ErrWSRemoteAccountUnavailable = errors.New("realtime: ws remote account unavailable")
+	// ErrWSMethodDisabled signals an auth source disabled by server auth.mode.
+	ErrWSMethodDisabled = errors.New("realtime: ws auth method disabled")
+	// ErrWSTokenExpired signals an expired access token.
 	ErrWSTokenExpired = errors.New("realtime: ws token expired")
 	// ErrWSAuthRevoked signals a revoked login session or auth_version mismatch.
 	ErrWSAuthRevoked = errors.New("realtime: ws auth revoked")
 	// ErrWSUnauthorized signals an invalid or mismatched access token.
 	ErrWSUnauthorized = errors.New("realtime: ws unauthorized")
-	// ErrWSTransient signals a temporary server/database error during auth.update
-	// that must return retryable command.error without killing the connection.
+	// ErrWSTransient signals a temporary server/database error during auth.update.
 	ErrWSTransient = errors.New("realtime: ws transient error")
 )
-
-const maxWebSocketResponseFrameBytes = MaxWebSocketResponseBytes / MaxWebSocketResponseItems
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
@@ -109,12 +107,13 @@ type WebSocketAuthenticator interface {
 	UpdateLease(context.Context, string, int64, int64, func(WebSocketIdentity) error) (WebSocketIdentity, error)
 }
 
-// WSCommandError carries a Protocol v1 structured error for WS command.error.
+// WSCommandError carries a Protocol v2 structured error for op:"err" frames.
 type WSCommandError struct {
-	Code      string
-	Message   string
-	Retryable bool
-	Data      any
+	Code         string
+	Message      string
+	Retryable    bool
+	RetryAfterMS int64
+	Details      any
 }
 
 // Error implements the error interface.
@@ -127,52 +126,63 @@ func (e *WSCommandError) Error() string {
 
 // VoiceJoinRequest is the validated payload of a WS voice.join command.
 type VoiceJoinRequest struct {
-	ChannelID              int64
-	ExpectedVoiceSessionID string
-	ForceNew               bool
-	SelfMuted              *bool
-	SelfDeafened           *bool
+	ChannelID    int64
+	ForceNew     bool
+	SelfMuted    *bool
+	SelfDeafened *bool
 }
 
-// VoiceJoinReply is the command.ok payload of a WS voice.join command.
+// VoiceJoinReply is the Protocol v2 ok body of a WS voice.join command.
 type VoiceJoinReply struct {
-	Action         string `json:"action"`
-	VoiceSessionID string `json:"voice_session_id"`
-	ChannelID      string `json:"channel_id"`
-	Encrypted      bool   `json:"encrypted"`
-	Key            string `json:"key,omitempty"`
-	MaxPayload     int    `json:"max_payload"`
-	ExpiresAt      int64  `json:"expires_at"`
-	Warning        string `json:"warning,omitempty"`
+	CommandID      int64         `json:"-"`
+	Action         string        `json:"action"`
+	VoiceSessionID string        `json:"voice_session_id"`
+	ChannelID      string        `json:"channel_id"`
+	Endpoint       VoiceEndpoint `json:"endpoint"`
+	Encrypted      bool          `json:"encrypted"`
+	Key            string        `json:"key,omitempty"`
+	MaxPayload     int           `json:"max_payload"`
+	SelfMuted      bool          `json:"self_muted"`
+	SelfDeafened   bool          `json:"self_deafened"`
 }
 
 // VoiceAttachRequest is the validated payload of a WS voice.attach command.
 type VoiceAttachRequest struct {
 	VoiceSessionID string
+	SelfMuted      *bool
+	SelfDeafened   *bool
 }
 
-// VoiceAttachReply is the command.ok payload of a WS voice.attach command.
+// VoiceAttachReply is the Protocol v2 ok body of a WS voice.attach command.
 type VoiceAttachReply struct {
-	VoiceSessionID string `json:"voice_session_id"`
-	ChannelID      string `json:"channel_id"`
-	ExpiresAt      int64  `json:"expires_at"`
+	CommandID      int64         `json:"-"`
+	VoiceSessionID string        `json:"voice_session_id"`
+	ChannelID      string        `json:"channel_id"`
+	Endpoint       VoiceEndpoint `json:"endpoint"`
+	Encrypted      bool          `json:"encrypted"`
+	MaxPayload     int           `json:"max_payload"`
+	SelfMuted      bool          `json:"self_muted"`
+	SelfDeafened   bool          `json:"self_deafened"`
 }
 
 // VoiceLeaveRequest is the validated payload of a WS voice.leave command.
+// VoiceSessionID is optional; when empty, the active voice session is left.
 type VoiceLeaveRequest struct {
 	VoiceSessionID string
 }
 
-// VoiceStateSetRequest is the validated payload of a WS voice.state.set command.
+// VoiceStateSetRequest is the validated partial-patch payload of voice.state.set.
 type VoiceStateSetRequest struct {
-	SelfMuted    bool
-	SelfDeafened bool
+	VoiceSessionID string
+	SelfMuted      *bool
+	SelfDeafened   *bool
 }
 
-// VoiceStateSetReply is the command.ok payload of a WS voice.state.set command.
+// VoiceStateSetReply is the Protocol v2 ok body of voice.state.set.
 type VoiceStateSetReply struct {
-	SelfMuted    bool `json:"self_muted"`
-	SelfDeafened bool `json:"self_deafened"`
+	CommandID    int64 `json:"-"`
+	SelfMuted    bool  `json:"self_muted"`
+	SelfDeafened bool  `json:"self_deafened"`
 }
 
 // VoiceCommandHandler executes WebSocket voice signaling commands for a live
@@ -180,29 +190,59 @@ type VoiceStateSetReply struct {
 type VoiceCommandHandler interface {
 	JoinVoiceWS(ctx context.Context, ref ControlConnectionRef, sourceIP string, req VoiceJoinRequest) (VoiceJoinReply, error)
 	AttachVoiceWS(ctx context.Context, ref ControlConnectionRef, req VoiceAttachRequest) (VoiceAttachReply, error)
-	LeaveVoiceWS(ctx context.Context, ref ControlConnectionRef, req VoiceLeaveRequest) error
+	LeaveVoiceWS(ctx context.Context, ref ControlConnectionRef, req VoiceLeaveRequest) (int64, error)
 	SetVoiceStateWS(ctx context.Context, ref ControlConnectionRef, req VoiceStateSetRequest) (VoiceStateSetReply, error)
 }
 
-// WebSocketHandler mounts GET /api/v1/ws without voice command support (for
-// focused realtime transport tests).
-func WebSocketHandler(authenticator WebSocketAuthenticator, coordinator *ConnectionCoordinator, upgrades *UpgradeLimiter, syncStrategy func() StateSyncStrategy, lifecycle ControlConnectionPublisher) echo.HandlerFunc {
-	return WebSocketHandlerWithVoice(authenticator, coordinator, upgrades, syncStrategy, lifecycle, nil)
+// WebSocketOptions configures optional WebSocket upgrade settings.
+type WebSocketOptions struct {
+	AllowedOrigins []string
 }
 
-// WebSocketHandlerWithVoice is the full Protocol v1 GET /api/v1/ws adapter.
-// It supports ?replaces=<old_control_connection_id>, zero-lock upgrades,
-// monotonic sync_id with Live in-place resync, cold-start initial_presence,
-// 60s RFC 6455 Ping/Pong liveness, and WS voice.join/voice.attach/voice.leave.
+// WebSocketHandler mounts GET /api/v2/ws without voice command support (for
+// focused realtime transport tests).
+func WebSocketHandler(authenticator WebSocketAuthenticator, coordinator *ConnectionCoordinator, upgrades *UpgradeLimiter, syncStrategy func() StateSyncStrategy, lifecycle ControlConnectionPublisher) echo.HandlerFunc {
+	return WebSocketHandlerWithOptions(authenticator, coordinator, upgrades, syncStrategy, lifecycle, nil, WebSocketOptions{})
+}
+
+// WebSocketHandlerWithVoice mounts GET /api/v2/ws with voice command support
+// and default same-origin/native Origin checking.
 func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator *ConnectionCoordinator, upgrades *UpgradeLimiter, syncStrategy func() StateSyncStrategy, lifecycle ControlConnectionPublisher, voice VoiceCommandHandler) echo.HandlerFunc {
+	return WebSocketHandlerWithOptions(authenticator, coordinator, upgrades, syncStrategy, lifecycle, voice, WebSocketOptions{})
+}
+
+// WebSocketHandlerWithOptions is the full Protocol v2 GET /api/v2/ws adapter.
+// It uses fixed 5-key WSFrame envelopes, a single FIFO ordered write lane
+// eliminating state/reply priority inversion, reusable resync timers,
+// explicit CheckOrigin returning JSON ErrorEnvelopes, and server-scoped
+// sync.subscribe/sync.unsubscribe multiplexing.
+func WebSocketHandlerWithOptions(
+	authenticator WebSocketAuthenticator,
+	coordinator *ConnectionCoordinator,
+	upgrades *UpgradeLimiter,
+	syncStrategy func() StateSyncStrategy,
+	lifecycle ControlConnectionPublisher,
+	voice VoiceCommandHandler,
+	opts WebSocketOptions,
+) echo.HandlerFunc {
+	allowedOrigins := append([]string(nil), opts.AllowedOrigins...)
+	upgrader := &websocket.Upgrader{
+		// Origin policy is enforced before Upgrade so rejections emit a
+		// structured Protocol v2 JSON ErrorEnvelope via api.ErrorHandler.
+		CheckOrigin: func(*http.Request) bool { return true },
+	}
 	return func(c *echo.Context) error {
 		if authenticator == nil || coordinator == nil || upgrades == nil || syncStrategy == nil || lifecycle == nil {
 			return api.NewError(api.CodeInternal, http.StatusInternalServerError, "WebSocket handler is not initialized")
+		}
+		if !checkWebSocketOrigin(c.Request(), allowedOrigins) {
+			return api.NewError(api.CodeForbidden, http.StatusForbidden, "websocket origin not allowed")
 		}
 		strategy := syncStrategy()
 		if strategy == nil {
 			return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "state sync unavailable", 2)
 		}
+		serverID := strategy.ServerID()
 		if !coordinator.AdmissionOpen() {
 			return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "server shutting down", 2)
 		}
@@ -228,6 +268,10 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 
 		var reservation *ConnectionReservation
 		identity, err := authenticator.Authenticate(c.Request().Context(), accessToken, func(identity WebSocketIdentity) error {
+			// Reject already-expired tokens at handshake (no 5s leeway -> 0ms lease race).
+			if identity.AccessExpiresAt <= time.Now().UnixMilli() {
+				return ErrWSTokenExpired
+			}
 			var reserveErr error
 			reservation, reserveErr = coordinator.ReserveConnectWithOptions(identity.UserID, identity.LoginSessionID, identity.DeviceID, sourceIP, replacesID)
 			return reserveErr
@@ -239,7 +283,7 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 			return api.NewError(api.CodeInternal, http.StatusInternalServerError, "authentication completed without a connection reservation")
 		}
 
-		conn, err := (&websocket.Upgrader{}).Upgrade(c.Response(), c.Request(), nil)
+		conn, err := upgrader.Upgrade(c.Response(), c.Request(), nil)
 		if err != nil {
 			reservation.Abort()
 			return nil
@@ -248,7 +292,7 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 		ref, lease, err := lifecycle.Activate(c.Request().Context(), reservation, pump, identity.AccessExpiresAt)
 		if err != nil {
 			resRef := reservation.Ref()
-			closeCode := websocketCloseOverloaded
+			closeCode := websocketCloseBackpressure
 			closeReason := "server overloaded"
 			if errors.Is(err, ErrConnectionNotOpening) {
 				closeCode = websocketCloseRevoked
@@ -270,6 +314,7 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 		syncState := &wsSyncState{phase: syncPhaseInitial}
 		syncConnection := &webSocketSyncConnection{
 			ref:          ref,
+			serverID:     serverID,
 			pump:         pump,
 			coordinator:  coordinator,
 			syncState:    syncState,
@@ -288,8 +333,6 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 			return conn.SetReadDeadline(time.Now().Add(websocketLivenessWindow))
 		})
 		conn.SetPingHandler(func(data string) error {
-			// Protocol v1 §4.2: any valid inbound Ping also refreshes the 60s
-			// liveness window so client-initiated active probes keep the link alive.
 			if err := conn.SetReadDeadline(time.Now().Add(websocketLivenessWindow)); err != nil {
 				return err
 			}
@@ -304,7 +347,7 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 		})
 
 		if !pump.Enqueue(webSocketReadyFrame(ref, identity.AccessExpiresAt, time.Now().UnixMilli())) {
-			coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 			<-pump.Done()
 			coordinator.FinishDisconnect(ref)
 			return nil
@@ -318,13 +361,13 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 
 		defer func() {
 			close(stopPing)
-			syncDeadline.Stop()
+			syncDeadline.Close()
 			leaseTimer.Stop()
 			strategy.OnDisconnect(ref)
 			if peerNormalClose.Load() {
 				coordinator.BeginDisconnect(ref, int(websocket.CloseNormalClosure), "normal_closure")
 			} else {
-				coordinator.BeginDisconnect(ref, websocketCloseLiveness, "eof")
+				coordinator.BeginDisconnect(ref, websocketCloseSync, "eof")
 			}
 			<-pump.Done()
 			coordinator.FinishDisconnect(ref)
@@ -335,13 +378,14 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 		malformedCommands := 0
 		rateLimitViolations := 0
 		sourceIPText := sourceIP.String()
+
 		for {
 			messageType, payload, readErr := conn.ReadMessage()
 			if readErr != nil {
 				if closeErr, ok := errors.AsType[*websocket.CloseError](readErr); ok && closeErr.Code == websocket.CloseNormalClosure {
 					peerNormalClose.Store(true)
 				} else if networkErr, ok := errors.AsType[net.Error](readErr); ok && networkErr.Timeout() {
-					coordinator.BeginDisconnect(ref, websocketCloseLiveness, "liveness_timeout")
+					coordinator.BeginDisconnect(ref, websocketCloseSync, "liveness_timeout")
 				}
 				return nil
 			}
@@ -353,8 +397,8 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				return nil
 			}
 
-			var envelope webSocketClientEnvelope
-			if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Type == "" {
+			var frame WSFrame
+			if err := json.Unmarshal(payload, &frame); err != nil || frame.Op != "cmd" || frame.Name == "" {
 				coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
 				return nil
 			}
@@ -363,33 +407,76 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				return nil
 			}
 
-			switch envelope.Type {
-			case "sync.hello":
-				hello, ok := parseSyncHelloData(envelope.Data)
-				if !ok || hello.SyncID == 0 {
-					coordinator.BeginDisconnect(ref, websocketCloseProtocol, "invalid sync.hello")
-					return nil
+			response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, frame, &rateLimitViolations)
+			if fatal {
+				return nil
+			}
+			if !admitted {
+				continue
+			}
+
+			reqServerID := ""
+			if frame.Meta != nil {
+				reqServerID = frame.Meta.ServerID
+			}
+
+			switch frame.Name {
+			case "sync.subscribe":
+				if reqServerID == "" {
+					malformedCommands++
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, "", api.CodeInvalidParameters, "meta.server_id is required", false, 0, map[string]any{"fields": map[string]string{"server_id": "is required"}}) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					if malformedCommands >= websocketMalformedCommandLimit {
+						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
+					}
+					continue
 				}
-				if hello.InitialPresence != nil && !validClientPresence(hello.InitialPresence.Status, hello.InitialPresence.Activity) {
-					coordinator.BeginDisconnect(ref, websocketCloseProtocol, "invalid initial_presence")
-					return nil
+				if reqServerID != serverID {
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeServerNotFound, "server not found", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					continue
 				}
-				if !commands.Allow() {
-					coordinator.BeginDisconnect(ref, websocketCloseAbuse, "command rate limited")
-					return nil
+				subBody, ok := parseSyncSubscribeBody(frame.Body)
+				if !ok {
+					malformedCommands++
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid sync.subscribe payload", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					if malformedCommands >= websocketMalformedCommandLimit {
+						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
+					}
+					continue
 				}
+				if subBody.InitialPresence != nil && !validClientPresence(subBody.InitialPresence.Status, subBody.InitialPresence.Activity) {
+					malformedCommands++
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid initial_presence", false, 0, map[string]any{"fields": map[string]string{"initial_presence": "invalid presence"}}) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					if malformedCommands >= websocketMalformedCommandLimit {
+						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
+					}
+					continue
+				}
+				malformedCommands = 0
+
 				syncState.mu.Lock()
-				if hello.SyncID <= syncState.currentSyncID {
-					syncState.mu.Unlock()
-					coordinator.BeginDisconnect(ref, websocketCloseProtocol, "non-monotonic sync_id")
-					return nil
-				}
-				syncState.currentSyncID = hello.SyncID
+				syncState.currentSubGen++
+				subGen := syncState.currentSubGen
 				syncState.phase = syncPhaseSyncing
 				syncState.mu.Unlock()
 
-				result, err := strategy.OnHello(syncConnection, hello.SyncID, hello.Cursor)
+				result, err := strategy.OnSubscribe(syncConnection, subGen, frame.ID, serverID, subBody.Cursor, response.release)
 				if err != nil {
+					response.release()
 					if errors.Is(err, ErrEventConsumerSlow) || errors.Is(err, ErrSyncAttemptClosed) {
 						return nil
 					}
@@ -402,44 +489,82 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 					rounds := syncState.resyncRounds
 					if rounds > websocketMaxResyncRounds {
 						syncState.mu.Unlock()
+						errFrame := mustEncodeWSError(frame.ID, frame.Name, serverID, api.CodeSyncResyncRequired, "full snapshot resync required", true, 0, map[string]any{
+							"reason":       result.RequiredReason,
+							"jitter_ms":    0,
+							"stream_epoch": result.StreamEpoch,
+						})
+						response.release()
+						pump.RequestTerminalErrorAndClose(errFrame, websocketCloseSync, "max resync rounds exceeded")
 						coordinator.BeginDisconnect(ref, websocketCloseSync, "max resync rounds exceeded")
 						return nil
 					}
 					syncState.phase = syncPhaseResyncRequired
 					syncDeadline.Schedule(websocketResyncTimeout)
-					enqueued := pump.Enqueue(webSocketSyncRequiredFrame(hello.SyncID, result.RequiredReason, 0))
 					syncState.mu.Unlock()
-					if !enqueued {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeSyncResyncRequired, "full snapshot resync required", true, 0, map[string]any{
+						"reason":       result.RequiredReason,
+						"jitter_ms":    0,
+						"stream_epoch": result.StreamEpoch,
+					}) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					continue
 				}
+
 				syncState.mu.Lock()
-				alreadyResynced := syncState.resyncTriggeredForSyncID == hello.SyncID
+				alreadyResynced := syncState.resyncTriggeredForSubGen == subGen
 				if !alreadyResynced {
 					syncState.phase = syncPhaseLive
 					syncState.resyncRounds = 0
-					syncDeadline.Stop()
+					syncDeadline.Cancel()
 				}
 				syncState.mu.Unlock()
 				if !alreadyResynced {
-					lifecycle.OnSyncLive(ref, hello.InitialPresence)
+					lifecycle.OnSyncLive(ref, subBody.InitialPresence)
+				}
+
+			case "sync.unsubscribe":
+				if reqServerID == "" {
+					malformedCommands++
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, "", api.CodeInvalidParameters, "meta.server_id is required", false, 0, map[string]any{"fields": map[string]string{"server_id": "is required"}}) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					if malformedCommands >= websocketMalformedCommandLimit {
+						coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+						return nil
+					}
+					continue
+				}
+				if reqServerID != serverID {
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeServerNotFound, "server not found", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+						return nil
+					}
+					continue
+				}
+				malformedCommands = 0
+				strategy.OnUnsubscribe(ref)
+				syncState.mu.Lock()
+				syncState.currentSubGen++
+				syncState.phase = syncPhaseInitial
+				syncState.resyncRounds = 0
+				syncDeadline.Cancel()
+				syncState.mu.Unlock()
+				pump.ClearStateLane()
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{ServerID: serverID, TS: time.Now().UnixMilli()}, struct{}{}) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+					return nil
 				}
 
 			case "auth.update":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
-					return nil
-				}
-				if !admitted {
-					continue
-				}
-				accessToken, ok := authUpdateToken(envelope.Data)
+				accessToken, ok := authUpdateToken(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeMalformedRequest, "malformed request", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, "", api.CodeMalformedRequest, "malformed request", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -452,53 +577,59 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				commandCtx, cancel := context.WithTimeout(context.Background(), websocketCommandTimeout)
 				var renewed AuthLease
 				updated, err := authenticator.UpdateLease(commandCtx, accessToken, ref.UserID, ref.LoginSessionID, func(identity WebSocketIdentity) error {
+					nowMS := time.Now().UnixMilli()
+					if identity.AccessExpiresAt <= nowMS {
+						return ErrWSTokenExpired
+					}
 					var renewErr error
-					renewed, renewErr = coordinator.RenewAuthLease(ref, identity.AccessExpiresAt, time.Now().UnixMilli())
+					renewed, renewErr = coordinator.RenewAuthLease(ref, identity.AccessExpiresAt, nowMS)
 					return renewErr
 				})
 				cancel()
 				if err != nil {
 					if errors.Is(err, ErrWSTransient) || errors.Is(err, context.DeadlineExceeded) {
-						if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "temporary authentication error", true, nil) {
-							coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						if !enqueueWSError(pump, response, frame.ID, frame.Name, "", api.CodeUnavailable, "temporary authentication error", true, 1000, nil) {
+							coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 							return nil
 						}
 						continue
 					}
 					response.release()
-					if errors.Is(err, ErrWSAccountBanned) || errors.Is(err, ErrWSAuthRevoked) {
-						coordinator.BeginDisconnect(ref, websocketCloseRevoked, "auth revoked")
-					} else {
-						coordinator.BeginDisconnect(ref, websocketCloseExpired, "unauthorized")
-					}
+					errCode, errMsg, closeCode, closeReason := authUpdateTerminalError(err)
+					errFrame := mustEncodeWSError(frame.ID, frame.Name, "", errCode, errMsg, false, 0, nil)
+					pump.RequestTerminalErrorAndClose(errFrame, closeCode, closeReason)
+					coordinator.BeginDisconnect(ref, closeCode, closeReason)
 					return nil
 				}
 				leaseTimer.Schedule(renewed)
-				if !pump.EnqueueResponse(response, webSocketAuthUpdatedFrame(envelope.RequestID, updated.AccessExpiresAt, time.Now().UnixMilli())) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				nowMS := time.Now().UnixMilli()
+				expiresIn := max(updated.AccessExpiresAt-nowMS, int64(0))
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{TS: nowMS}, struct {
+					AccessExpiresInMS int64 `json:"access_expires_in_ms"`
+					AccessExpiresAt   int64 `json:"access_expires_at"`
+					ServerTime        int64 `json:"server_time"`
+				}{
+					AccessExpiresInMS: expiresIn,
+					AccessExpiresAt:   updated.AccessExpiresAt,
+					ServerTime:        nowMS,
+				}) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			case "presence.set":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
-					return nil
-				}
-				if !admitted {
-					continue
-				}
-				if !syncState.isLive() {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				if reqServerID != "" && reqServerID != serverID {
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeServerNotFound, "server not found", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					continue
 				}
-				status, activity, ok := presenceSetData(envelope.Data)
+				status, activity, ok := presenceSetData(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeMalformedRequest, "malformed request", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeMalformedRequest, "malformed request", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -514,14 +645,14 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				if err != nil {
 					switch {
 					case errors.Is(err, ErrPresenceRateLimited):
-						if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeRateLimited, "rate limited", true, nil) {
-							coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeRateLimited, "rate limited", true, 1000, nil) {
+							coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 							return nil
 						}
 					case errors.Is(err, ErrInvalidPresence):
 						malformedCommands++
-						if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid presence", false, nil) {
-							coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeInvalidParameters, "invalid presence", false, 0, nil) {
+							coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 							return nil
 						}
 						if malformedCommands >= websocketMalformedCommandLimit {
@@ -529,54 +660,43 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 							return nil
 						}
 					case errors.Is(err, ErrCommandQueueFull), errors.Is(err, context.DeadlineExceeded):
-						if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeOverloaded, "server overloaded", true, nil) {
-							coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeOverloaded, "server overloaded", true, 1000, nil) {
+							coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 							return nil
 						}
 					case errors.Is(err, ErrConnectionNotActive), errors.Is(err, ErrConnectionUnauthorized):
 						response.release()
-						coordinator.BeginDisconnect(ref, websocketCloseExpired, "unauthorized")
+						coordinator.BeginDisconnect(ref, websocketCloseRevoked, "unauthorized")
 						return nil
 					default:
-						if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInternal, "presence update failed", true, nil) {
-							coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+						if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeInternal, "presence update failed", false, 0, nil) {
+							coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 							return nil
 						}
 					}
 					continue
 				}
-				if !pump.EnqueueResponse(response, webSocketPresenceUpdatedFrame(envelope.RequestID, result.CommandID)) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				meta := &WSFrameMeta{
+					ServerID:  reqServerID,
+					CommandID: commandIDText(result.CommandID),
+					TS:        time.Now().UnixMilli(),
+				}
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, meta, struct{}{}) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			case "voice.join":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
+				if ok, fatal := requireVoiceServerReady(coordinator, ref, pump, response, syncState, frame, serverID, voice, &malformedCommands); fatal {
 					return nil
-				}
-				if !admitted {
+				} else if !ok {
 					continue
 				}
-				if !syncState.isLive() {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				if voice == nil {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "voice unavailable", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				req, ok := parseVoiceJoinData(envelope.Data)
+				req, ok := parseVoiceJoinData(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid voice.join payload", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid voice.join payload", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -590,43 +710,31 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				reply, err := voice.JoinVoiceWS(commandCtx, ref, sourceIPText, req)
 				cancel()
 				if err != nil {
-					if handleVoiceCommandError(coordinator, ref, pump, response, envelope.RequestID, envelope.Type, err) {
+					if handleVoiceCommandError(coordinator, ref, pump, response, frame.ID, frame.Name, serverID, err) {
 						return nil
 					}
 					continue
 				}
-				if !pump.EnqueueResponse(response, webSocketVoiceJoinFrame(envelope.RequestID, reply)) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{
+					ServerID:  serverID,
+					CommandID: commandIDText(reply.CommandID),
+					TS:        time.Now().UnixMilli(),
+				}, reply) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			case "voice.attach":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
+				if ok, fatal := requireVoiceServerReady(coordinator, ref, pump, response, syncState, frame, serverID, voice, &malformedCommands); fatal {
 					return nil
-				}
-				if !admitted {
+				} else if !ok {
 					continue
 				}
-				if !syncState.isLive() {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				if voice == nil {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "voice unavailable", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				req, ok := parseVoiceSessionOnlyData(envelope.Data)
+				req, ok := parseVoiceAttachData(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid voice.attach payload", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid voice.attach payload", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -637,46 +745,34 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				}
 				malformedCommands = 0
 				commandCtx, cancel := context.WithTimeout(context.Background(), websocketCommandTimeout)
-				reply, err := voice.AttachVoiceWS(commandCtx, ref, VoiceAttachRequest{VoiceSessionID: req})
+				reply, err := voice.AttachVoiceWS(commandCtx, ref, req)
 				cancel()
 				if err != nil {
-					if handleVoiceCommandError(coordinator, ref, pump, response, envelope.RequestID, envelope.Type, err) {
+					if handleVoiceCommandError(coordinator, ref, pump, response, frame.ID, frame.Name, serverID, err) {
 						return nil
 					}
 					continue
 				}
-				if !pump.EnqueueResponse(response, webSocketVoiceAttachFrame(envelope.RequestID, reply)) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{
+					ServerID:  serverID,
+					CommandID: commandIDText(reply.CommandID),
+					TS:        time.Now().UnixMilli(),
+				}, reply) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			case "voice.leave":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
+				if ok, fatal := requireVoiceServerReady(coordinator, ref, pump, response, syncState, frame, serverID, voice, &malformedCommands); fatal {
 					return nil
-				}
-				if !admitted {
+				} else if !ok {
 					continue
 				}
-				if !syncState.isLive() {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				if voice == nil {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "voice unavailable", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				req, ok := parseVoiceSessionOnlyData(envelope.Data)
+				req, ok := parseVoiceLeaveData(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid voice.leave payload", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid voice.leave payload", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -687,46 +783,34 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				}
 				malformedCommands = 0
 				commandCtx, cancel := context.WithTimeout(context.Background(), websocketCommandTimeout)
-				err := voice.LeaveVoiceWS(commandCtx, ref, VoiceLeaveRequest{VoiceSessionID: req})
+				cmdID, err := voice.LeaveVoiceWS(commandCtx, ref, req)
 				cancel()
 				if err != nil {
-					if handleVoiceCommandError(coordinator, ref, pump, response, envelope.RequestID, envelope.Type, err) {
+					if handleVoiceCommandError(coordinator, ref, pump, response, frame.ID, frame.Name, serverID, err) {
 						return nil
 					}
 					continue
 				}
-				if !pump.EnqueueResponse(response, webSocketVoiceLeaveFrame(envelope.RequestID)) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{
+					ServerID:  serverID,
+					CommandID: commandIDText(cmdID),
+					TS:        time.Now().UnixMilli(),
+				}, struct{}{}) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			case "voice.state.set":
-				response, admitted, fatal := reserveWSCommand(coordinator, ref, pump, requestIDs, commands, envelope, &rateLimitViolations)
-				if fatal {
+				if ok, fatal := requireVoiceServerReady(coordinator, ref, pump, response, syncState, frame, serverID, voice, &malformedCommands); fatal {
 					return nil
-				}
-				if !admitted {
+				} else if !ok {
 					continue
 				}
-				if !syncState.isLive() {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeSyncIncomplete, "sync incomplete", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				if voice == nil {
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeUnavailable, "voice unavailable", true, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
-						return nil
-					}
-					continue
-				}
-				req, ok := parseVoiceStateSetData(envelope.Data)
+				req, ok := parseVoiceStateSetData(frame.Body)
 				if !ok {
 					malformedCommands++
-					if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeInvalidParameters, "invalid voice.state.set payload", false, nil) {
-						coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+					if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeInvalidParameters, "invalid voice.state.set payload", false, 0, nil) {
+						coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 						return nil
 					}
 					if malformedCommands >= websocketMalformedCommandLimit {
@@ -740,17 +824,22 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 				reply, err := voice.SetVoiceStateWS(commandCtx, ref, req)
 				cancel()
 				if err != nil {
-					if handleVoiceCommandError(coordinator, ref, pump, response, envelope.RequestID, envelope.Type, err) {
+					if handleVoiceCommandError(coordinator, ref, pump, response, frame.ID, frame.Name, serverID, err) {
 						return nil
 					}
 					continue
 				}
-				if !pump.EnqueueResponse(response, webSocketVoiceStateSetFrame(envelope.RequestID, reply)) {
-					coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+				if !enqueueWSOK(pump, response, frame.ID, frame.Name, &WSFrameMeta{
+					ServerID:  serverID,
+					CommandID: commandIDText(reply.CommandID),
+					TS:        time.Now().UnixMilli(),
+				}, reply) {
+					coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 					return nil
 				}
 
 			default:
+				response.release()
 				coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
 				return nil
 			}
@@ -758,30 +847,155 @@ func WebSocketHandlerWithVoice(authenticator WebSocketAuthenticator, coordinator
 	}
 }
 
-// reserveWSCommand validates request_id, reserves one bounded response slot,
-// and applies the per-connection command rate limiter.
-func reserveWSCommand(coordinator *ConnectionCoordinator, ref ControlConnectionRef, pump *webSocketWritePump, tracker *webSocketRequestTracker, limiter *webSocketCommandLimiter, envelope webSocketClientEnvelope, rateLimitViolations *int) (slot *webSocketResponseSlot, admitted, fatal bool) {
-	if !requestIDPattern.MatchString(envelope.RequestID) {
+func requireVoiceServerReady(
+	coordinator *ConnectionCoordinator,
+	ref ControlConnectionRef,
+	pump *webSocketWritePump,
+	response *webSocketResponseSlot,
+	syncState *wsSyncState,
+	frame WSFrame,
+	serverID string,
+	voice VoiceCommandHandler,
+	malformedCommands *int,
+) (ok, fatal bool) {
+	reqServerID := ""
+	if frame.Meta != nil {
+		reqServerID = frame.Meta.ServerID
+	}
+	if reqServerID == "" {
+		*malformedCommands++
+		if !enqueueWSError(pump, response, frame.ID, frame.Name, "", api.CodeInvalidParameters, "meta.server_id is required", false, 0, map[string]any{"fields": map[string]string{"server_id": "is required"}}) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+			return false, true
+		}
+		if *malformedCommands >= websocketMalformedCommandLimit {
+			coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
+			return false, true
+		}
+		return false, false
+	}
+	if reqServerID != serverID {
+		if !enqueueWSError(pump, response, frame.ID, frame.Name, reqServerID, api.CodeServerNotFound, "server not found", false, 0, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+			return false, true
+		}
+		return false, false
+	}
+	if !syncState.isLive() {
+		if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeSyncResyncRequired, "sync subscription required", true, 0, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+			return false, true
+		}
+		return false, false
+	}
+	if voice == nil {
+		if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeUnavailable, "voice unavailable", true, 1000, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
+			return false, true
+		}
+		return false, false
+	}
+	return true, false
+}
+
+// checkWebSocketOrigin enforces Origin rules before WebSocket upgrade. Native
+// clients with no Origin header are always permitted; browser requests require
+// either same-origin (when allowed is empty) or an explicit match in allowed.
+func checkWebSocketOrigin(r *http.Request, allowed []string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	if len(allowed) == 0 {
+		return strings.EqualFold(parsed.Host, r.Host)
+	}
+	normalized := strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+	for _, entry := range allowed {
+		if entry == "*" || entry == normalized {
+			return true
+		}
+	}
+	return false
+}
+
+func authUpdateTerminalError(err error) (code, msg string, closeCode int, closeReason string) {
+	switch {
+	case errors.Is(err, ErrWSTokenExpired):
+		return api.CodeTokenExpired, "access token expired", websocketCloseExpired, "token_expired"
+	case errors.Is(err, ErrWSAccountBanned):
+		return api.CodeAccountBanned, "account is banned", websocketCloseRevoked, "banned"
+	case errors.Is(err, ErrWSRemoteAccountUnavailable):
+		return api.CodeRemoteAccountUnavailable, "remote account unavailable", websocketCloseRevoked, "remote_account_unavailable"
+	case errors.Is(err, ErrWSMethodDisabled):
+		return api.CodeMethodDisabled, "authentication method disabled", websocketCloseRevoked, "method_disabled"
+	case errors.Is(err, ErrWSAuthRevoked):
+		return api.CodeUnauthorized, "authentication revoked", websocketCloseRevoked, "auth_revoked"
+	default:
+		return api.CodeUnauthorized, "unauthorized", websocketCloseRevoked, "unauthorized"
+	}
+}
+
+type reserveOutcome uint8
+
+const (
+	reserveOK reserveOutcome = iota
+	reserveDuplicate
+	reserveTooManyInflight
+)
+
+// reserveWSCommand validates frame.ID, distinguishes duplicate active IDs (4000)
+// from exceeding max_inflight_commands (op:"err" sync.too_many_inflight), and
+// enforces the per-connection command rate limiter.
+func reserveWSCommand(
+	coordinator *ConnectionCoordinator,
+	ref ControlConnectionRef,
+	pump *webSocketWritePump,
+	tracker *webSocketRequestTracker,
+	limiter *webSocketCommandLimiter,
+	frame WSFrame,
+	rateLimitViolations *int,
+) (slot *webSocketResponseSlot, admitted, fatal bool) {
+	if !requestIDPattern.MatchString(frame.ID) {
 		coordinator.BeginDisconnect(ref, websocketCloseProtocol, "protocol error")
 		return nil, false, true
 	}
-	if !tracker.Reserve(envelope.RequestID) {
+	serverID := ""
+	if frame.Meta != nil {
+		serverID = frame.Meta.ServerID
+	}
+	switch tracker.Reserve(frame.ID) {
+	case reserveDuplicate:
 		coordinator.BeginDisconnect(ref, websocketCloseProtocol, "duplicate request id")
 		return nil, false, true
+	case reserveTooManyInflight:
+		errFrame := mustEncodeWSError(frame.ID, frame.Name, serverID, api.CodeSyncTooManyInflight, "too many inflight commands", true, 500, nil)
+		if !pump.EnqueueOverflowError(errFrame) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "response lane full")
+			return nil, false, true
+		}
+		return nil, false, false
 	}
-	response := pump.ReserveResponse(tracker, envelope.RequestID)
+	response := pump.ReserveResponse(tracker, frame.ID)
 	if response == nil {
-		coordinator.BeginDisconnect(ref, websocketCloseSlow, "response lane full")
-		return nil, false, true
+		errFrame := mustEncodeWSError(frame.ID, frame.Name, serverID, api.CodeSyncTooManyInflight, "too many inflight commands", true, 500, nil)
+		if !pump.EnqueueOverflowError(errFrame) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "response lane full")
+			return nil, false, true
+		}
+		return nil, false, false
 	}
 	if !limiter.Allow() {
 		*rateLimitViolations++
-		if !enqueueCommandError(pump, response, envelope.RequestID, envelope.Type, api.CodeRateLimited, "rate limited", true, nil) {
-			coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+		if !enqueueWSError(pump, response, frame.ID, frame.Name, serverID, api.CodeRateLimited, "rate limited", true, 1000, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 			return nil, false, true
 		}
 		if *rateLimitViolations >= websocketRateLimitCloseLimit {
-			coordinator.BeginDisconnect(ref, websocketCloseAbuse, "command rate limited")
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "command rate limited")
 			return nil, false, true
 		}
 		return nil, false, false
@@ -790,12 +1004,17 @@ func reserveWSCommand(coordinator *ConnectionCoordinator, ref ControlConnectionR
 	return response, true, false
 }
 
-// handleVoiceCommandError maps voice signaling failures to correlated
-// command.error frames or terminal auth close when the connection expired.
-func handleVoiceCommandError(coordinator *ConnectionCoordinator, ref ControlConnectionRef, pump *webSocketWritePump, response *webSocketResponseSlot, requestID, commandType string, err error) bool {
+func handleVoiceCommandError(
+	coordinator *ConnectionCoordinator,
+	ref ControlConnectionRef,
+	pump *webSocketWritePump,
+	response *webSocketResponseSlot,
+	requestID, commandName, serverID string,
+	err error,
+) bool {
 	if cmdErr, ok := errors.AsType[*WSCommandError](err); ok {
-		if !enqueueCommandError(pump, response, requestID, commandType, cmdErr.Code, cmdErr.Message, cmdErr.Retryable, cmdErr.Data) {
-			coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+		if !enqueueWSError(pump, response, requestID, commandName, serverID, cmdErr.Code, cmdErr.Message, cmdErr.Retryable, cmdErr.RetryAfterMS, cmdErr.Details) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 			return true
 		}
 		return false
@@ -803,31 +1022,29 @@ func handleVoiceCommandError(coordinator *ConnectionCoordinator, ref ControlConn
 	switch {
 	case errors.Is(err, ErrConnectionNotActive), errors.Is(err, ErrConnectionUnauthorized):
 		response.release()
-		coordinator.BeginDisconnect(ref, websocketCloseExpired, "unauthorized")
+		coordinator.BeginDisconnect(ref, websocketCloseRevoked, "unauthorized")
 		return true
 	case errors.Is(err, ErrCommandQueueFull), errors.Is(err, context.DeadlineExceeded):
-		if !enqueueCommandError(pump, response, requestID, commandType, api.CodeOverloaded, "server overloaded", true, nil) {
-			coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+		if !enqueueWSError(pump, response, requestID, commandName, serverID, api.CodeOverloaded, "server overloaded", true, 1000, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 			return true
 		}
 		return false
 	default:
-		if !enqueueCommandError(pump, response, requestID, commandType, api.CodeInternal, "voice command failed", true, nil) {
-			coordinator.BeginDisconnect(ref, websocketCloseSlow, "writer unavailable")
+		if !enqueueWSError(pump, response, requestID, commandName, serverID, api.CodeInternal, "voice command failed", false, 0, nil) {
+			coordinator.BeginDisconnect(ref, websocketCloseBackpressure, "writer unavailable")
 			return true
 		}
 		return false
 	}
 }
 
-// wsSyncState coordinates the sync FSM between the WS read loop and async
-// EventBus resync downgrades (visibility_changed / slow_consumer).
 type wsSyncState struct {
 	mu                       sync.Mutex
 	phase                    syncPhase
-	currentSyncID            uint64
+	currentSubGen            uint64
 	resyncRounds             int
-	resyncTriggeredForSyncID uint64
+	resyncTriggeredForSubGen uint64
 }
 
 func (s *wsSyncState) isLive() bool {
@@ -845,20 +1062,20 @@ func newWebSocketRequestTracker() *webSocketRequestTracker {
 	return &webSocketRequestTracker{used: make(map[string]struct{}, MaxWebSocketResponseItems)}
 }
 
-func (t *webSocketRequestTracker) Reserve(requestID string) bool {
+func (t *webSocketRequestTracker) Reserve(requestID string) reserveOutcome {
 	if t == nil {
-		return false
+		return reserveTooManyInflight
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.used) >= MaxWebSocketResponseItems {
-		return false
-	}
 	if _, exists := t.used[requestID]; exists {
-		return false
+		return reserveDuplicate
+	}
+	if len(t.used) >= MaxWebSocketResponseItems {
+		return reserveTooManyInflight
 	}
 	t.used[requestID] = struct{}{}
-	return true
+	return reserveOK
 }
 
 func (t *webSocketRequestTracker) Release(requestID string) {
@@ -867,12 +1084,6 @@ func (t *webSocketRequestTracker) Release(requestID string) {
 		delete(t.used, requestID)
 		t.mu.Unlock()
 	}
-}
-
-type webSocketClientEnvelope struct {
-	Type      string          `json:"type"`
-	RequestID string          `json:"request_id"`
-	Data      json.RawMessage `json:"data"`
 }
 
 type webSocketCommandLimiter struct {
@@ -908,12 +1119,16 @@ func (l *webSocketCommandLimiter) Allow() bool {
 	return true
 }
 
+// syncDeadline manages the hello/resync timeout timer cleanly across multiple
+// Live <-> ResyncRequired cycles. Cancel disarms the active timer without
+// closing the object so subsequent RequireResync cycles always arm fresh timers;
+// Close permanently disables it when the connection exits.
 type syncDeadline struct {
 	mu          sync.Mutex
 	coordinator *ConnectionCoordinator
 	ref         ControlConnectionRef
 	timer       *time.Timer
-	stopped     bool
+	closed      bool
 	revision    uint64
 }
 
@@ -927,7 +1142,7 @@ func (d *syncDeadline) Schedule(after time.Duration) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.stopped {
+	if d.closed {
 		return
 	}
 	if d.timer != nil {
@@ -943,20 +1158,36 @@ func (d *syncDeadline) Schedule(after time.Duration) {
 func (d *syncDeadline) expire(revision uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.stopped && d.revision == revision {
+	if !d.closed && d.revision == revision {
 		d.coordinator.BeginDisconnect(d.ref, websocketCloseSync, "sync timeout")
 	}
 }
 
-func (d *syncDeadline) Stop() {
+// Cancel disarms any pending sync timer without permanently disabling Schedule.
+func (d *syncDeadline) Cancel() {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
-	d.stopped = true
 	d.revision++
 	if d.timer != nil {
 		d.timer.Stop()
+		d.timer = nil
+	}
+	d.mu.Unlock()
+}
+
+// Close permanently stops the sync timer during connection teardown.
+func (d *syncDeadline) Close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.closed = true
+	d.revision++
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
 	}
 	d.mu.Unlock()
 }
@@ -1048,23 +1279,21 @@ func runWebSocketPings(pump *webSocketWritePump, stop <-chan struct{}) {
 	}
 }
 
-type syncHelloPayload struct {
-	SyncID          uint64
+type syncSubscribePayload struct {
 	Cursor          string
 	InitialPresence *Presence
 }
 
-func parseSyncHelloData(data json.RawMessage) (syncHelloPayload, bool) {
+func parseSyncSubscribeBody(body json.RawMessage) (syncSubscribePayload, bool) {
 	var raw struct {
-		SyncID          *uint64 `json:"sync_id"`
 		Cursor          *string `json:"cursor"`
 		InitialPresence *struct {
 			Status   *string           `json:"status"`
 			Activity *PresenceActivity `json:"activity"`
 		} `json:"initial_presence"`
 	}
-	if len(data) == 0 || json.Unmarshal(data, &raw) != nil || raw.SyncID == nil {
-		return syncHelloPayload{}, false
+	if len(body) == 0 || json.Unmarshal(body, &raw) != nil {
+		return syncSubscribePayload{}, false
 	}
 	cursor := ""
 	if raw.Cursor != nil {
@@ -1073,7 +1302,7 @@ func parseSyncHelloData(data json.RawMessage) (syncHelloPayload, bool) {
 	var initial *Presence
 	if raw.InitialPresence != nil {
 		if raw.InitialPresence.Status == nil {
-			return syncHelloPayload{}, false
+			return syncSubscribePayload{}, false
 		}
 		p := Presence{
 			Status:   *raw.InitialPresence.Status,
@@ -1081,92 +1310,117 @@ func parseSyncHelloData(data json.RawMessage) (syncHelloPayload, bool) {
 		}
 		initial = &p
 	}
-	return syncHelloPayload{
-		SyncID:          *raw.SyncID,
+	return syncSubscribePayload{
 		Cursor:          cursor,
 		InitialPresence: initial,
 	}, true
 }
 
-func authUpdateToken(data json.RawMessage) (string, bool) {
+func authUpdateToken(body json.RawMessage) (string, bool) {
 	var update struct {
 		AccessToken string `json:"access_token"`
 	}
-	if len(data) == 0 || json.Unmarshal(data, &update) != nil || update.AccessToken == "" {
+	if len(body) == 0 || json.Unmarshal(body, &update) != nil || update.AccessToken == "" {
 		return "", false
 	}
 	return update.AccessToken, true
 }
 
-func presenceSetData(data json.RawMessage) (string, *PresenceActivity, bool) {
+func presenceSetData(body json.RawMessage) (string, *PresenceActivity, bool) {
 	var set struct {
 		Status   *string           `json:"status"`
 		Activity *PresenceActivity `json:"activity"`
 	}
-	if len(data) == 0 || json.Unmarshal(data, &set) != nil || set.Status == nil {
+	if len(body) == 0 || json.Unmarshal(body, &set) != nil || set.Status == nil {
 		return "", nil, false
 	}
 	return *set.Status, clonePresenceActivity(set.Activity), true
 }
 
-func parseVoiceJoinData(data json.RawMessage) (VoiceJoinRequest, bool) {
+func parseVoiceJoinData(body json.RawMessage) (VoiceJoinRequest, bool) {
 	var raw struct {
-		ChannelID              string `json:"channel_id"`
-		ExpectedVoiceSessionID string `json:"expected_voice_session_id"`
-		ForceNew               bool   `json:"force_new"`
-		SelfMuted              *bool  `json:"self_muted"`
-		SelfDeafened           *bool  `json:"self_deafened"`
+		ChannelID    string `json:"channel_id"`
+		ForceNew     bool   `json:"force_new"`
+		SelfMuted    *bool  `json:"self_muted"`
+		SelfDeafened *bool  `json:"self_deafened"`
 	}
-	if len(data) == 0 || json.Unmarshal(data, &raw) != nil || raw.ChannelID == "" {
+	if len(body) == 0 || json.Unmarshal(body, &raw) != nil || raw.ChannelID == "" {
 		return VoiceJoinRequest{}, false
 	}
 	channelID, err := strconv.ParseInt(raw.ChannelID, 10, 64)
 	if err != nil || channelID <= 0 || strconv.FormatInt(channelID, 10) != raw.ChannelID {
 		return VoiceJoinRequest{}, false
 	}
-	if raw.ExpectedVoiceSessionID != "" {
-		if _, ok := parseHex16(raw.ExpectedVoiceSessionID); !ok {
-			return VoiceJoinRequest{}, false
-		}
-	}
 	return VoiceJoinRequest{
-		ChannelID:              channelID,
-		ExpectedVoiceSessionID: raw.ExpectedVoiceSessionID,
-		ForceNew:               raw.ForceNew,
-		SelfMuted:              raw.SelfMuted,
-		SelfDeafened:           raw.SelfDeafened,
+		ChannelID:    channelID,
+		ForceNew:     raw.ForceNew,
+		SelfMuted:    raw.SelfMuted,
+		SelfDeafened: raw.SelfDeafened,
 	}, true
 }
 
-func parseVoiceStateSetData(data json.RawMessage) (VoiceStateSetRequest, bool) {
-	var raw struct {
-		SelfMuted    *bool `json:"self_muted"`
-		SelfDeafened *bool `json:"self_deafened"`
-	}
-	if len(data) == 0 || json.Unmarshal(data, &raw) != nil || raw.SelfMuted == nil || raw.SelfDeafened == nil {
-		return VoiceStateSetRequest{}, false
-	}
-	normalized := (VoiceSelfState{
-		SelfMuted:    *raw.SelfMuted,
-		SelfDeafened: *raw.SelfDeafened,
-	}).Normalized()
-	return VoiceStateSetRequest{
-		SelfMuted:    normalized.SelfMuted,
-		SelfDeafened: normalized.SelfDeafened,
-	}, true
-}
-
-func parseVoiceSessionOnlyData(data json.RawMessage) (string, bool) {
+func parseVoiceAttachData(body json.RawMessage) (VoiceAttachRequest, bool) {
 	var raw struct {
 		VoiceSessionID string `json:"voice_session_id"`
+		SelfMuted      *bool  `json:"self_muted"`
+		SelfDeafened   *bool  `json:"self_deafened"`
 	}
-	if len(data) == 0 || json.Unmarshal(data, &raw) != nil {
-		return "", false
+	if len(body) == 0 || json.Unmarshal(body, &raw) != nil {
+		return VoiceAttachRequest{}, false
 	}
 	if _, ok := parseHex16(raw.VoiceSessionID); !ok {
-		return "", false
+		return VoiceAttachRequest{}, false
 	}
-	return raw.VoiceSessionID, true
+	return VoiceAttachRequest{
+		VoiceSessionID: raw.VoiceSessionID,
+		SelfMuted:      raw.SelfMuted,
+		SelfDeafened:   raw.SelfDeafened,
+	}, true
+}
+
+func parseVoiceLeaveData(body json.RawMessage) (VoiceLeaveRequest, bool) {
+	if len(body) == 0 {
+		return VoiceLeaveRequest{}, true
+	}
+	var raw struct {
+		VoiceSessionID *string `json:"voice_session_id"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return VoiceLeaveRequest{}, false
+	}
+	if raw.VoiceSessionID == nil || *raw.VoiceSessionID == "" {
+		return VoiceLeaveRequest{}, true
+	}
+	if _, ok := parseHex16(*raw.VoiceSessionID); !ok {
+		return VoiceLeaveRequest{}, false
+	}
+	return VoiceLeaveRequest{VoiceSessionID: *raw.VoiceSessionID}, true
+}
+
+func parseVoiceStateSetData(body json.RawMessage) (VoiceStateSetRequest, bool) {
+	var raw struct {
+		VoiceSessionID *string `json:"voice_session_id"`
+		SelfMuted      *bool   `json:"self_muted"`
+		SelfDeafened   *bool   `json:"self_deafened"`
+	}
+	if len(body) == 0 || json.Unmarshal(body, &raw) != nil {
+		return VoiceStateSetRequest{}, false
+	}
+	if raw.SelfMuted == nil && raw.SelfDeafened == nil {
+		return VoiceStateSetRequest{}, false
+	}
+	sessionID := ""
+	if raw.VoiceSessionID != nil && *raw.VoiceSessionID != "" {
+		if _, ok := parseHex16(*raw.VoiceSessionID); !ok {
+			return VoiceStateSetRequest{}, false
+		}
+		sessionID = *raw.VoiceSessionID
+	}
+	return VoiceStateSetRequest{
+		VoiceSessionID: sessionID,
+		SelfMuted:      raw.SelfMuted,
+		SelfDeafened:   raw.SelfDeafened,
+	}, true
 }
 
 func parseHex16(raw string) ([16]byte, bool) {
@@ -1181,214 +1435,76 @@ func parseHex16(raw string) ([16]byte, bool) {
 }
 
 func webSocketReadyFrame(ref ControlConnectionRef, accessExpiresAt, serverTime int64) []byte {
-	expiresIn := accessExpiresAt - serverTime
-	if expiresIn < 0 {
-		expiresIn = 0
-	}
-	encoded, _ := json.Marshal(struct {
-		Type string `json:"type"`
-		Data struct {
-			ControlConnectionID string `json:"control_connection_id"`
-			AccessExpiresInMS   int64  `json:"access_expires_in_ms"`
-			AccessExpiresAt     int64  `json:"access_expires_at"`
-			ServerTime          int64  `json:"server_time"`
-		} `json:"data"`
+	expiresIn := max(accessExpiresAt-serverTime, int64(0))
+	encoded, _ := encodeWSFrame("event", "", "connection.ready", &WSFrameMeta{
+		TS: serverTime,
+	}, struct {
+		ControlConnectionID string `json:"control_connection_id"`
+		AccessExpiresInMS   int64  `json:"access_expires_in_ms"`
+		AccessExpiresAt     int64  `json:"access_expires_at"`
+		ServerTime          int64  `json:"server_time"`
 	}{
-		Type: "connection.ready",
-		Data: struct {
-			ControlConnectionID string `json:"control_connection_id"`
-			AccessExpiresInMS   int64  `json:"access_expires_in_ms"`
-			AccessExpiresAt     int64  `json:"access_expires_at"`
-			ServerTime          int64  `json:"server_time"`
-		}{
-			ControlConnectionID: ref.IDHex(),
-			AccessExpiresInMS:   expiresIn,
-			AccessExpiresAt:     accessExpiresAt,
-			ServerTime:          serverTime,
-		},
+		ControlConnectionID: ref.IDHex(),
+		AccessExpiresInMS:   expiresIn,
+		AccessExpiresAt:     accessExpiresAt,
+		ServerTime:          serverTime,
 	})
 	return encoded
 }
 
-func webSocketSyncRequiredFrame(syncID uint64, reason string, jitterMS int) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type string `json:"type"`
-		Data struct {
-			SyncID   uint64 `json:"sync_id"`
-			Reason   string `json:"reason"`
-			JitterMS int    `json:"jitter_ms,omitempty"`
-		} `json:"data"`
+func webSocketSyncRequiredFrame(serverID, streamEpoch, reason string, jitterMS int, ts int64) []byte {
+	encoded, _ := encodeWSFrame("event", "", "sync.required", &WSFrameMeta{
+		ServerID:    serverID,
+		StreamEpoch: streamEpoch,
+		TS:          ts,
+	}, struct {
+		Reason   string `json:"reason"`
+		JitterMS int    `json:"jitter_ms"`
 	}{
-		Type: "sync.required",
-		Data: struct {
-			SyncID   uint64 `json:"sync_id"`
-			Reason   string `json:"reason"`
-			JitterMS int    `json:"jitter_ms,omitempty"`
-		}{SyncID: syncID, Reason: reason, JitterMS: jitterMS},
-	})
-	return encoded
-}
-
-func webSocketAuthUpdatedFrame(requestID string, accessExpiresAt, serverTime int64) []byte {
-	expiresIn := accessExpiresAt - serverTime
-	if expiresIn < 0 {
-		expiresIn = 0
-	}
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType       string `json:"command_type"`
-			AccessExpiresInMS int64  `json:"access_expires_in_ms"`
-			AccessExpiresAt   int64  `json:"access_expires_at"`
-			ServerTime        int64  `json:"server_time"`
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType       string `json:"command_type"`
-			AccessExpiresInMS int64  `json:"access_expires_in_ms"`
-			AccessExpiresAt   int64  `json:"access_expires_at"`
-			ServerTime        int64  `json:"server_time"`
-		}{
-			CommandType:       "auth.update",
-			AccessExpiresInMS: expiresIn,
-			AccessExpiresAt:   accessExpiresAt,
-			ServerTime:        serverTime,
-		},
-	})
-	return encoded
-}
-
-func webSocketPresenceUpdatedFrame(requestID string, commandID int64) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-			CommandID   string `json:"command_id"`
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-			CommandID   string `json:"command_id"`
-		}{CommandType: "presence.set", CommandID: strconv.FormatInt(commandID, 10)},
-	})
-	return encoded
-}
-
-func webSocketVoiceJoinFrame(requestID string, reply VoiceJoinReply) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-			VoiceJoinReply
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-			VoiceJoinReply
-		}{CommandType: "voice.join", VoiceJoinReply: reply},
-	})
-	return encoded
-}
-
-func webSocketVoiceAttachFrame(requestID string, reply VoiceAttachReply) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-			VoiceAttachReply
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-			VoiceAttachReply
-		}{CommandType: "voice.attach", VoiceAttachReply: reply},
-	})
-	return encoded
-}
-
-func webSocketVoiceLeaveFrame(requestID string) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-		}{CommandType: "voice.leave"},
-	})
-	return encoded
-}
-
-func webSocketVoiceStateSetFrame(requestID string, reply VoiceStateSetReply) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-			VoiceStateSetReply
-		} `json:"data"`
-	}{
-		Type:      "command.ok",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-			VoiceStateSetReply
-		}{CommandType: "voice.state.set", VoiceStateSetReply: reply},
+		Reason:   reason,
+		JitterMS: jitterMS,
 	})
 	return encoded
 }
 
 func webSocketAuthRevokedFrame(reason string) []byte {
-	encoded, _ := json.Marshal(struct {
-		Type string `json:"type"`
-		Data struct {
-			Reason string `json:"reason"`
-		} `json:"data"`
-	}{Type: "auth.revoked", Data: struct {
+	encoded, _ := encodeWSFrame("event", "", "auth.revoked", &WSFrameMeta{
+		TS: time.Now().UnixMilli(),
+	}, struct {
 		Reason string `json:"reason"`
-	}{Reason: reason}})
+	}{Reason: reason})
 	return encoded
 }
 
-func enqueueCommandError(pump *webSocketWritePump, response *webSocketResponseSlot, requestID, commandType, code, message string, retryable bool, data any) bool {
-	encoded, err := json.Marshal(struct {
-		Type      string `json:"type"`
-		RequestID string `json:"request_id"`
-		Data      struct {
-			CommandType string `json:"command_type"`
-			Code        string `json:"code"`
-			Message     string `json:"message"`
-			Retryable   bool   `json:"retryable"`
-			Data        any    `json:"data,omitempty"`
-		} `json:"data"`
-	}{
-		Type:      "command.error",
-		RequestID: requestID,
-		Data: struct {
-			CommandType string `json:"command_type"`
-			Code        string `json:"code"`
-			Message     string `json:"message"`
-			Retryable   bool   `json:"retryable"`
-			Data        any    `json:"data,omitempty"`
-		}{CommandType: commandType, Code: code, Message: message, Retryable: retryable, Data: data},
+func enqueueWSOK(pump *webSocketWritePump, response *webSocketResponseSlot, id, name string, meta *WSFrameMeta, body any) bool {
+	encoded, err := encodeWSFrame("ok", id, name, meta, body)
+	if err != nil {
+		response.release()
+		return false
+	}
+	return pump.EnqueueResponse(response, encoded)
+}
+
+func enqueueWSError(pump *webSocketWritePump, response *webSocketResponseSlot, id, name, serverID, code, message string, retryable bool, retryAfterMS int64, details any) bool {
+	encoded := mustEncodeWSError(id, name, serverID, code, message, retryable, retryAfterMS, details)
+	return pump.EnqueueResponse(response, encoded)
+}
+
+func mustEncodeWSError(id, name, serverID, code, message string, retryable bool, retryAfterMS int64, details any) []byte {
+	var meta *WSFrameMeta
+	if serverID != "" {
+		meta = &WSFrameMeta{ServerID: serverID, TS: time.Now().UnixMilli()}
+	} else {
+		meta = &WSFrameMeta{TS: time.Now().UnixMilli()}
+	}
+	encoded, _ := encodeWSFrame("err", id, name, meta, WSErrorBody{
+		Code:         code,
+		Message:      message,
+		Retryable:    retryable,
+		RetryAfterMS: retryAfterMS,
+		Details:      details,
 	})
-	return err == nil && pump.EnqueueResponse(response, encoded)
+	return encoded
 }
 
 func requestSourceIP(r *http.Request) (netip.Addr, bool) {
@@ -1419,6 +1535,10 @@ func webSocketAuthenticationError(err error) error {
 		return api.NewRetryableError(api.CodeOverloaded, http.StatusServiceUnavailable, "control connection capacity reached", 2)
 	case errors.Is(err, ErrWSAccountBanned):
 		return api.NewError(api.CodeAccountBanned, http.StatusForbidden, "account is banned")
+	case errors.Is(err, ErrWSRemoteAccountUnavailable):
+		return api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
+	case errors.Is(err, ErrWSMethodDisabled):
+		return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
 	case errors.Is(err, ErrWSTokenExpired):
 		return api.NewError(api.CodeTokenExpired, http.StatusUnauthorized, "access token expired")
 	default:
@@ -1426,24 +1546,9 @@ func webSocketAuthenticationError(err error) error {
 	}
 }
 
-type webSocketWritePump struct {
-	conn *websocket.Conn
-
-	state         *webSocketStateLane
-	telemetry     *webSocketTelemetryLane
-	responses     *webSocketResponseLane
-	pings         chan struct{}
-	pongs         chan []byte
-	terminal      chan webSocketTerminal
-	terminalMu    sync.Mutex
-	terminalItems int
-	terminalBytes int
-	done          chan struct{}
-	force         sync.Once
-}
-
 type webSocketSyncConnection struct {
 	ref          ControlConnectionRef
+	serverID     string
 	pump         *webSocketWritePump
 	coordinator  *ConnectionCoordinator
 	syncState    *wsSyncState
@@ -1467,27 +1572,27 @@ func (c *webSocketSyncConnection) ClearStateLane() {
 	}
 }
 
-// RequireResync downgrades a Live connection into ResyncRequired for syncID,
-// clearing stale state-lane frames and enqueuing sync.required without killing
-// the WebSocket or voice session. Falls back to 4006 only if the write pump is
-// already dead.
-func (c *webSocketSyncConnection) RequireResync(syncID uint64, reason string, jitterMS int) {
+// RequireResync downgrades a Live connection into ResyncRequired for subGen,
+// resetting resyncRounds symmetrically to 0, re-arming the reusable syncDeadline
+// timer, clearing stale state-lane frames (while preserving queued command
+// replies), and enqueuing op:"event" name:"sync.required".
+func (c *webSocketSyncConnection) RequireResync(subGen uint64, reason string, jitterMS int, streamEpoch string) {
 	if c == nil || c.pump == nil || c.syncState == nil {
 		return
 	}
 	c.syncState.mu.Lock()
-	if syncID != c.syncState.currentSyncID {
+	if subGen != c.syncState.currentSubGen {
 		c.syncState.mu.Unlock()
 		return
 	}
 	c.syncState.phase = syncPhaseResyncRequired
-	c.syncState.resyncTriggeredForSyncID = syncID
-	c.syncState.resyncRounds = 1
+	c.syncState.resyncTriggeredForSubGen = subGen
+	c.syncState.resyncRounds = 0
 	if c.syncDeadline != nil {
 		c.syncDeadline.Schedule(websocketResyncTimeout)
 	}
 	c.pump.ClearStateLane()
-	enqueued := c.pump.Enqueue(webSocketSyncRequiredFrame(syncID, reason, jitterMS))
+	enqueued := c.pump.Enqueue(webSocketSyncRequiredFrame(c.serverID, streamEpoch, reason, jitterMS, time.Now().UnixMilli()))
 	c.syncState.mu.Unlock()
 	if !enqueued {
 		c.DisconnectSlowConsumer()
@@ -1498,7 +1603,26 @@ func (c *webSocketSyncConnection) DisconnectSlowConsumer() {
 	if c == nil || c.coordinator == nil {
 		return
 	}
-	c.coordinator.BeginDisconnect(c.ref, websocketCloseSlow, "slow consumer")
+	c.coordinator.BeginDisconnect(c.ref, websocketCloseBackpressure, "slow consumer")
+}
+
+// webSocketWritePump owns all writes to one WebSocket connection.
+// State events AND correlated command replies share a single FIFO ordered lane
+// so any state event published by a command is guaranteed to be written to TCP
+// strictly before that command's op:"ok" reply (eliminating priority inversion).
+type webSocketWritePump struct {
+	conn *websocket.Conn
+
+	ordered       *webSocketOrderedLane
+	telemetry     *webSocketTelemetryLane
+	pings         chan struct{}
+	pongs         chan []byte
+	terminal      chan webSocketTerminal
+	terminalMu    sync.Mutex
+	terminalItems int
+	terminalBytes int
+	done          chan struct{}
+	force         sync.Once
 }
 
 type webSocketTerminal struct {
@@ -1508,38 +1632,277 @@ type webSocketTerminal struct {
 	close  bool
 }
 
-type webSocketResponseLane struct {
-	mu    sync.Mutex
-	items int
-	bytes int
-	queue chan webSocketResponse
-}
-
-type webSocketResponse struct {
-	frame []byte
-	slot  *webSocketResponseSlot
-}
-
 type webSocketResponseSlot struct {
-	lane      *webSocketResponseLane
+	lane      *webSocketOrderedLane
 	tracker   *webSocketRequestTracker
 	requestID string
 	once      sync.Once
 }
 
-type webSocketStateLane struct {
-	mu     sync.Mutex
-	items  int
-	bytes  int
-	queue  []webSocketStateFrame
-	head   int
-	ready  chan struct{}
-	closed bool
+func (s *webSocketResponseSlot) release() {
+	if s == nil || s.lane == nil {
+		return
+	}
+	s.once.Do(func() {
+		s.lane.releaseReservedResponse()
+		s.tracker.Release(s.requestID)
+	})
 }
 
-type webSocketStateFrame struct {
-	item  StateQueueItem
-	bytes int
+// webSocketOrderedLane is a single FIFO queue carrying both state/control
+// events and command replies with separate capacity budgets.
+type webSocketOrderedLane struct {
+	mu              sync.Mutex
+	stateItems      int
+	stateBytes      int
+	respReserved    int
+	overflowPending int
+	queue           []webSocketOrderedFrame
+	head            int
+	ready           chan struct{}
+	closed          bool
+}
+
+type webSocketOrderedFrame struct {
+	item     StateQueueItem
+	bytes    int
+	overflow bool
+}
+
+func newWebSocketOrderedLane() *webSocketOrderedLane {
+	return &webSocketOrderedLane{ready: make(chan struct{}, 1)}
+}
+
+func (l *webSocketOrderedLane) reserveResponse() *webSocketResponseSlot {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.respReserved >= MaxWebSocketResponseItems {
+		return nil
+	}
+	l.respReserved++
+	return &webSocketResponseSlot{lane: l}
+}
+
+func (l *webSocketOrderedLane) releaseReservedResponse() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.respReserved > 0 {
+		l.respReserved--
+	}
+	l.mu.Unlock()
+}
+
+func (l *webSocketOrderedLane) enqueueResponse(slot *webSocketResponseSlot, frame []byte) bool {
+	if l == nil || slot == nil || slot.lane != l || len(frame) == 0 || len(frame) > maxWebSocketResponseFrameSize {
+		slot.release()
+		return false
+	}
+	copyFrame := append([]byte(nil), frame...)
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		slot.release()
+		return false
+	}
+	l.queue = append(l.queue, webSocketOrderedFrame{
+		item: StateQueueItem{
+			Frame:     copyFrame,
+			Policy:    StateDeliveryResponse,
+			OnWritten: slot.release,
+		},
+		bytes: len(copyFrame),
+	})
+	l.signalLocked()
+	l.mu.Unlock()
+	return true
+}
+
+func (l *webSocketOrderedLane) enqueueOverflowError(frame []byte) bool {
+	if l == nil || len(frame) == 0 || len(frame) > maxWebSocketResponseFrameSize {
+		return false
+	}
+	copyFrame := append([]byte(nil), frame...)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.overflowPending >= maxWebSocketInflightOverflow {
+		return false
+	}
+	l.overflowPending++
+	l.queue = append(l.queue, webSocketOrderedFrame{
+		item: StateQueueItem{
+			Frame:  copyFrame,
+			Policy: StateDeliveryResponse,
+		},
+		bytes:    len(copyFrame),
+		overflow: true,
+	})
+	l.signalLocked()
+	return true
+}
+
+func (l *webSocketOrderedLane) enqueueControl(frame []byte) bool {
+	return l.applyBatch(nil, []StateQueueItem{{Frame: frame, Policy: StateDeliveryControl}})
+}
+
+// clearState discards every unclaimed non-response frame currently queued in
+// the ordered lane without removing queued command replies.
+func (l *webSocketOrderedLane) clearState() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if !l.closed && l.head < len(l.queue) {
+		kept := l.queue[:0]
+		for _, frame := range l.queue[l.head:] {
+			if frame.item.Policy == StateDeliveryResponse {
+				kept = append(kept, frame)
+				continue
+			}
+			l.stateItems--
+			l.stateBytes -= frame.bytes
+		}
+		clear(l.queue[len(kept):])
+		l.queue = kept
+		l.head = 0
+	}
+	l.mu.Unlock()
+}
+
+func (l *webSocketOrderedLane) applyBatch(revoked []Scope, items []StateQueueItem) bool {
+	if l == nil || (len(items) != 0 && !stateItemBatchWithinLimits(items)) {
+		return false
+	}
+	batch := make([]webSocketOrderedFrame, len(items))
+	stateCount := 0
+	stateBytes := 0
+	for index, item := range cloneStateQueueItems(items) {
+		batch[index] = webSocketOrderedFrame{item: item, bytes: len(item.Frame)}
+		if item.Policy != StateDeliveryResponse {
+			stateCount++
+			stateBytes += len(item.Frame)
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	l.pruneLocked(revoked)
+	if l.stateItems+stateCount > MaxWebSocketStateItems || l.stateBytes+stateBytes > MaxWebSocketStateBytes {
+		return false
+	}
+	l.queue = append(l.queue, batch...)
+	l.stateItems += stateCount
+	l.stateBytes += stateBytes
+	if len(batch) > 0 {
+		l.signalLocked()
+	}
+	return true
+}
+
+func (l *webSocketOrderedLane) pruneLocked(revoked []Scope) {
+	if len(revoked) == 0 || l.head >= len(l.queue) {
+		return
+	}
+	revokedSet := scopesToSet(revoked)
+	kept := l.queue[:0]
+	for _, frame := range l.queue[l.head:] {
+		if frame.item.Policy == StateDeliveryVisibleAfter {
+			if _, remove := revokedSet[frame.item.Scope]; remove {
+				l.stateItems--
+				l.stateBytes -= frame.bytes
+				continue
+			}
+		}
+		kept = append(kept, frame)
+	}
+	clear(l.queue[len(kept):])
+	l.queue = kept
+	l.head = 0
+}
+
+func (l *webSocketOrderedLane) claim() (webSocketOrderedFrame, bool) {
+	if l == nil {
+		return webSocketOrderedFrame{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.head >= len(l.queue) {
+		return webSocketOrderedFrame{}, false
+	}
+	frame := l.queue[l.head]
+	l.queue[l.head] = webSocketOrderedFrame{}
+	l.head++
+	if l.head == len(l.queue) {
+		l.queue = l.queue[:0]
+		l.head = 0
+	} else if l.head >= MaxWebSocketStateItems/2 {
+		remaining := copy(l.queue, l.queue[l.head:])
+		clear(l.queue[remaining:])
+		l.queue = l.queue[:remaining]
+		l.head = 0
+	}
+	if l.head < len(l.queue) {
+		l.signalLocked()
+	}
+	return frame, true
+}
+
+func (l *webSocketOrderedLane) finish(frame webSocketOrderedFrame) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if frame.overflow {
+		if l.overflowPending > 0 {
+			l.overflowPending--
+		}
+	} else if frame.item.Policy != StateDeliveryResponse {
+		l.stateItems--
+		l.stateBytes -= frame.bytes
+	}
+	l.mu.Unlock()
+	if frame.item.OnWritten != nil {
+		frame.item.OnWritten()
+	}
+}
+
+func (l *webSocketOrderedLane) stop() {
+	if l == nil {
+		return
+	}
+	var callbacks []func()
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
+		for _, frame := range l.queue[l.head:] {
+			if frame.item.OnWritten != nil {
+				callbacks = append(callbacks, frame.item.OnWritten)
+			}
+		}
+		clear(l.queue[l.head:])
+		l.queue = nil
+		l.head = 0
+		l.stateItems = 0
+		l.stateBytes = 0
+		l.overflowPending = 0
+	}
+	l.mu.Unlock()
+	for _, fn := range callbacks {
+		fn()
+	}
+}
+
+func (l *webSocketOrderedLane) signalLocked() {
+	select {
+	case l.ready <- struct{}{}:
+	default:
+	}
 }
 
 type webSocketTelemetryLane struct {
@@ -1595,204 +1958,11 @@ func (l *webSocketTelemetryLane) close() {
 	l.mu.Unlock()
 }
 
-func newWebSocketStateLane() *webSocketStateLane {
-	return &webSocketStateLane{ready: make(chan struct{}, 1)}
-}
-
-func (l *webSocketStateLane) enqueue(frame []byte) bool {
-	return l.applyBatch(nil, []StateQueueItem{{Frame: frame, Policy: StateDeliveryControl}})
-}
-
-// clear discards every unclaimed frame currently queued in the state lane
-// without closing the lane, establishing the TCP FIFO barrier for resync.
-func (l *webSocketStateLane) clear() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	if !l.closed && l.head < len(l.queue) {
-		for _, frame := range l.queue[l.head:] {
-			l.items--
-			l.bytes -= frame.bytes
-		}
-		clear(l.queue[l.head:])
-		l.queue = l.queue[:0]
-		l.head = 0
-	}
-	l.mu.Unlock()
-}
-
-func (l *webSocketStateLane) applyBatch(revoked []Scope, items []StateQueueItem) bool {
-	if l == nil || (len(items) != 0 && !stateItemBatchWithinLimits(items)) {
-		return false
-	}
-	batch := make([]webSocketStateFrame, len(items))
-	batchBytes := 0
-	for index, item := range cloneStateQueueItems(items) {
-		batch[index] = webSocketStateFrame{item: item, bytes: len(item.Frame)}
-		batchBytes += len(item.Frame)
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return false
-	}
-	l.pruneLocked(revoked)
-	if l.items+len(batch) > MaxWebSocketStateItems || l.bytes+batchBytes > MaxWebSocketStateBytes {
-		return false
-	}
-	l.queue = append(l.queue, batch...)
-	l.items += len(batch)
-	l.bytes += batchBytes
-	l.signalLocked()
-	return true
-}
-
-func (l *webSocketStateLane) pruneLocked(revoked []Scope) {
-	if len(revoked) == 0 || l.head >= len(l.queue) {
-		return
-	}
-	revokedSet := scopesToSet(revoked)
-	kept := l.queue[:0]
-	for _, frame := range l.queue[l.head:] {
-		if frame.item.Policy == StateDeliveryVisibleAfter {
-			if _, remove := revokedSet[frame.item.Scope]; remove {
-				l.items--
-				l.bytes -= frame.bytes
-				continue
-			}
-		}
-		kept = append(kept, frame)
-	}
-	clear(l.queue[len(kept):])
-	l.queue = kept
-	l.head = 0
-}
-
-func (l *webSocketStateLane) claim() (webSocketStateFrame, bool) {
-	if l == nil {
-		return webSocketStateFrame{}, false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed || l.head >= len(l.queue) {
-		return webSocketStateFrame{}, false
-	}
-	frame := l.queue[l.head]
-	l.queue[l.head] = webSocketStateFrame{}
-	l.head++
-	if l.head == len(l.queue) {
-		l.queue = l.queue[:0]
-		l.head = 0
-	} else if l.head >= MaxWebSocketStateItems/2 {
-		remaining := copy(l.queue, l.queue[l.head:])
-		clear(l.queue[remaining:])
-		l.queue = l.queue[:remaining]
-		l.head = 0
-	}
-	if l.head < len(l.queue) {
-		l.signalLocked()
-	}
-	return frame, true
-}
-
-func (l *webSocketStateLane) release(frame webSocketStateFrame) {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	l.items--
-	l.bytes -= frame.bytes
-	l.mu.Unlock()
-}
-
-func (l *webSocketStateLane) close() {
-	if l == nil {
-		return
-	}
-	l.stop()
-	l.mu.Lock()
-	l.items = 0
-	l.bytes = 0
-	l.mu.Unlock()
-}
-
-func (l *webSocketStateLane) stop() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	if !l.closed {
-		l.closed = true
-		for _, frame := range l.queue[l.head:] {
-			l.items--
-			l.bytes -= frame.bytes
-		}
-		clear(l.queue[l.head:])
-		l.queue = nil
-		l.head = 0
-	}
-	l.mu.Unlock()
-}
-
-func (l *webSocketStateLane) signalLocked() {
-	select {
-	case l.ready <- struct{}{}:
-	default:
-	}
-}
-
-func newWebSocketResponseLane() *webSocketResponseLane {
-	return &webSocketResponseLane{queue: make(chan webSocketResponse, MaxWebSocketResponseItems)}
-}
-
-func (l *webSocketResponseLane) reserve() *webSocketResponseSlot {
-	if l == nil {
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.items >= MaxWebSocketResponseItems || l.bytes+maxWebSocketResponseFrameBytes > MaxWebSocketResponseBytes {
-		return nil
-	}
-	l.items++
-	l.bytes += maxWebSocketResponseFrameBytes
-	return &webSocketResponseSlot{lane: l}
-}
-
-func (s *webSocketResponseSlot) release() {
-	if s == nil || s.lane == nil {
-		return
-	}
-	s.once.Do(func() {
-		s.lane.mu.Lock()
-		s.lane.items--
-		s.lane.bytes -= maxWebSocketResponseFrameBytes
-		s.lane.mu.Unlock()
-		s.tracker.Release(s.requestID)
-	})
-}
-
-func (l *webSocketResponseLane) releaseQueued() {
-	if l == nil {
-		return
-	}
-	for {
-		select {
-		case response := <-l.queue:
-			response.slot.release()
-		default:
-			return
-		}
-	}
-}
-
 func newWebSocketWritePump(conn *websocket.Conn) *webSocketWritePump {
 	pump := &webSocketWritePump{
 		conn:      conn,
-		state:     newWebSocketStateLane(),
+		ordered:   newWebSocketOrderedLane(),
 		telemetry: newWebSocketTelemetryLane(),
-		responses: newWebSocketResponseLane(),
 		pings:     make(chan struct{}, 1),
 		pongs:     make(chan []byte, 2),
 		terminal:  make(chan webSocketTerminal, MaxWebSocketTerminalItems),
@@ -1812,7 +1982,7 @@ func (p *webSocketWritePump) ReserveResponse(tracker *webSocketRequestTracker, r
 		tracker.Release(requestID)
 		return nil
 	default:
-		slot := p.responses.reserve()
+		slot := p.ordered.reserveResponse()
 		if slot == nil {
 			tracker.Release(requestID)
 			return nil
@@ -1824,17 +1994,30 @@ func (p *webSocketWritePump) ReserveResponse(tracker *webSocketRequestTracker, r
 }
 
 func (p *webSocketWritePump) EnqueueResponse(response *webSocketResponseSlot, frame []byte) bool {
-	if p == nil || response == nil || response.lane != p.responses || len(frame) == 0 || len(frame) > maxWebSocketResponseFrameBytes {
-		response.release()
+	if p == nil || response == nil {
+		if response != nil {
+			response.release()
+		}
 		return false
 	}
-	queued := webSocketResponse{frame: append([]byte(nil), frame...), slot: response}
 	select {
 	case <-p.done:
 		response.release()
 		return false
-	case p.responses.queue <- queued:
-		return true
+	default:
+		return p.ordered.enqueueResponse(response, frame)
+	}
+}
+
+func (p *webSocketWritePump) EnqueueOverflowError(frame []byte) bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.done:
+		return false
+	default:
+		return p.ordered.enqueueOverflowError(frame)
 	}
 }
 
@@ -1847,14 +2030,14 @@ func (p *webSocketWritePump) Enqueue(frame []byte) bool {
 		return false
 	default:
 	}
-	return p.state.enqueue(frame)
+	return p.ordered.enqueueControl(frame)
 }
 
 func (p *webSocketWritePump) ClearStateLane() {
 	if p == nil {
 		return
 	}
-	p.state.clear()
+	p.ordered.clearState()
 }
 
 func (p *webSocketWritePump) EnqueueVoiceStats(frame []byte) bool {
@@ -1878,7 +2061,7 @@ func (p *webSocketWritePump) ApplyStateBatch(revoked []Scope, items []StateQueue
 		return false
 	default:
 	}
-	return p.state.applyBatch(revoked, items)
+	return p.ordered.applyBatch(revoked, items)
 }
 
 func (p *webSocketWritePump) RequestPing() {
@@ -1908,17 +2091,26 @@ func (p *webSocketWritePump) RequestClose(statusCode int, reason string) {
 	if p == nil {
 		return
 	}
-	p.state.stop()
-	terminal := webSocketTerminal{status: statusCode, reason: reason, close: true}
-	p.enqueueTerminal(terminal)
+	p.ordered.stop()
+	p.enqueueTerminal(webSocketTerminal{status: statusCode, reason: reason, close: true})
 }
 
 func (p *webSocketWritePump) RequestAuthRevoked(reason string, statusCode int) {
 	if p == nil {
 		return
 	}
-	p.state.stop()
+	p.ordered.stop()
 	p.enqueueTerminal(webSocketTerminal{frame: webSocketAuthRevokedFrame(reason)})
+	p.enqueueTerminal(webSocketTerminal{status: statusCode, reason: reason, close: true})
+}
+
+// RequestTerminalErrorAndClose writes errFrame before the WebSocket close frame.
+func (p *webSocketWritePump) RequestTerminalErrorAndClose(errFrame []byte, statusCode int, reason string) {
+	if p == nil {
+		return
+	}
+	p.ordered.stop()
+	p.enqueueTerminal(webSocketTerminal{frame: append([]byte(nil), errFrame...)})
 	p.enqueueTerminal(webSocketTerminal{status: statusCode, reason: reason, close: true})
 }
 
@@ -1972,13 +2164,12 @@ func (p *webSocketWritePump) Done() <-chan struct{} {
 
 func (p *webSocketWritePump) run() {
 	defer func() {
-		p.state.close()
+		p.ordered.stop()
 		p.telemetry.close()
-		p.responses.releaseQueued()
 		p.releaseQueuedTerminal()
 		close(p.done)
 	}()
-	controlTurn := 0
+	pingTurn := 0
 	for {
 		select {
 		case terminal := <-p.terminal:
@@ -1986,62 +2177,46 @@ func (p *webSocketWritePump) run() {
 			return
 		default:
 		}
+		// Service RFC 6455 control frames (Pong/Ping) without preempting state
+		// events vs command replies (both live together in p.ordered).
 		controlSent := false
-		for offset := 0; offset < 3 && !controlSent; offset++ {
-			lane := (controlTurn + offset) % 3
+		for offset := 0; offset < 2 && !controlSent; offset++ {
+			lane := (pingTurn + offset) % 2
 			switch lane {
 			case 0:
-				select {
-				case response := <-p.responses.queue:
-					if !p.writeFrame(response.frame) {
-						response.slot.release()
-						return
-					}
-					response.slot.release()
-					controlTurn = 1
-					controlSent = true
-				default:
-				}
-			case 1:
 				select {
 				case payload := <-p.pongs:
 					if !p.writeControl(websocket.PongMessage, payload) {
 						return
 					}
-					controlTurn = 2
+					pingTurn = 1
 					controlSent = true
 				default:
 				}
-			case 2:
+			case 1:
 				select {
 				case <-p.pings:
 					if !p.writeControl(websocket.PingMessage, nil) {
 						return
 					}
-					controlTurn = 0
+					pingTurn = 0
 					controlSent = true
 				default:
 				}
 			}
 		}
-		if frame, ok := p.state.claim(); ok {
+		if frame, ok := p.ordered.claim(); ok {
 			if !p.writeFrame(frame.item.Frame) {
-				p.state.release(frame)
+				p.ordered.finish(frame)
 				return
 			}
-			p.state.release(frame)
+			p.ordered.finish(frame)
 			continue
 		}
 		select {
 		case terminal := <-p.terminal:
 			p.runTerminal(terminal)
 			return
-		case response := <-p.responses.queue:
-			if !p.writeFrame(response.frame) {
-				response.slot.release()
-				return
-			}
-			response.slot.release()
 		case <-p.pings:
 			if !p.writeControl(websocket.PingMessage, nil) {
 				return
@@ -2050,16 +2225,16 @@ func (p *webSocketWritePump) run() {
 			if !p.writeControl(websocket.PongMessage, payload) {
 				return
 			}
-		case <-p.state.ready:
-			frame, ok := p.state.claim()
+		case <-p.ordered.ready:
+			frame, ok := p.ordered.claim()
 			if !ok {
 				continue
 			}
 			if !p.writeFrame(frame.item.Frame) {
-				p.state.release(frame)
+				p.ordered.finish(frame)
 				return
 			}
-			p.state.release(frame)
+			p.ordered.finish(frame)
 		case <-p.telemetry.ready:
 			frame, ok := p.telemetry.claim()
 			if !ok {

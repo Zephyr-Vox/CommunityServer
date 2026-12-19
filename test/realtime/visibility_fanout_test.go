@@ -2,6 +2,7 @@ package realtime_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func TestVisibilityDiffIgnoresPublicChannelCreateAndDelete(t *testing.T) {
 		t.Fatalf("public channel create produced unexpected visibility fanout: events=%d ep1=%d ep2=%d", len(resCreate.Events), resCreate.Version.VisibilityEpoch(1), resCreate.Version.VisibilityEpoch(2))
 	}
 
-	// 2) Toggle existing channel public -> private: MUST emit visibility.tombstone/revoked/complete and bump epoch to 1.
+	// 2) Toggle existing channel public -> private: MUST bump visibility epoch to 1.
 	withPrivate := &store.StateProjection{
 		Users: base.Users,
 		Channels: []db.Channel{
@@ -118,7 +119,7 @@ func TestEventBusFanoutSharesBatchAcrossUserDevices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := realtime.NewCursorSigner(testEpoch)
+	signer, err := realtime.NewCursorSigner(testServerID, testEpoch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,13 +164,13 @@ func TestEventBusFanoutSharesBatchAcrossUserDevices(t *testing.T) {
 	dev1 := newSyncConnectionRecorder(1, 1)
 	dev2 := newSyncConnectionRecorder(1, 2)
 	bob := newSyncConnectionRecorder(2, 1)
-	if _, err := strategy.OnHello(dev1, 1, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(dev1, 1, "sub-dev1-0000001", testServerID, snapAlice.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(dev2, 1, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(dev2, 1, "sub-dev2-0000001", testServerID, snapAlice.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(bob, 1, snapBob.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(bob, 1, "sub-bob-00000001", testServerID, snapBob.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -188,5 +189,16 @@ func TestEventBusFanoutSharesBatchAcrossUserDevices(t *testing.T) {
 	if string(dev1.Batches()[dev1Before][0]) != string(dev2.Batches()[dev2Before][0]) {
 		t.Fatalf("same-user devices received mismatched frames:\ndev1=%s\ndev2=%s",
 			dev1.Batches()[dev1Before][0], dev2.Batches()[dev2Before][0])
+	}
+	var ev realtime.WSFrame
+	if err := json.Unmarshal(dev1.Batches()[dev1Before][0], &ev); err != nil {
+		t.Fatal(err)
+	}
+	var userBody realtime.SnapshotUserPresence
+	if err := json.Unmarshal(ev.Body, &userBody); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Op != "event" || ev.Name != "presence.updated" || ev.Meta == nil || ev.Meta.ServerID != testServerID || userBody.ID != "1" || userBody.Presence.Status != "dnd" {
+		t.Fatalf("shared device presence frame = %+v body = %+v", ev, userBody)
 	}
 }

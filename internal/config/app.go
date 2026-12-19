@@ -27,7 +27,7 @@ type App struct {
 	AccessTokenTTL   time.Duration
 	RefreshTokenTTL  time.Duration
 	LoginRateLimit   float64 // requests per minute
-	RegistrationMode string  // "open" or "invite"
+	RegistrationMode string  // "open" or "invite_only"
 	ZephyrPass       ZephyrPassConfig
 	Server           ServerConfig
 	Storage          StorageConfig
@@ -43,6 +43,11 @@ const (
 	AuthModeHybrid = "hybrid"
 	// AuthModeZephyrPassOnly accepts only ZephyrPass ticket authentication.
 	AuthModeZephyrPassOnly = "zephyrpass_only"
+
+	// RegistrationModeOpen allows registration without an invite code.
+	RegistrationModeOpen = "open"
+	// RegistrationModeInviteOnly requires a valid invite code for new members.
+	RegistrationModeInviteOnly = "invite_only"
 
 	// DefaultZephyrPassIssuer is the official ZephyrPass identity provider URL.
 	DefaultZephyrPassIssuer = "https://pass.zephyrvox.top"
@@ -103,6 +108,7 @@ type ServerConfig struct {
 	TLSCertPath       string   // auto-mode certificate store path
 	TLSCertValidYears int      // auto-mode certificate validity in years
 	TLSCertExtraSANs  []string // additional DNS names / IPs appended to defaults
+	WSAllowedOrigins  []string // optional allowed HTTP Origin values for WS upgrades
 }
 
 // StorageConfig configures the local object storage backend.
@@ -161,6 +167,7 @@ type appConfig struct {
 		TLSCertPath       string   `mapstructure:"tls_cert_path"`
 		TLSCertValidYears *int     `mapstructure:"tls_cert_valid_years"`
 		TLSCertExtraSANs  []string `mapstructure:"tls_cert_extra_sans"`
+		WSAllowedOrigins  []string `mapstructure:"ws_allowed_origins"`
 	} `mapstructure:"server"`
 	Storage struct {
 		BaseDir string `mapstructure:"base_dir"`
@@ -255,7 +262,7 @@ func newApp(cfg appConfig) (*App, error) {
 	}
 	mode := cfg.Auth.RegistrationMode
 	if mode == "" {
-		mode = "invite"
+		mode = RegistrationModeInviteOnly
 	}
 	return &App{
 		JWTSecret:        cfg.JWTSecret,
@@ -409,6 +416,22 @@ func validateServerTLS(cfg appConfig) (ServerConfig, error) {
 		sans = append(sans, san)
 	}
 	s.TLSCertExtraSANs = sans
+	origins := make([]string, 0, len(cfg.Server.WSAllowedOrigins))
+	for _, origin := range cfg.Server.WSAllowedOrigins {
+		origin = strings.TrimSpace(origin)
+		if origin == "" {
+			continue
+		}
+		if origin != "*" {
+			parsed, err := url.Parse(origin)
+			if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+				return ServerConfig{}, errors.New("config: server.ws_allowed_origins entries must be '*' or valid http/https origins")
+			}
+			origin = parsed.Scheme + "://" + strings.ToLower(parsed.Host)
+		}
+		origins = append(origins, origin)
+	}
+	s.WSAllowedOrigins = origins
 	return s, nil
 }
 
@@ -474,8 +497,8 @@ func validateApp(cfg appConfig) (accessTTL, refreshTTL time.Duration, err error)
 		return 0, 0, errors.New("config: login_rate_limit must be positive")
 	}
 	mode := cfg.Auth.RegistrationMode
-	if mode != "" && mode != "open" && mode != "invite" {
-		return 0, 0, errors.New(`config: registration_mode must be "open" or "invite"`)
+	if mode != "" && mode != RegistrationModeOpen && mode != RegistrationModeInviteOnly {
+		return 0, 0, errors.New(`config: registration_mode must be "open" or "invite_only"`)
 	}
 	if cfg.Server.Host == "" {
 		return 0, 0, errors.New("config: server.host must not be empty")

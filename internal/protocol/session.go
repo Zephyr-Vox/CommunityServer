@@ -13,19 +13,18 @@ import (
 )
 
 const (
-	// SessionTTL is the heartbeat timeout. Clients send a type 0 heartbeat
-	// every 15s when silent (six intervals inside this window, so five
-	// consecutive lost heartbeats are tolerated); any authenticated packet,
-	// audio or heartbeat, slides the deadline forward. The constants are
-	// intentionally not configurable: they are protocol-level timing, not
-	// deployment tuning.
+	// SessionTTL is the overall session timeout before initial UDP traffic or
+	// during idle bootstrap. Once valid UDP traffic arrives, LivenessTimeout
+	// enforces active keepalive health on every packet.
 	SessionTTL = 90 * time.Second
 
-	// PurgeInterval is the background sweep period. Purge is the only full
-	// table scan; the UDP hot path uses Get for a single session id. Worst
-	// case a dead session is reclaimed after SessionTTL + PurgeInterval
-	// (120s with these values).
-	PurgeInterval = 30 * time.Second
+	// LivenessTimeout is the active UDP liveness timeout enforced after the
+	// first valid non-BYE UDP packet arrives (matching metadata.voice.liveness_timeout_ms).
+	LivenessTimeout = 20 * time.Second
+
+	// PurgeInterval is the background expiry sweep period. A 5-second cadence
+	// ensures sessions expiring at LivenessTimeout (20s) are reclaimed promptly.
+	PurgeInterval = 5 * time.Second
 
 	// pathAmplificationFactor bounds bytes transmitted to an unvalidated UDP
 	// candidate address to 3x the bytes received from that address, preventing
@@ -35,18 +34,17 @@ const (
 	// same unvalidated candidate address while waiting for PATH_RESPONSE.
 	pathChallengeCooldown = 200 * time.Millisecond
 	// pathRTTProbeInterval bounds how often a validated session emits a
-	// periodic PATH_CHALLENGE to refresh voice.stats RTT telemetry.
+	// periodic PATH_CHALLENGE (purpose=1) to refresh voice.stats RTT telemetry.
 	pathRTTProbeInterval = 10 * time.Second
-	// pathPendingTimeout clears an unanswered PATH_CHALLENGE so a single lost
-	// probe cannot freeze periodic RTT measurement permanently.
+	// pathPendingTimeout clears an unanswered RTT probe so a single lost probe
+	// cannot freeze periodic RTT measurement permanently.
 	pathPendingTimeout = 10 * time.Second
 )
 
 var (
 	// ErrSequenceExhausted is returned when a session's s2c send sequence
 	// reached math.MaxUint64. The sequence must never wrap: a reused seq
-	// would reuse a GCM nonce under the same direction key. Reading keeps
-	// working; only sending is disabled until the session expires.
+	// would reuse a GCM nonce under the same direction key.
 	ErrSequenceExhausted = errors.New("protocol: sequence exhausted")
 	// ErrInvalidUserID is returned by Prepare for a non-positive user id.
 	ErrInvalidUserID = errors.New("protocol: user id must be positive")
@@ -54,17 +52,15 @@ var (
 	ErrSessionNotFound = errors.New("protocol: session not found")
 	// ErrSessionNotOwned is returned when Delete names another user's session.
 	ErrSessionNotOwned = errors.New("protocol: session belongs to another user")
-	// ErrNoKey is returned when an encrypted session lacks its direction key,
-	// which indicates a programming or state-construction error.
+	// ErrNoKey is returned when an encrypted session lacks its direction key.
 	ErrNoKey = errors.New("protocol: encrypted session has no key")
-	// ErrNoPeer is returned by Send before the client's first valid packet
-	// has taught the server its UDP address.
+	// ErrNoPeer is returned by Send before the client's first validated UDP path.
 	ErrNoPeer = errors.New("protocol: client address unknown")
 	// ErrChannelNotRegistered is returned by Send for an unknown stream type.
 	ErrChannelNotRegistered = errors.New("protocol: channel type is not registered")
-	// ErrInvalidSpeakerID is returned by Send when speaker_id <= 0. The s2c
-	// channel subheader must carry the speaker's positive snowflake user id;
-	// c2s traffic is always speaker_id 0.
+	// ErrInvalidMediaHeader is returned by Send for unsupported codec/ptime/flags.
+	ErrInvalidMediaHeader = errors.New("protocol: invalid media header")
+	// ErrInvalidSpeakerID is returned by Send when speaker_id <= 0.
 	ErrInvalidSpeakerID = errors.New("protocol: speaker_id must be positive")
 	// ErrPayloadTooLarge is returned by Send when audio data exceeds the
 	// negotiated per-packet maximum for the session's mode.
@@ -73,14 +69,12 @@ var (
 	// does not match the user's current session.
 	ErrSessionPrecondition = errors.New("protocol: session activation precondition failed")
 	// ErrSessionExpired is returned when the expected old session expires at the
-	// activation boundary. The caller must let natural-expiry teardown win
-	// instead of publishing an explicit replacement transition.
+	// activation boundary.
 	ErrSessionExpired = errors.New("protocol: expected session expired during activation")
 )
 
 // Limits controls per-session transport budgets. SessionPacketsPerSec is the
 // c2s token-bucket refill rate; SessionBurst is the initial bucket capacity.
-// Use DefaultLimits for protocol defaults; explicit limits must be positive.
 type Limits struct {
 	SessionPacketsPerSec int
 	SessionBurst         int
@@ -94,23 +88,58 @@ func DefaultLimits() Limits {
 	}
 }
 
-// RevocationReason tells a best-effort UDP revocation notification why the
-// old session died.
+// RevocationReason is the unified Protocol v2 voice revocation/termination
+// reason shared 1:1 between UDP 0x05 REVOCATION and WS voice.authority.updated.
 type RevocationReason uint8
 
 const (
-	// RevocationReplaced means a newer session for the same user preempted
-	// this one (single-session-per-user semantics).
-	RevocationReplaced RevocationReason = 0x01
-	// RevocationRevoked means an admin action (kick/ban/delete) or losing
-	// the application revoked this session.
-	RevocationRevoked RevocationReason = 0x02
+	RevocationReplaced       RevocationReason = 1
+	RevocationLeft           RevocationReason = 2
+	RevocationChannelDeleted RevocationReason = 3
+	RevocationAccessLost     RevocationReason = 4
+	RevocationKicked         RevocationReason = 5
+	RevocationBanned         RevocationReason = 6
+	RevocationAuthRevoked    RevocationReason = 7
+	RevocationExpired        RevocationReason = 8
+	RevocationServerShutdown RevocationReason = 9
 )
 
-// RevokedSessionSnapshot is the only state handed to RevocationHandler. It
-// deliberately never contains the live Session: Session holds a sync.Mutex,
-// replay window and token bucket, so copying it would trigger copylocks and
-// would be semantically wrong.
+// String returns the canonical Protocol v2 string name for r.
+func (r RevocationReason) String() string {
+	switch r {
+	case RevocationReplaced:
+		return "replaced"
+	case RevocationLeft:
+		return "left"
+	case RevocationChannelDeleted:
+		return "channel_deleted"
+	case RevocationAccessLost:
+		return "access_lost"
+	case RevocationKicked:
+		return "kicked"
+	case RevocationBanned:
+		return "banned"
+	case RevocationAuthRevoked:
+		return "auth_revoked"
+	case RevocationExpired:
+		return "expired"
+	case RevocationServerShutdown:
+		return "server_shutdown"
+	default:
+		return "auth_revoked"
+	}
+}
+
+// normalizeRevocationReason maps zero or unknown enum values to
+// RevocationAuthRevoked so invalid zero bytes are never emitted on the wire.
+func normalizeRevocationReason(r RevocationReason) RevocationReason {
+	if r < RevocationReplaced || r > RevocationServerShutdown {
+		return RevocationAuthRevoked
+	}
+	return r
+}
+
+// RevokedSessionSnapshot is the only state handed to RevocationHandler.
 type RevokedSessionSnapshot struct {
 	ID        [16]byte
 	UserID    int64
@@ -124,34 +153,22 @@ type RevokedSessionSnapshot struct {
 // The callback runs outside Manager and Session locks.
 type RevocationHandler func(reason RevocationReason, snap RevokedSessionSnapshot)
 
-// RevocationCleanup is the best-effort work that must run after the session
-// has already been made inactive and removed from the Manager indexes. Calling
-// it may wait for an in-flight UDP Send and perform a UDP notification; callers
-// must keep it outside control-plane locks and may dispatch it to a bounded
-// worker.
+// RevocationCleanup is the best-effort work that runs after a session has been
+// removed from Manager indexes and caller locks have been released.
 type RevocationCleanup func()
 
 // SessionSendDrain waits until all Send operations that claimed a session
-// before its removal have completed. It performs no network I/O and is safe to
-// call only after the caller has released any application/coordinator lock.
+// before its removal have completed.
 type SessionSendDrain func()
 
-// ExpiryHandler receives sessions that expired naturally and were removed by
-// Get, Send, SessionIDByUser or Purge. It runs outside Manager and Session
-// locks on the goroutine that discovered the expiry, so it must be
-// non-blocking. Natural expiry rejects new Sends through active=false but does
-// not wait for pre-reserved writes because it has no notification ordering.
-// Explicit Delete, InvalidateUser and preemption do not emit expiry callbacks.
+// ExpiryHandler receives sessions that expired naturally.
 type ExpiryHandler func(userID int64, sessionID [16]byte)
 
-// ExpiryBarrierHandler receives a natural-expiry callback together with the
-// removed session's send barrier. The callback must enqueue the work and the
-// eventual teardown must drain before publishing the authority removal.
+// ExpiryBarrierHandler receives a natural-expiry or voluntary-BYE teardown
+// callback together with the removed session's send barrier.
 type ExpiryBarrierHandler func(userID int64, sessionID [16]byte, drain SessionSendDrain)
 
-// SessionInfo is the result of a successful ActivatePrepared call: the session
-// id and, in encrypted mode, the one-time master key for the caller's
-// negotiation response.
+// SessionInfo is the result of a successful ActivatePrepared call.
 type SessionInfo struct {
 	ID               [16]byte
 	UserID           int64
@@ -161,8 +178,7 @@ type SessionInfo struct {
 	ReplacedPrevious bool   // whether activation preempted an active session
 }
 
-// SessionSnapshot is immutable diagnostic state for one session. It never
-// exposes transport keys, budgets, replay state, mutexes, or a live Session.
+// SessionSnapshot is immutable diagnostic state for one session.
 type SessionSnapshot struct {
 	ID            [16]byte
 	UserID        int64
@@ -173,10 +189,7 @@ type SessionSnapshot struct {
 	RemotePresent bool
 }
 
-// PreparedSession owns a fully allocated but unpublished session for exactly
-// one Manager. It is safe to discard on any control-plane failure because it
-// has not changed indexes; successful ActivatePrepared consumes it, and a
-// different Manager always rejects it to preserve clock and limit ownership.
+// PreparedSession owns a fully allocated but unpublished session for one Manager.
 type PreparedSession struct {
 	mu      sync.Mutex
 	owner   *Manager
@@ -185,9 +198,7 @@ type PreparedSession struct {
 	used    bool
 }
 
-// Info returns the unpublished session negotiation result. The returned master
-// key slice is copied so callers cannot mutate the one-time response material
-// retained by PreparedSession before activation.
+// Info returns the unpublished session negotiation result with a copied key.
 func (p *PreparedSession) Info() SessionInfo {
 	if p == nil {
 		return SessionInfo{}
@@ -199,21 +210,24 @@ func (p *PreparedSession) Info() SessionInfo {
 	return info
 }
 
-// Session is one user's active voice session. Mutable state (ExpiresAt,
-// remote, rxReplay, rxBudget, sendSeq) is guarded by mu; the UDP server keeps
-// every critical section short and never performs encryption, packet
-// assembly, WriteTo or callbacks while holding it.
+// Session is one user's active voice session. Mutable state is guarded by mu;
+// path validation (pending*) and periodic RTT probing (rttProbe*) maintain
+// strictly separate slots so periodic RTT probes never clobber NAT migration
+// or emit spurious PATH_CONFIRMED frames.
 type Session struct {
-	ID                 [16]byte
-	UserID             int64
-	DeviceID           string
-	CreatedAt          int64 // Unix milliseconds
-	ExpiresAt          int64 // last valid packet time + SessionTTL, sliding
-	encrypted          bool
-	c2sAEAD            cipher.AEAD
-	s2cAEAD            cipher.AEAD
-	rxBudget           *TokenBucket
-	remote             *net.UDPAddr
+	ID               [16]byte
+	UserID           int64
+	DeviceID         string
+	CreatedAt        int64 // Unix milliseconds
+	ExpiresAt        int64 // sliding SessionTTL deadline (90s)
+	livenessDeadline int64 // sliding LivenessTimeout deadline (20s) once UDP traffic starts; 0 before first packet
+	encrypted        bool
+	c2sAEAD          cipher.AEAD
+	s2cAEAD          cipher.AEAD
+	rxBudget         *TokenBucket
+	remote           *net.UDPAddr
+
+	// Path validation / NAT migration slot (purpose = PathPurposeValidate).
 	pendingRemote      *net.UDPAddr
 	pendingToken       [PathTokenSize]byte
 	pendingHasToken    bool
@@ -221,18 +235,22 @@ type Session struct {
 	pendingLastProbeAt time.Time
 	pendingRxBytes     int64
 	pendingTxBytes     int64
-	lastRTTProbeAt     time.Time
-	rxReplay           *ReplayWindow
-	sendSeq            uint64
-	active             bool
-	mu                 sync.Mutex
-	sendMu             sync.Mutex
+
+	// Independent periodic RTT probe slot (purpose = PathPurposeRTTProbe).
+	rttProbeToken    [PathTokenSize]byte
+	rttProbeHasToken bool
+	rttProbeSentAt   time.Time
+	lastRTTProbeAt   time.Time
+
+	rxReplay *ReplayWindow
+	sendSeq  uint64
+	active   bool
+	mu       sync.Mutex
+	sendMu   sync.Mutex
 }
 
-// expiryBarrier retains the send ordering barrier after natural expiry removes
-// a session from the Manager indexes. The expiry callback and a later staged
-// application lookup may both claim the same barrier; sync.Once makes that
-// handoff safe while allowing either path to release the retained session.
+// expiryBarrier retains the send ordering barrier after natural expiry or BYE
+// removes a session from Manager indexes.
 type expiryBarrier struct {
 	manager *Manager
 	id      [16]byte
@@ -240,9 +258,8 @@ type expiryBarrier struct {
 	once    sync.Once
 }
 
-// drain releases the removed session's in-flight sends once and then lets the
-// Manager forget the retained barrier. It is safe for the expiry worker and a
-// staged application lookup to call concurrently.
+// drain releases the removed session's in-flight sends once and clears the
+// retained barrier entry from Manager.
 func (b *expiryBarrier) drain() {
 	if b == nil {
 		return
@@ -253,10 +270,8 @@ func (b *expiryBarrier) drain() {
 	})
 }
 
-// Manager is the in-memory session registry. mu protects only the table
-// structure (the id map plus the user -> active-session index); per-session
-// mutable state is protected by Session.mu. Lock order is always
-// Manager -> Session; code holding Session.mu must never acquire Manager.mu.
+// Manager is the in-memory session registry. Lock order is always
+// Manager.mu -> Session.mu.
 type Manager struct {
 	mu              sync.Mutex
 	sessions        map[[16]byte]*Session
@@ -266,18 +281,17 @@ type Manager struct {
 	onRevoke        RevocationHandler
 	onExpire        ExpiryHandler
 	onExpireBarrier ExpiryBarrierHandler
+	onByeBarrier    ExpiryBarrierHandler
 	expiryBarriers  map[[16]byte]*expiryBarrier
 }
 
-// NewManager returns an empty Manager with default limits. The clock is
-// injectable for deterministic tests; production callers pass time.Now.
+// NewManager returns an empty Manager with default limits.
 func NewManager(now func() time.Time) *Manager {
 	m, _ := NewManagerWithLimits(now, DefaultLimits())
 	return m
 }
 
-// NewManagerWithLimits returns an empty Manager with explicit transport
-// budgets. SessionPacketsPerSec and SessionBurst must be positive.
+// NewManagerWithLimits returns an empty Manager with explicit transport budgets.
 func NewManagerWithLimits(now func() time.Time, limits Limits) (*Manager, error) {
 	if now == nil {
 		now = time.Now
@@ -295,16 +309,14 @@ func NewManagerWithLimits(now func() time.Time, limits Limits) (*Manager, error)
 }
 
 // SetRevocationHandler installs the handler that receives best-effort UDP
-// revocation notifications. It must be installed before the manager is
-// exposed to requests; it may be nil when notifications are not wired.
+// revocation notifications.
 func (m *Manager) SetRevocationHandler(handler RevocationHandler) {
 	m.mu.Lock()
 	m.onRevoke = handler
 	m.mu.Unlock()
 }
 
-// SetExpiryHandler installs the callback for naturally expired sessions. It
-// must be installed before the manager is exposed to requests; it may be nil.
+// SetExpiryHandler installs the callback for naturally expired sessions.
 func (m *Manager) SetExpiryHandler(handler ExpiryHandler) {
 	m.mu.Lock()
 	m.onExpire = handler
@@ -313,12 +325,20 @@ func (m *Manager) SetExpiryHandler(handler ExpiryHandler) {
 }
 
 // SetExpiryBarrierHandler installs the natural-expiry callback that carries a
-// send barrier for exact control-plane teardown. It replaces the legacy expiry
-// callback and must be installed before the manager is exposed to requests.
+// send barrier for exact control-plane teardown.
 func (m *Manager) SetExpiryBarrierHandler(handler ExpiryBarrierHandler) {
 	m.mu.Lock()
 	m.onExpireBarrier = handler
 	m.onExpire = nil
+	m.mu.Unlock()
+}
+
+// SetByeBarrierHandler installs the non-blocking callback invoked when a client
+// sends a valid UDP 0x06 BYE frame so the control plane clears the voice
+// session immediately with reason "left".
+func (m *Manager) SetByeBarrierHandler(handler ExpiryBarrierHandler) {
+	m.mu.Lock()
+	m.onByeBarrier = handler
 	m.mu.Unlock()
 }
 
@@ -328,7 +348,7 @@ func (m *Manager) nowMillis() int64 {
 }
 
 // Prepare performs every fallible session allocation without publishing it to
-// the Manager. The caller must later pass the result to ActivatePrepared.
+// the Manager.
 func (m *Manager) Prepare(userID int64, deviceID string, encrypted bool) (*PreparedSession, error) {
 	if userID <= 0 {
 		return nil, ErrInvalidUserID
@@ -360,41 +380,41 @@ func (m *Manager) Prepare(userID int64, deviceID string, encrypted bool) (*Prepa
 
 	nowMS := m.nowMillis()
 	sess := newSession(id, userID, deviceID, encrypted, nowMS, c2sAEAD, s2cAEAD, m.limits, m.now)
-	// ExpiresAt is mutable after the session is published, so snapshot it
-	// under Session.mu before insertion. This also orders the response read
-	// before any future UDP traffic updates it.
 	sess.mu.Lock()
 	expiresAt := sess.ExpiresAt
 	sess.mu.Unlock()
 
-	return &PreparedSession{owner: m, session: sess, info: SessionInfo{ID: id, UserID: userID, Encrypted: encrypted, MasterKey: masterKey, ExpiresAt: expiresAt}}, nil
+	return &PreparedSession{
+		owner:   m,
+		session: sess,
+		info: SessionInfo{
+			ID:        id,
+			UserID:    userID,
+			Encrypted: encrypted,
+			MasterKey: masterKey,
+			ExpiresAt: expiresAt,
+		},
+	}, nil
 }
 
 // ActivationCleanup performs the old-session best-effort UDP notification after
-// the old session's send barrier has been drained. It is safe to call once; a
-// nil function represents a successful activation that replaced no live session.
+// the old session's send barrier has been drained.
 type ActivationCleanup func()
 
 // ActivatePreparedStaged publishes prepared when the user's current session
-// matches expectedOldID. A nil expectation permits unconditional preemption. It
-// returns send-drain and notification work instead of waiting or performing UDP
-// notification while a caller may still hold an application lock.
+// matches expectedOldID.
 func (m *Manager) ActivatePreparedStaged(prepared *PreparedSession, expectedOldID *[16]byte) (SessionInfo, SessionSendDrain, ActivationCleanup, error) {
 	return m.activatePreparedStaged(prepared, expectedOldID, false)
 }
 
 // ActivatePreparedStagedAfterNaturalExpiry publishes prepared when the
-// expected session was already removed by natural expiry. The missing expected
-// session is accepted atomically, while a different live session still fails
-// the precondition. Callers must have validated the application authority
-// transition separately.
+// expected session was already removed by natural expiry.
 func (m *Manager) ActivatePreparedStagedAfterNaturalExpiry(prepared *PreparedSession, expectedOldID *[16]byte) (SessionInfo, SessionSendDrain, ActivationCleanup, error) {
 	return m.activatePreparedStaged(prepared, expectedOldID, true)
 }
 
 // activatePreparedStaged performs the staged activation under one Manager
-// critical section. allowMissingExpected is reserved for the natural-expiry
-// handoff where UDP removed the old index before application cleanup ran.
+// critical section.
 func (m *Manager) activatePreparedStaged(prepared *PreparedSession, expectedOldID *[16]byte, allowMissingExpected bool) (SessionInfo, SessionSendDrain, ActivationCleanup, error) {
 	if prepared == nil || prepared.session == nil || prepared.owner != m {
 		return SessionInfo{}, nil, nil, ErrSessionPrecondition
@@ -406,9 +426,6 @@ func (m *Manager) activatePreparedStaged(prepared *PreparedSession, expectedOldI
 	}
 	userID := prepared.session.UserID
 	m.mu.Lock()
-	// Sample the clock at the Manager linearization point. Waiting for the
-	// Manager lock is part of activation, so an older sample could install a
-	// prepared session after its transport TTL had already elapsed.
 	nowMS := m.nowMillis()
 	currentID, exists := m.byUser[userID]
 	if expectedOldID != nil && (!exists || currentID != *expectedOldID) && !(allowMissingExpected && !exists) {
@@ -447,10 +464,6 @@ func (m *Manager) activatePreparedStaged(prepared *PreparedSession, expectedOldI
 	if allowMissingExpected && expectedOldID != nil && !exists {
 		missingExpectedDrain = m.pendingExpiryDrainLocked(*expectedOldID)
 	}
-	// Prepare allocates the session before the caller acquires the application
-	// publication slot. If that wait crosses the transport TTL, do not install
-	// a session whose deadline has already passed; the caller can retry while
-	// the old application authority remains unchanged.
 	prepared.session.mu.Lock()
 	preparedExpired := prepared.session.expiredLocked(nowMS)
 	prepared.session.mu.Unlock()
@@ -459,9 +472,6 @@ func (m *Manager) activatePreparedStaged(prepared *PreparedSession, expectedOldI
 		prepared.mu.Unlock()
 		return SessionInfo{}, nil, nil, ErrSessionExpired
 	}
-	// Mark used before publishing indexes. Every successful activation has one
-	// linearization point, so a repeated call cannot deactivate and reinsert the
-	// same live session.
 	prepared.used = true
 	replaced := false
 	var removedSession *Session
@@ -495,17 +505,13 @@ func (m *Manager) activatePreparedStaged(prepared *PreparedSession, expectedOldI
 		})
 	}
 	cleanup := ActivationCleanup(func() {
-		// Explicit replacement must drain an already-reserved Send even when the
-		// session expired while that syscall was blocked. Expiry only suppresses
-		// notification; it cannot release the write-order barrier.
 		runRevocation(revocationWork{session: removedSession, reason: RevocationReplaced, handler: revokeHandler, notify: replaced})
 	})
 	return info, drain, cleanup, nil
 }
 
 // ActivatePrepared publishes prepared and immediately performs its old-session
-// cleanup. Application code that holds a coordinator or StatePublication lock
-// must use ActivatePreparedStaged and run the returned cleanup after unlocking.
+// cleanup.
 func (m *Manager) ActivatePrepared(prepared *PreparedSession, expectedOldID *[16]byte) (SessionInfo, error) {
 	info, drain, cleanup, err := m.ActivatePreparedStaged(prepared, expectedOldID)
 	if err != nil {
@@ -537,17 +543,13 @@ func newSession(id [16]byte, userID int64, deviceID string, encrypted bool, nowM
 	}
 }
 
-// Get returns an immutable snapshot for id, or false if it is unknown or
-// expired. It never exposes a live Session to callers outside this package.
+// Get returns an immutable snapshot for id, or false if unknown or expired.
 func (m *Manager) Get(id [16]byte) (SessionSnapshot, bool) {
 	sess, _, ok := m.getSessionStaged(id)
 	if !ok {
 		return SessionSnapshot{}, false
 	}
 	sess.mu.Lock()
-	// getSessionStaged releases Manager.mu before returning the pointer, so an
-	// explicit disconnect can deactivate this session in the meantime. Never
-	// expose that inactive snapshot to callers that use Get as a live check.
 	if !sess.active {
 		sess.mu.Unlock()
 		return SessionSnapshot{}, false
@@ -557,12 +559,8 @@ func (m *Manager) Get(id [16]byte) (SessionSnapshot, bool) {
 	return snap, true
 }
 
-// GetStaged returns an immutable snapshot and, when natural expiry removed the
-// session either during this lookup or earlier, a send barrier for the caller
-// to run before publishing a dependent control-plane transition. The barrier
-// is separate from the non-blocking expiry callback so application code can
-// preserve audio-before-authority ordering without making the UDP read path
-// wait.
+// GetStaged returns an immutable snapshot and any retained natural-expiry send
+// barrier when id has already expired.
 func (m *Manager) GetStaged(id [16]byte) (SessionSnapshot, SessionSendDrain, bool) {
 	sess, drain, ok := m.getSessionStaged(id)
 	if !ok {
@@ -571,10 +569,6 @@ func (m *Manager) GetStaged(id [16]byte) (SessionSnapshot, SessionSendDrain, boo
 	sess.mu.Lock()
 	if !sess.active {
 		sess.mu.Unlock()
-		// A concurrent natural expiry may have removed sess between
-		// getSessionStaged releasing Manager.mu and this check; recover its
-		// retained send barrier so staged callers keep audio-before-authority
-		// ordering.
 		return SessionSnapshot{}, m.pendingExpiryDrain(id), false
 	}
 	snap := SessionSnapshot{ID: sess.ID, UserID: sess.UserID, DeviceID: sess.DeviceID, CreatedAt: sess.CreatedAt, ExpiresAt: sess.ExpiresAt, Encrypted: sess.encrypted, RemotePresent: sess.remote != nil}
@@ -582,17 +576,14 @@ func (m *Manager) GetStaged(id [16]byte) (SessionSnapshot, SessionSendDrain, boo
 	return snap, nil, true
 }
 
-// getSession returns the live internal session for UDP operations. Expired
-// entries are removed lazily; callers must not retain the result across an
-// operation without checking Session.active under Session.mu.
+// getSession returns the live internal session for UDP operations.
 func (m *Manager) getSession(id [16]byte) (*Session, bool) {
 	sess, _, ok := m.getSessionStaged(id)
 	return sess, ok
 }
 
 // getSessionStaged is the common lookup path for UDP operations and staged
-// application lookups. On natural expiry it returns the removed session's send
-// barrier while still invoking the configured expiry callback without waiting.
+// application lookups.
 func (m *Manager) getSessionStaged(id [16]byte) (*Session, SessionSendDrain, bool) {
 	m.mu.Lock()
 
@@ -627,9 +618,30 @@ func (m *Manager) getSessionStaged(id [16]byte) (*Session, SessionSendDrain, boo
 	return nil, drain, false
 }
 
-// SessionIDByUser returns the active session id for userID. It shares Get's
-// lazy-expiry behavior: an expired entry is deleted and an ExpiryHandler, if
-// installed, runs outside Manager/Session locks.
+// HandleBye immediately deactivates and removes a session that transmitted a
+// valid UDP 0x06 BYE datagram and notifies the control-plane BYE callback
+// without blocking the UDP ingress loop.
+func (m *Manager) HandleBye(id [16]byte, userID int64) {
+	m.mu.Lock()
+	sess, ok := m.sessions[id]
+	if !ok || sess.UserID != userID {
+		m.mu.Unlock()
+		return
+	}
+	sess.mu.Lock()
+	sess.deactivateLocked()
+	sess.mu.Unlock()
+	m.deleteLocked(id, userID)
+	byeHandler := m.onByeBarrier
+	drain := m.newByeDrainLocked(id, sess)
+	m.mu.Unlock()
+
+	if byeHandler != nil {
+		byeHandler(userID, id, drain)
+	}
+}
+
+// SessionIDByUser returns the active session id for userID.
 func (m *Manager) SessionIDByUser(userID int64) ([16]byte, bool) {
 	m.mu.Lock()
 
@@ -670,11 +682,10 @@ func (m *Manager) SessionIDByUser(userID int64) ([16]byte, bool) {
 	return [16]byte{}, false
 }
 
-// InvalidateUser deletes every session registered to userID and returns how
-// many table entries were removed. Active sessions produce one
-// RevocationRevoked snapshot each; expired leftovers are removed silently.
-// Kick, ban, account deletion and losing channel access all call this.
-func (m *Manager) InvalidateUser(userID int64) int {
+// InvalidateUser deletes the active session registered to userID and emits a
+// best-effort UDP revocation notification carrying reason.
+func (m *Manager) InvalidateUser(userID int64, reason RevocationReason) int {
+	reason = normalizeRevocationReason(reason)
 	m.mu.Lock()
 
 	id, exists := m.byUser[userID]
@@ -700,17 +711,13 @@ func (m *Manager) InvalidateUser(userID int64) int {
 	handler := m.onRevoke
 	m.mu.Unlock()
 
-	// This always drains sendMu, including when the session expired or no UDP
-	// callback is wired. Otherwise an already-blocked Send could write old audio
-	// after this method returned. Only a still-active session may notify peers.
-	runRevocation(revocationWork{session: sess, reason: RevocationRevoked, handler: handler, notify: active})
+	runRevocation(revocationWork{session: sess, reason: reason, handler: handler, notify: active})
 	return 1
 }
 
 // Delete removes the session named by id when it belongs to userID and waits
-// for already-reserved sends before returning. A missing or expired session
-// reports ErrSessionNotFound; a session owned by another user reports
-// ErrSessionNotOwned. Voluntary deletion never emits a revocation notification.
+// for already-reserved sends before returning. Voluntary deletion emits no
+// revocation notification.
 func (m *Manager) Delete(id [16]byte, userID int64) error {
 	drain, err := m.DeleteStaged(id, userID)
 	if drain != nil {
@@ -719,9 +726,8 @@ func (m *Manager) Delete(id [16]byte, userID int64) error {
 	return err
 }
 
-// DeleteStaged removes the session named by id from the Manager indexes and
-// returns a send barrier for the caller to run before publishing the matching
-// control-plane teardown. It never emits a revocation notification.
+// DeleteStaged removes the session named by id from Manager indexes and returns
+// its send barrier without emitting a revocation notification.
 func (m *Manager) DeleteStaged(id [16]byte, userID int64) (SessionSendDrain, error) {
 	m.mu.Lock()
 	sess, ok := m.sessions[id]
@@ -751,22 +757,19 @@ func (m *Manager) DeleteStaged(id [16]byte, userID int64) (SessionSendDrain, err
 }
 
 // Revoke removes exactly id when it belongs to userID and drains its send
-// barrier before issuing the best-effort revocation notification. It is used
-// when control-plane authority is lost; voluntary leave continues to use Delete
-// and intentionally emits no revocation frame.
-func (m *Manager) Revoke(id [16]byte, userID int64) error {
-	cleanup, err := m.RevokeStaged(id, userID)
+// barrier before issuing the best-effort revocation notification with reason.
+func (m *Manager) Revoke(id [16]byte, userID int64, reason RevocationReason) error {
+	cleanup, err := m.RevokeStaged(id, userID, reason)
 	if cleanup != nil {
 		cleanup()
 	}
 	return err
 }
 
-// RevokeStaged makes the exact session inactive and removes it from the
-// Manager indexes synchronously, then returns the sendMu/UDP notification work
-// for execution outside caller locks. This keeps auth and coordinator teardown
-// non-blocking while preserving audio-before-revocation ordering.
-func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, error) {
+// RevokeStaged makes id inactive synchronously and returns the post-unlock
+// drain and revocation notification work carrying reason.
+func (m *Manager) RevokeStaged(id [16]byte, userID int64, reason RevocationReason) (RevocationCleanup, error) {
+	reason = normalizeRevocationReason(reason)
 	sess, active, handler, err := m.revokeStaged(id, userID)
 	if sess == nil {
 		if errors.Is(err, ErrSessionNotFound) {
@@ -776,7 +779,7 @@ func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, er
 		}
 		return nil, err
 	}
-	cleanup := m.revocationCleanup(sess, active, handler)
+	cleanup := m.revocationCleanup(sess, active, reason, handler)
 	if !active {
 		return cleanup, ErrSessionNotFound
 	}
@@ -784,9 +787,9 @@ func (m *Manager) RevokeStaged(id [16]byte, userID int64) (RevocationCleanup, er
 }
 
 // RevokeStagedForPublication removes one exact session and returns separate
-// send-drain and notification work. Callers use the drain before publication
-// and retain the notification cleanup for after publication.
-func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64) (SessionSendDrain, RevocationCleanup, error) {
+// send-drain and revocation notification work carrying reason.
+func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64, reason RevocationReason) (SessionSendDrain, RevocationCleanup, error) {
+	reason = normalizeRevocationReason(reason)
 	sess, active, handler, err := m.revokeStaged(id, userID)
 	if sess == nil {
 		if errors.Is(err, ErrSessionNotFound) {
@@ -797,7 +800,7 @@ func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64) (Session
 	drain := SessionSendDrain(func() {
 		drainSessionSends(sess)
 	})
-	cleanup := m.revocationCleanup(sess, active, handler)
+	cleanup := m.revocationCleanup(sess, active, reason, handler)
 	if !active {
 		return drain, cleanup, ErrSessionNotFound
 	}
@@ -805,8 +808,7 @@ func (m *Manager) RevokeStagedForPublication(id [16]byte, userID int64) (Session
 }
 
 // revokeStaged deactivates and removes one exact session without waiting for
-// its send barrier. The returned session remains owned by the caller's staged
-// drain/notification work after Manager indexes are cleared.
+// its send barrier.
 func (m *Manager) revokeStaged(id [16]byte, userID int64) (*Session, bool, RevocationHandler, error) {
 	m.mu.Lock()
 	sess, ok := m.sessions[id]
@@ -831,15 +833,14 @@ func (m *Manager) revokeStaged(id [16]byte, userID int64) (*Session, bool, Revoc
 
 // revocationCleanup builds the post-drain notification work shared by staged
 // revocation entry points.
-func (m *Manager) revocationCleanup(sess *Session, active bool, handler RevocationHandler) RevocationCleanup {
+func (m *Manager) revocationCleanup(sess *Session, active bool, reason RevocationReason, handler RevocationHandler) RevocationCleanup {
 	return RevocationCleanup(func() {
-		runRevocation(revocationWork{session: sess, reason: RevocationRevoked, handler: handler, notify: active})
+		runRevocation(revocationWork{session: sess, reason: reason, handler: handler, notify: active})
 	})
 }
 
-// Purge is the only full-table scan entry point. It deletes every expired
-// session without revocation notifications; the UDP server drives it from a
-// 30s ticker. The UDP hot path never calls Purge.
+// Purge deletes every expired session (enforcing both SessionTTL and
+// LivenessTimeout) and emits expiry callbacks outside Manager locks.
 func (m *Manager) Purge() int {
 	type expiredSession struct {
 		id     [16]byte
@@ -879,9 +880,6 @@ func (m *Manager) Purge() int {
 }
 
 // newExpiryDrainLocked creates the barrier for a naturally expired session.
-// Callers must hold Manager.mu; the barrier is retained only when the staged
-// callback is installed so a later application lookup can recover a callback
-// that was already removed by UDP or Purge.
 func (m *Manager) newExpiryDrainLocked(id [16]byte, session *Session) SessionSendDrain {
 	drain := SessionSendDrain(func() { drainSessionSends(session) })
 	if m.onExpireBarrier == nil {
@@ -892,9 +890,18 @@ func (m *Manager) newExpiryDrainLocked(id [16]byte, session *Session) SessionSen
 	return barrier.drain
 }
 
-// pendingExpiryDrain returns a previously queued natural-expiry barrier for an
-// exact teardown operation. The returned barrier remains safe if the expiry
-// worker claims it concurrently.
+// newByeDrainLocked creates the barrier for a session closed via UDP BYE.
+func (m *Manager) newByeDrainLocked(id [16]byte, session *Session) SessionSendDrain {
+	drain := SessionSendDrain(func() { drainSessionSends(session) })
+	if m.onByeBarrier == nil {
+		return drain
+	}
+	barrier := &expiryBarrier{manager: m, id: id, session: session}
+	m.expiryBarriers[id] = barrier
+	return barrier.drain
+}
+
+// pendingExpiryDrain returns a previously queued teardown barrier.
 func (m *Manager) pendingExpiryDrain(id [16]byte) SessionSendDrain {
 	m.mu.Lock()
 	drain := m.pendingExpiryDrainLocked(id)
@@ -902,8 +909,8 @@ func (m *Manager) pendingExpiryDrain(id [16]byte) SessionSendDrain {
 	return drain
 }
 
-// pendingExpiryDrainLocked returns a previously queued natural-expiry barrier
-// for a staged application lookup. Callers must hold Manager.mu.
+// pendingExpiryDrainLocked returns a previously queued teardown barrier while
+// Manager.mu is held.
 func (m *Manager) pendingExpiryDrainLocked(id [16]byte) SessionSendDrain {
 	if barrier := m.expiryBarriers[id]; barrier != nil {
 		return barrier.drain
@@ -911,8 +918,7 @@ func (m *Manager) pendingExpiryDrainLocked(id [16]byte) SessionSendDrain {
 	return nil
 }
 
-// clearExpiryBarrier drops a completed natural-expiry barrier if it is still
-// the entry for id. It never waits while holding Manager.mu.
+// clearExpiryBarrier drops a completed teardown barrier if it is still current.
 func (m *Manager) clearExpiryBarrier(id [16]byte, barrier *expiryBarrier) {
 	m.mu.Lock()
 	if current := m.expiryBarriers[id]; current == barrier {
@@ -921,16 +927,14 @@ func (m *Manager) clearExpiryBarrier(id [16]byte, barrier *expiryBarrier) {
 	m.mu.Unlock()
 }
 
-// Len returns the current number of table entries, including not-yet-purged
-// expired sessions. It is intended for diagnostics and tests.
+// Len returns the current number of table entries.
 func (m *Manager) Len() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.sessions)
 }
 
-// deleteLocked removes id from the table and the user index. Callers must
-// hold m.mu and must not hold Session.mu.
+// deleteLocked removes id from the table and user index while Manager.mu is held.
 func (m *Manager) deleteLocked(id [16]byte, userID int64) {
 	delete(m.sessions, id)
 	if current, ok := m.byUser[userID]; ok && current == id {
@@ -938,37 +942,38 @@ func (m *Manager) deleteLocked(id [16]byte, userID int64) {
 	}
 }
 
-// expiredLocked reports whether the session deadline has passed. Callers must
-// hold Session.mu.
+// expiredLocked reports whether either SessionTTL (90s) or active UDP
+// LivenessTimeout (20s once traffic has started) has elapsed.
 func (s *Session) expiredLocked(nowMS int64) bool {
-	return nowMS >= s.ExpiresAt
+	if nowMS >= s.ExpiresAt {
+		return true
+	}
+	if s.livenessDeadline > 0 && nowMS >= s.livenessDeadline {
+		return true
+	}
+	return false
 }
 
-// touchLocked slides the deadline to now + SessionTTL. Callers must hold
-// Session.mu.
+// touchLocked slides both SessionTTL and active LivenessTimeout forward.
+// Never call this for ControlOpBye.
 func (s *Session) touchLocked(nowMS int64) {
 	s.ExpiresAt = nowMS + SessionTTL.Milliseconds()
+	s.livenessDeadline = nowMS + LivenessTimeout.Milliseconds()
 }
 
 // deactivateLocked makes a removed session reject every future receive and
-// send reservation. Callers hold s.mu before removing it from Manager indexes.
+// send reservation.
 func (s *Session) deactivateLocked() {
 	s.active = false
 }
 
-// cryptoSnapshot copies the c2s AEAD handle and mode out of the session. The
-// AEAD instance is immutable after session creation, so no key bytes are
-// copied; the UDP read loop uses it outside Session.mu for decryption.
+// cryptoSnapshot copies the c2s AEAD handle and mode out of the session.
 func (s *Session) cryptoSnapshot() (encrypted bool, c2sAEAD cipher.AEAD) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.encrypted, s.c2sAEAD
 }
 
-// acceptPacket runs replay, TTL slide and remote learning in one short
-// critical section. Semantic validation (heartbeat shape, speaker_id,
-// registered channel, flags) happens before this call, so invalid packets can
-// never extend TTL or move the remote address.
 type receiveDecision uint8
 
 const (
@@ -978,64 +983,76 @@ const (
 	receiveDroppedInactive
 )
 
-// pathChallengePlan describes one s2c PATH_CHALLENGE datagram to transmit
-// outside Session.mu after acceptPacket validates an inbound packet.
+// pathChallengePlan describes one s2c 0x03 PATH_CHALLENGE datagram (16B token
+// + 1B purpose) to enqueue outside Session.mu.
 type pathChallengePlan struct {
-	remote    *net.UDPAddr
-	token     [PathTokenSize]byte
-	encrypted bool
-	s2cAEAD   cipher.AEAD
+	remote  *net.UDPAddr
+	token   [PathTokenSize]byte
+	purpose PathChallengePurpose
 }
 
-// acceptPacket atomically validates liveness, replay and authenticated rate
-// budget before advancing the replay window or driving return-routability path
-// validation.
+// acceptOutcome summarizes all side effects to enqueue outside Session.mu
+// after acceptPacket finishes its short critical section.
+type acceptOutcome struct {
+	decision        receiveDecision
+	challenge       *pathChallengePlan
+	pongRemote      *net.UDPAddr
+	confirmedRemote *net.UDPAddr
+	rtt             time.Duration
+	pathValidated   bool
+	rttMeasured     bool
+	byeReceived     bool
+}
+
+// acceptPacket atomically validates liveness, replay, and authenticated rate
+// budget before advancing the replay window and updating path/RTT state.
 //
-// Returns:
-//   - decision: accepted / replay / rate-limited / inactive
-//   - challenge: non-nil when an s2c PATH_CHALLENGE should be sent
-//   - pongRemote: non-nil when an immediate s2c PONG should echo a validated-path PING
-//   - confirmedRemote: non-nil when an immediate s2c PATH_CONFIRMED should ack PATH_RESPONSE
-//   - rtt: measured path validation RTT when validated is true
-//   - validated: true when PATH_RESPONSE matched pendingToken and promoted s.remote
-func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, datagramBytes int, controlOp ControlOp, controlPayload []byte) (decision receiveDecision, challenge *pathChallengePlan, pongRemote *net.UDPAddr, confirmedRemote *net.UDPAddr, rtt time.Duration, validated bool) {
+// Process invariants:
+//   - ControlOpBye NEVER slides TTL/liveness; it immediately clears peer state
+//     and marks byeReceived=true so the caller removes the session from Manager
+//     and notifies the control plane outside Session.mu.
+//   - Path validation (purpose=0) and periodic RTT probes (purpose=1) use
+//     independent token slots so RTT probing never clobbers an in-flight NAT
+//     migration and only purpose=0 emits PATH_CONFIRMED.
+func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, datagramBytes int, controlOp ControlOp, controlPayload []byte) acceptOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.active {
-		return receiveDroppedInactive, nil, nil, nil, 0, false
+		return acceptOutcome{decision: receiveDroppedInactive}
 	}
 	if !s.rxReplay.WouldAccept(seq) {
-		return receiveDroppedReplay, nil, nil, nil, 0, false
+		return acceptOutcome{decision: receiveDroppedReplay}
 	}
 	if !s.rxBudget.TakeAt(now) {
-		return receiveDroppedRateLimit, nil, nil, nil, 0, false
+		return acceptOutcome{decision: receiveDroppedRateLimit}
 	}
 	accepted, advanced := s.rxReplay.Accept(seq)
 	if !accepted {
 		panic("protocol: replay window changed while session lock held")
 	}
+
+	if controlOp == ControlOpBye {
+		// Never call touchLocked on BYE: clear peer addresses and signal the
+		// caller to deactivate and tear down the session immediately.
+		s.remote = nil
+		s.pendingRemote = nil
+		s.pendingHasToken = false
+		s.pendingRxBytes = 0
+		s.pendingTxBytes = 0
+		s.pendingLastProbeAt = time.Time{}
+		s.rttProbeHasToken = false
+		return acceptOutcome{decision: receiveAccepted, byeReceived: true}
+	}
+
 	s.touchLocked(now.UnixMilli())
 
 	if remote == nil {
-		return receiveAccepted, nil, nil, nil, 0, false
-	}
-
-	if controlOp == ControlOpBye {
-		if s.remote != nil && sameUDPAddr(s.remote, remote) {
-			s.remote = nil
-		}
-		if s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) {
-			s.pendingRemote = nil
-			s.pendingHasToken = false
-			s.pendingRxBytes = 0
-			s.pendingTxBytes = 0
-			s.pendingLastProbeAt = time.Time{}
-		}
-		return receiveAccepted, nil, nil, nil, 0, false
+		return acceptOutcome{decision: receiveAccepted}
 	}
 
 	if controlOp == ControlOpPathResponse {
+		// 1. Check pending path validation / NAT migration slot (purpose=0).
 		if s.pendingHasToken && s.pendingRemote != nil && sameUDPAddr(s.pendingRemote, remote) && len(controlPayload) == PathTokenSize && subtle.ConstantTimeCompare(controlPayload, s.pendingToken[:]) == 1 {
 			measured := now.Sub(s.pendingSentAt)
 			if measured < 0 {
@@ -1048,59 +1065,76 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 			s.pendingRxBytes = 0
 			s.pendingTxBytes = 0
 			s.pendingLastProbeAt = time.Time{}
+			// Path changed/initialized: reset periodic RTT probe schedule.
+			s.rttProbeHasToken = false
 			s.lastRTTProbeAt = now
-			return receiveAccepted, nil, nil, cloneUDPAddr(confirmed), measured, true
+			return acceptOutcome{
+				decision:        receiveAccepted,
+				confirmedRemote: cloneUDPAddr(confirmed),
+				rtt:             measured,
+				pathValidated:   true,
+				rttMeasured:     true,
+			}
 		}
-		return receiveAccepted, nil, nil, nil, 0, false
+		// 2. Check periodic RTT probe slot on the already validated path (purpose=1).
+		// Does NOT emit PATH_CONFIRMED and does NOT disturb pendingRemote.
+		if s.rttProbeHasToken && s.remote != nil && sameUDPAddr(s.remote, remote) && len(controlPayload) == PathTokenSize && subtle.ConstantTimeCompare(controlPayload, s.rttProbeToken[:]) == 1 {
+			measured := now.Sub(s.rttProbeSentAt)
+			if measured < 0 {
+				measured = 0
+			}
+			s.rttProbeHasToken = false
+			return acceptOutcome{
+				decision:    receiveAccepted,
+				rtt:         measured,
+				rttMeasured: true,
+			}
+		}
+		return acceptOutcome{decision: receiveAccepted}
 	}
 
 	// Already validated path: reply PONG immediately to PING, expire any stuck
-	// pending probe after pathPendingTimeout, and trigger periodic RTT probes
-	// on any valid packet (speaking or silent).
+	// RTT probe after pathPendingTimeout, and trigger periodic purpose=1 RTT
+	// probes without touching any concurrent pendingRemote migration slot.
 	if s.remote != nil && sameUDPAddr(s.remote, remote) {
-		if s.pendingHasToken && now.Sub(s.pendingSentAt) >= pathPendingTimeout {
-			s.pendingHasToken = false
-			s.pendingRemote = nil
-			s.pendingRxBytes = 0
-			s.pendingTxBytes = 0
-			s.pendingLastProbeAt = time.Time{}
+		if s.rttProbeHasToken && now.Sub(s.rttProbeSentAt) >= pathPendingTimeout {
+			s.rttProbeHasToken = false
 		}
 		var pong *net.UDPAddr
 		if controlOp == ControlOpPing {
 			pong = cloneUDPAddr(s.remote)
 		}
-		if !s.pendingHasToken && (s.lastRTTProbeAt.IsZero() || now.Sub(s.lastRTTProbeAt) >= pathRTTProbeInterval) {
+		if !s.rttProbeHasToken && (s.lastRTTProbeAt.IsZero() || now.Sub(s.lastRTTProbeAt) >= pathRTTProbeInterval) {
 			var token [PathTokenSize]byte
 			if _, err := rand.Read(token[:]); err == nil {
-				s.pendingRemote = cloneUDPAddr(s.remote)
-				s.pendingToken = token
-				s.pendingHasToken = true
-				s.pendingSentAt = now
-				s.pendingLastProbeAt = now
-				s.pendingRxBytes = int64(datagramBytes)
-				s.pendingTxBytes = int64(MinControlPacketSize(s.encrypted) + PathTokenSize)
+				s.rttProbeToken = token
+				s.rttProbeHasToken = true
+				s.rttProbeSentAt = now
 				s.lastRTTProbeAt = now
-				return receiveAccepted, &pathChallengePlan{
-					remote:    cloneUDPAddr(s.remote),
-					token:     token,
-					encrypted: s.encrypted,
-					s2cAEAD:   s.s2cAEAD,
-				}, pong, nil, 0, false
+				return acceptOutcome{
+					decision:   receiveAccepted,
+					pongRemote: pong,
+					challenge: &pathChallengePlan{
+						remote:  cloneUDPAddr(s.remote),
+						token:   token,
+						purpose: PathPurposeRTTProbe,
+					},
+				}
 			}
 		}
-		return receiveAccepted, nil, pong, nil, 0, false
+		return acceptOutcome{decision: receiveAccepted, pongRemote: pong}
 	}
 
 	// Migration only follows high-water advancement once a path is validated so
 	// late in-window packets from an old NAT mapping never trigger rollback.
 	if s.remote != nil && !advanced {
-		return receiveAccepted, nil, nil, nil, 0, false
+		return acceptOutcome{decision: receiveAccepted}
 	}
 
 	if s.pendingRemote == nil || !sameUDPAddr(s.pendingRemote, remote) {
 		var token [PathTokenSize]byte
 		if _, err := rand.Read(token[:]); err != nil {
-			return receiveAccepted, nil, nil, nil, 0, false
+			return acceptOutcome{decision: receiveAccepted}
 		}
 		s.pendingRemote = cloneUDPAddr(remote)
 		s.pendingToken = token
@@ -1113,24 +1147,25 @@ func (s *Session) acceptPacket(seq uint64, now time.Time, remote *net.UDPAddr, d
 		s.pendingRxBytes += int64(datagramBytes)
 	}
 
-	challengeSize := int64(MinControlPacketSize(s.encrypted) + PathTokenSize)
+	challengeSize := int64(MinControlPacketSize(s.encrypted) + PathChallengePayloadSize)
 	if (s.pendingLastProbeAt.IsZero() || now.Sub(s.pendingLastProbeAt) >= pathChallengeCooldown) && s.pendingTxBytes+challengeSize <= s.pendingRxBytes*pathAmplificationFactor {
 		s.pendingTxBytes += challengeSize
 		s.pendingLastProbeAt = now
 		s.pendingSentAt = now
-		return receiveAccepted, &pathChallengePlan{
-			remote:    cloneUDPAddr(s.pendingRemote),
-			token:     s.pendingToken,
-			encrypted: s.encrypted,
-			s2cAEAD:   s.s2cAEAD,
-		}, nil, nil, 0, false
+		return acceptOutcome{
+			decision: receiveAccepted,
+			challenge: &pathChallengePlan{
+				remote:  cloneUDPAddr(s.pendingRemote),
+				token:   s.pendingToken,
+				purpose: PathPurposeValidate,
+			},
+		}
 	}
-	return receiveAccepted, nil, nil, nil, 0, false
+	return acceptOutcome{decision: receiveAccepted}
 }
 
 // reserveControlSendSeq allocates the next s2c sequence for a control frame
-// (such as PATH_CHALLENGE) directed to an explicit address without requiring
-// s.remote to be validated yet.
+// directed to an explicit address without requiring s.remote to be validated.
 func (s *Session) reserveControlSendSeq() (seq uint64, encrypted bool, s2cAEAD cipher.AEAD, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1166,9 +1201,7 @@ func sameUDPAddr(a, b *net.UDPAddr) bool {
 }
 
 // reserveSendSeq allocates the next s2c sequence inside Session.mu, then
-// snapshots the s2c AEAD handle and remote for use outside the lock. The
-// reservation is never rolled back, even if the subsequent WriteTo fails:
-// reusing a seq would reuse a GCM nonce under the same key.
+// snapshots the s2c AEAD handle and remote for use outside the lock.
 func (s *Session) reserveSendSeq() (seq uint64, encrypted bool, s2cAEAD cipher.AEAD, remote *net.UDPAddr, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1199,9 +1232,7 @@ type revocationWork struct {
 }
 
 // runRevocation serializes explicit revocation behind old audio writes without
-// holding Manager.mu. It drains sendMu even without a notification handler so
-// removal is a Send barrier. A missing peer or exhausted sequence skips the
-// best-effort callback because no valid UDP notification can be built.
+// holding Manager.mu.
 func runRevocation(work revocationWork) {
 	if work.session == nil {
 		return
@@ -1226,8 +1257,7 @@ func runRevocation(work revocationWork) {
 }
 
 // drainSessionSends waits for the session's in-flight packet writes without
-// holding Manager.mu or Session.mu. The session must already be inactive so no
-// new Send can pass reserveSendSeq after this barrier is released.
+// holding Manager.mu or Session.mu.
 func drainSessionSends(session *Session) {
 	if session == nil {
 		return
@@ -1237,8 +1267,7 @@ func drainSessionSends(session *Session) {
 }
 
 // newRevokedSnapshotLocked captures everything needed for a best-effort
-// revocation notification. Callers must hold Session.mu after sendMu has
-// drained. The SendSeq reservation is never rolled back.
+// revocation notification while Session.mu is held after sendMu has drained.
 func newRevokedSnapshotLocked(s *Session) RevokedSessionSnapshot {
 	snap := RevokedSessionSnapshot{
 		ID:        s.ID,
@@ -1263,9 +1292,7 @@ func randomSessionID() ([16]byte, error) {
 	return id, nil
 }
 
-// cloneUDPAddr deep-copies a UDP address. ReadFrom's addr may alias kernel
-// buffer memory, and snapshots must outlive the read buffer, so the IP slice
-// is always copied.
+// cloneUDPAddr deep-copies a UDP address so snapshots outlive read buffers.
 func cloneUDPAddr(addr *net.UDPAddr) *net.UDPAddr {
 	if addr == nil {
 		return nil

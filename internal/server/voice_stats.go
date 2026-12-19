@@ -62,7 +62,7 @@ func (v *voiceRuntime) runVoiceStats(ctx context.Context) error {
 					continue
 				}
 				data := v.diagnostics.snapshot(authority.VoiceSessionID, now, congestion)
-				frame, err := realtime.NewVoiceStatsFrame(authority.VoiceSessionID, data)
+				frame, err := realtime.NewVoiceStatsFrame(v.serverID, authority.VoiceSessionID, data, now.UnixMilli())
 				if err != nil {
 					return err
 				}
@@ -242,7 +242,6 @@ func (d *voiceDiagnostics) snapshot(sessionID [16]byte, now time.Time, congestio
 		congestionPtr = &c
 	}
 	base := realtime.VoiceStatsData{
-		ServerTime:      now.UnixMilli(),
 		CongestionLevel: congestionPtr,
 	}
 	if d == nil || sessionID == [16]byte{} {

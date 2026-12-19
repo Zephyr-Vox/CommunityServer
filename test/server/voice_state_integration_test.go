@@ -14,12 +14,14 @@ import (
 	"zephyr.vox/server/ce/internal/protocol"
 )
 
-func setLiveVoiceState(t *testing.T, conn *websocket.Conn, requestID string, selfMuted, selfDeafened bool) (bool, bool) {
+func setLiveVoiceState(t *testing.T, run *liveRun, conn *websocket.Conn, cmdID string, selfMuted, selfDeafened bool) (bool, bool) {
 	t.Helper()
 	if err := conn.WriteJSON(map[string]any{
-		"type":       "voice.state.set",
-		"request_id": requestID,
-		"data": map[string]any{
+		"op":   "cmd",
+		"id":   cmdID,
+		"name": "voice.state.set",
+		"meta": map[string]any{"server_id": run.serverID},
+		"body": map[string]any{
 			"self_muted":    selfMuted,
 			"self_deafened": selfDeafened,
 		},
@@ -30,28 +32,27 @@ func setLiveVoiceState(t *testing.T, conn *websocket.Conn, requestID string, sel
 	for time.Now().Before(deadline) {
 		frame, err := readLiveWSFrame(conn, time.Until(deadline))
 		if err != nil {
-			t.Fatalf("waiting for voice.state.set command.ok: %v", err)
+			t.Fatalf("waiting for voice.state.set ok: %v", err)
 		}
-		if frame.Type == "command.error" && frame.RequestID == requestID {
-			t.Fatalf("voice.state.set failed: %s", string(frame.Data))
+		if frame.Op == "err" && frame.ID == cmdID {
+			t.Fatalf("voice.state.set failed: %s", string(frame.Body))
 		}
-		if frame.Type != "command.ok" || frame.RequestID != requestID {
+		if frame.Op != "ok" || frame.ID != cmdID {
 			continue
 		}
 		var reply struct {
-			CommandType  string `json:"command_type"`
-			SelfMuted    bool   `json:"self_muted"`
-			SelfDeafened bool   `json:"self_deafened"`
+			SelfMuted    bool `json:"self_muted"`
+			SelfDeafened bool `json:"self_deafened"`
 		}
-		if err := json.Unmarshal(frame.Data, &reply); err != nil {
+		if err := json.Unmarshal(frame.Body, &reply); err != nil {
 			t.Fatal(err)
 		}
-		if reply.CommandType != "voice.state.set" {
-			t.Fatalf("command_type = %q, want voice.state.set", reply.CommandType)
+		if frame.Name != "voice.state.set" {
+			t.Fatalf("name = %q, want voice.state.set", frame.Name)
 		}
 		return reply.SelfMuted, reply.SelfDeafened
 	}
-	t.Fatalf("timed out waiting for voice.state.set %s", requestID)
+	t.Fatalf("timed out waiting for voice.state.set %s", cmdID)
 	return false, false
 }
 
@@ -63,23 +64,19 @@ func waitLiveMemberUpdated(t *testing.T, conn *websocket.Conn, wantUserID string
 		if err != nil {
 			t.Fatalf("waiting for channel.member.updated for user %s: %v", wantUserID, err)
 		}
-		if frame.Type != "state.event" || frame.stateEventType() != "channel.member.updated" {
+		if frame.Op != "event" || frame.Name != "channel.member.updated" {
 			continue
 		}
-		var ev struct {
-			Payload struct {
-				Membership struct {
-					UserID   string `json:"user_id"`
-					Muted    bool   `json:"muted"`
-					Deafened bool   `json:"deafened"`
-				} `json:"membership"`
-			} `json:"payload"`
+		var membership struct {
+			UserID   string `json:"user_id"`
+			Muted    bool   `json:"muted"`
+			Deafened bool   `json:"deafened"`
 		}
-		if err := json.Unmarshal(frame.Data, &ev); err != nil {
+		if err := json.Unmarshal(frame.Body, &membership); err != nil {
 			t.Fatal(err)
 		}
-		if ev.Payload.Membership.UserID == wantUserID {
-			return ev.Payload.Membership.Muted, ev.Payload.Membership.Deafened
+		if membership.UserID == wantUserID {
+			return membership.Muted, membership.Deafened
 		}
 	}
 	t.Fatalf("timed out waiting for channel.member.updated for user %s", wantUserID)
@@ -92,7 +89,7 @@ func assertNoRelayedAudio(t *testing.T, source, destination *net.UDPConn, source
 	for i := 0; i < 4; i++ {
 		transportSeq := *nextTransportSeq
 		*nextTransportSeq = transportSeq + 1
-		packet, err := protocol.EncodeC2SMediaPacket(sourceSession.id, transportSeq, sourceSession.encrypted, nil, 1, uint16(100+i), 0, payload)
+		packet, err := protocol.EncodeC2SMediaPacket(sourceSession.id, transportSeq, sourceSession.encrypted, nil, testMediaHeader(uint16(100+i)), payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,17 +107,18 @@ func assertNoRelayedAudio(t *testing.T, source, destination *net.UDPConn, source
 			t.Fatal(err)
 		}
 		gotID, _, got, ok := protocol.DecodeS2CPacket(buffer[:n], destinationSession.encrypted, nil)
-		if ok && !got.Control && gotID == destinationSession.id && got.StreamType == 1 && got.SpeakerID == sourceUserID && bytes.Equal(got.Payload, payload) {
+		if ok && !got.Control && gotID == destinationSession.id && got.Media.StreamType == 1 && got.SpeakerID == sourceUserID && bytes.Equal(got.Payload, payload) {
 			t.Fatalf("muted source %d unexpectedly relayed mic audio", sourceUserID)
 		}
 	}
 }
 
 // TestLiveVoiceStateMuteDeafenAndServerMuteProjection verifies end-to-end:
-// 1. WS voice.state.set broadcasts channel.member.updated and drops mic relay packets while self-muted.
-// 2. Server voice moderation mute folds transparently into channel.member.updated(muted=true) with no server_muted leak.
-// 3. Clearing self_muted while server-muted emits zero spurious updates and keeps relay blocked.
-// 4. Removing the moderation mute restores channel.member.updated(muted=false) and resumes mic audio relay.
+//  1. WS voice.state.set broadcasts flat channel.member.updated and drops mic relay packets while self-muted.
+//  2. Server voice moderation mute folds transparently into channel.member.updated(muted=true) with no server_muted leak.
+//  3. Clearing self_muted while server-muted emits zero spurious updates and keeps relay blocked.
+//  4. Removing the moderation mute emits consolidated moderation.updated(action="removed") followed by
+//     channel.member.updated(muted=false) and resumes mic audio relay.
 func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 	run := startLiveRun(t)
 	owner, member := bootstrapLiveUsers(t, run)
@@ -130,14 +128,14 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 	ownerCursor := snapshotCursor(t, run, owner)
 	ownerWS, _ := openLiveWS(t, run, owner)
 	defer ownerWS.Close()
-	syncLiveWS(t, ownerWS, ownerCursor)
-	ownerSession := joinLiveVoice(t, ownerWS, channelID, "vs-owner-join-001")
+	syncLiveWS(t, run, ownerWS, ownerCursor)
+	ownerSession := joinLiveVoice(t, run, ownerWS, channelID, "vs-owner-join-001")
 
 	memberCursor := snapshotCursor(t, run, member)
 	memberWS, _ := openLiveWS(t, run, member)
 	defer memberWS.Close()
-	syncLiveWS(t, memberWS, memberCursor)
-	memberSession := joinLiveVoice(t, memberWS, channelID, "vs-member-join-01")
+	syncLiveWS(t, run, memberWS, memberCursor)
+	memberSession := joinLiveVoice(t, run, memberWS, channelID, "vs-member-join-01")
 
 	ownerUDP := openVoiceClient(t, run)
 	defer ownerUDP.Close()
@@ -150,7 +148,7 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 	drainUDP(t, ownerUDP)
 
 	// 1. Member self-mutes via WS voice.state.set -> owner sees muted=true, deafened=false, and mic relay drops.
-	gotMuted, gotDeaf := setLiveVoiceState(t, memberWS, "voice-state-set-0001", true, false)
+	gotMuted, gotDeaf := setLiveVoiceState(t, run, memberWS, "voice-state-set-0001", true, false)
 	if !gotMuted || gotDeaf {
 		t.Fatalf("voice.state.set reply = (%v, %v), want (true, false)", gotMuted, gotDeaf)
 	}
@@ -161,7 +159,7 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 	assertNoRelayedAudio(t, memberUDP, ownerUDP, memberSession, ownerSession, member.id, []byte("blocked-self-mute"), &memberNextSeq)
 
 	// 2. Member unmutes -> owner sees muted=false, deafened=false, and mic relay resumes.
-	gotMuted, gotDeaf = setLiveVoiceState(t, memberWS, "voice-state-set-0002", false, false)
+	gotMuted, gotDeaf = setLiveVoiceState(t, run, memberWS, "voice-state-set-0002", false, false)
 	if gotMuted || gotDeaf {
 		t.Fatalf("voice.state.set reply = (%v, %v), want (false, false)", gotMuted, gotDeaf)
 	}
@@ -173,8 +171,8 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 	drainUDP(t, ownerUDP)
 
 	// 3. Owner creates a server voice mute on member -> owner sees identical channel.member.updated(muted=true, deafened=false).
-	muteBody := fmt.Sprintf(`{"scope":{"type":"channel","id":"%s"},"user_id":"%s","kind":"voice","reason":"quiet"}`, channelID, memberIDStr)
-	status, respHeaders, respBody := liveRequest(t, run, http.MethodPost, "/api/v1/mutes", owner.token, "vs-mute-create-01", "", muteBody, nil)
+	muteBody := fmt.Sprintf(`{"scope":{"kind":"channel","id":"%s"},"user_id":"%s","kind":"voice","reason":"quiet"}`, channelID, memberIDStr)
+	status, respHeaders, respBody := liveRequest(t, run, http.MethodPost, run.serverPath("/mutes"), owner.token, "vs-mute-create-01", muteBody, nil)
 	if status != http.StatusCreated {
 		t.Fatalf("create mute status = %d, body = %s", status, respBody)
 	}
@@ -194,12 +192,13 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 
 	// 4. Member toggling self_muted while server-muted must not leak any channel.member.updated
 	// before the mute is lifted.
-	_, _ = setLiveVoiceState(t, memberWS, "voice-state-set-0003", true, false)
-	_, _ = setLiveVoiceState(t, memberWS, "voice-state-set-0004", false, false)
+	_, _ = setLiveVoiceState(t, run, memberWS, "voice-state-set-0003", true, false)
+	_, _ = setLiveVoiceState(t, run, memberWS, "voice-state-set-0004", false, false)
 
-	// 5. Owner deletes the voice mute -> observer receives moderation.mute.removed followed by
+	// 5. Owner deletes the voice mute -> observer receives consolidated
+	// moderation.updated (with bumped moderation_epoch) followed by
 	// channel.member.updated(muted=false, deafened=false) with ZERO leaked updates in between.
-	status, _, delBody := liveRequest(t, run, http.MethodDelete, "/api/v1/mutes/"+createdMute.ID, owner.token, "vs-mute-delete-01", "", "", http.Header{"If-Match": {muteETag}})
+	status, _, delBody := liveRequest(t, run, http.MethodDelete, run.serverPath("/mutes/"+createdMute.ID), owner.token, "vs-mute-delete-01", "", http.Header{"If-Match": {muteETag}})
 	if status != http.StatusNoContent {
 		t.Fatalf("delete mute status = %d, body = %s", status, delBody)
 	}
@@ -210,40 +209,47 @@ func TestLiveVoiceStateMuteDeafenAndServerMuteProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("waiting for unmute events: %v", err)
 		}
-		if frame.Type != "state.event" {
+		if frame.Op != "event" {
 			continue
 		}
-		evType := frame.stateEventType()
-		if evType == "moderation.mute.removed" {
-			sawMuteRemoved = true
-			continue
-		}
-		if evType == "channel.member.updated" {
-			if !sawMuteRemoved {
-				t.Fatalf("unexpected channel.member.updated leaked before mute removal: %s", string(frame.Data))
+		if frame.Name == "moderation.updated" {
+			var modEv struct {
+				Scope struct {
+					Kind string `json:"kind"`
+					ID   string `json:"id"`
+				} `json:"scope"`
+				ModerationEpoch int64 `json:"moderation_epoch"`
 			}
-			var ev struct {
-				Payload struct {
-					Membership struct {
-						UserID   string `json:"user_id"`
-						Muted    bool   `json:"muted"`
-						Deafened bool   `json:"deafened"`
-					} `json:"membership"`
-				} `json:"payload"`
-			}
-			if err := json.Unmarshal(frame.Data, &ev); err != nil {
+			if err := json.Unmarshal(frame.Body, &modEv); err != nil {
 				t.Fatal(err)
 			}
-			if ev.Payload.Membership.UserID == memberIDStr {
-				if ev.Payload.Membership.Muted || ev.Payload.Membership.Deafened {
-					t.Fatalf("observer channel.member.updated after unmute = (%v, %v), want (false, false)", ev.Payload.Membership.Muted, ev.Payload.Membership.Deafened)
+			if modEv.Scope.Kind == "channel" && modEv.Scope.ID == channelID && modEv.ModerationEpoch > 0 {
+				sawMuteRemoved = true
+			}
+			continue
+		}
+		if frame.Name == "channel.member.updated" {
+			if !sawMuteRemoved {
+				t.Fatalf("unexpected channel.member.updated leaked before mute removal: %s", string(frame.Body))
+			}
+			var membership struct {
+				UserID   string `json:"user_id"`
+				Muted    bool   `json:"muted"`
+				Deafened bool   `json:"deafened"`
+			}
+			if err := json.Unmarshal(frame.Body, &membership); err != nil {
+				t.Fatal(err)
+			}
+			if membership.UserID == memberIDStr {
+				if membership.Muted || membership.Deafened {
+					t.Fatalf("observer channel.member.updated after unmute = (%v, %v), want (false, false)", membership.Muted, membership.Deafened)
 				}
 				break
 			}
 		}
 	}
 	if !sawMuteRemoved {
-		t.Fatal("never observed moderation.mute.removed before channel.member.updated")
+		t.Fatal("never observed moderation.updated before channel.member.updated")
 	}
 	waitForRelayedAudio(t, memberUDP, ownerUDP, memberSession, ownerSession, member.id, []byte("resumed-after-server-unmute"), &memberNextSeq)
 }

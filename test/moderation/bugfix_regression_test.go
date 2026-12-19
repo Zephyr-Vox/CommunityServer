@@ -16,8 +16,9 @@ import (
 )
 
 // TestDeleteCancelsUpdatedMuteTimerAndLeavesNoZombie verifies that deleting a
-// mute whose expiry was previously updated (generation >= 2) cancels the active
-// DeadlineScheduler timer and deletes the runtime muteExpiry map entry.
+// mute whose expiry was previously updated via duration_ms (generation >= 2)
+// cancels the active DeadlineScheduler timer and deletes the runtime muteExpiry
+// map entry.
 func TestDeleteCancelsUpdatedMuteTimerAndLeavesNoZombie(t *testing.T) {
 	ctx := context.Background()
 	f, clock := newAtomicClockFixture(t, time.Now().UnixMilli())
@@ -29,12 +30,11 @@ func TestDeleteCancelsUpdatedMuteTimerAndLeavesNoZombie(t *testing.T) {
 	t.Cleanup(func() { _ = scheduler.Close(context.Background()) })
 	f.service.SetDeadlineScheduler(scheduler)
 
-	firstExp := clock.Load() + 60_000
 	created, _, err := f.service.Create(ctx, f.adminID, moderation.CreateInput{
-		Scope:     moderation.Scope{Type: "server"},
-		UserID:    f.memberID,
-		Kind:      "text",
-		ExpiresAt: &firstExp,
+		Scope:      moderation.Scope{Type: "server"},
+		UserID:     f.memberID,
+		Kind:       "text",
+		DurationMS: int64Ptr(60_000),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -45,13 +45,11 @@ func TestDeleteCancelsUpdatedMuteTimerAndLeavesNoZombie(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Update expiry to bump generation to 2 with a 350ms deadline so SQLite
-	// writes under -race finish well before it would fire.
-	secondExp := time.Now().UnixMilli() + 350
+	// Update expiry via relative duration_ms to bump generation to 2 with a
+	// 350ms deadline so SQLite writes under -race finish well before it fires.
 	clock.Store(time.Now().UnixMilli())
 	if _, _, err := f.service.Update(ctx, f.adminID, muteID, etag, moderation.UpdateInput{
-		ExpiresAtSet: true,
-		ExpiresAt:    &secondExp,
+		DurationMS: int64Ptr(350),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +74,58 @@ func TestDeleteCancelsUpdatedMuteTimerAndLeavesNoZombie(t *testing.T) {
 	}
 }
 
+// TestClearExpiryCancelsTimerAndDisarmsSchedule verifies that converting a
+// timed mute to permanent via clear_expiry cancels its scheduled timer and
+// bumps the schedule generation with deadline=0 (preventing stale timer races),
+// and that deleting the mute subsequently removes the map entry completely.
+func TestClearExpiryCancelsTimerAndDisarmsSchedule(t *testing.T) {
+	ctx := context.Background()
+	f, clock := newAtomicClockFixture(t, time.Now().UnixMilli())
+
+	var fired atomic.Int32
+	scheduler := realtime.NewDeadlineScheduler(func(task realtime.DeadlineTask) {
+		fired.Add(1)
+	})
+	t.Cleanup(func() { _ = scheduler.Close(context.Background()) })
+	f.service.SetDeadlineScheduler(scheduler)
+
+	// Refresh clock after fixture DB setup so the 350ms deadline is strictly in the future.
+	clock.Store(time.Now().UnixMilli())
+	created, _, err := f.service.Create(ctx, f.adminID, moderation.CreateInput{
+		Scope:      moderation.Scope{Type: "server"},
+		UserID:     f.memberID,
+		Kind:       "voice",
+		DurationMS: int64Ptr(350),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	muteID := f.muteID(t, created.ID)
+	cleared, _, err := f.service.Update(ctx, f.adminID, muteID, created.ETag, moderation.UpdateInput{
+		ClearExpiry: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.ExpiresAt != nil || cleared.Version != 2 {
+		t.Fatalf("cleared mute = %+v", cleared)
+	}
+	sched, hasSched := f.state.Current().MuteExpiry(muteID)
+	if !hasSched || sched.Generation != 2 || sched.Deadline != 0 {
+		t.Fatalf("clear_expiry schedule = (%+v, %t), want gen=2 deadline=0", sched, hasSched)
+	}
+	time.Sleep(450 * time.Millisecond)
+	if got := fired.Load(); got != 0 {
+		t.Fatalf("cancelled timer after clear_expiry fired %d times, want 0", got)
+	}
+	if _, err := f.service.Delete(ctx, f.adminID, muteID, cleared.ETag); err != nil {
+		t.Fatal(err)
+	}
+	if zombie, stillExists := f.state.Current().MuteExpiry(muteID); stillExists {
+		t.Fatalf("deleted mute retained zombie expiry entry: %+v", zombie)
+	}
+}
+
 // TestExpireEarlyWallClockRearmsTimer proves that if Expire runs before the
 // store's wall clock reaches deadline, the timer is re-armed for the remaining
 // store-clock delay instead of stranding the mute permanently.
@@ -96,15 +146,18 @@ func TestExpireEarlyWallClockRearmsTimer(t *testing.T) {
 	t.Cleanup(func() { _ = scheduler.Close(context.Background()) })
 	f.service.SetDeadlineScheduler(scheduler)
 
-	expiresAt := int64(1_050)
 	created, _, err := f.service.Create(ctx, f.adminID, moderation.CreateInput{
-		Scope:     moderation.Scope{Type: "server"},
-		UserID:    f.memberID,
-		Kind:      "voice",
-		ExpiresAt: &expiresAt,
+		Scope:      moderation.Scope{Type: "server"},
+		UserID:     f.memberID,
+		Kind:       "voice",
+		DurationMS: int64Ptr(50),
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	expiresAt := int64(1_050)
+	if created.ExpiresAt == nil || *created.ExpiresAt != expiresAt {
+		t.Fatalf("created expires_at = %v, want %d", created.ExpiresAt, expiresAt)
 	}
 	muteID := f.muteID(t, created.ID)
 	schedule, ok := f.state.Current().MuteExpiry(muteID)
@@ -134,7 +187,7 @@ func TestExpireEarlyWallClockRearmsTimer(t *testing.T) {
 
 // TestRestoreExpiriesExpiresOverdueMutesSynchronously verifies that already-past
 // mutes are expired directly during RestoreExpiries rather than bursting into
-// the asynchronous timer queue.
+// the asynchronous timer queue, and emit moderation.updated + self.updated.
 func TestRestoreExpiriesExpiresOverdueMutesSynchronously(t *testing.T) {
 	ctx := context.Background()
 	f, clock := newAtomicClockFixture(t, 1_000)
@@ -166,6 +219,11 @@ func TestRestoreExpiriesExpiresOverdueMutesSynchronously(t *testing.T) {
 	if len(f.state.Current().Mutes()) != 0 {
 		t.Fatalf("overdue mutes after RestoreExpiries = %d, want 0", len(f.state.Current().Mutes()))
 	}
+	assertModerationAndSelfEvents(t, f.publication, realtime.Scope{Type: "server"}, 1, f.memberID, func(self realtime.SnapshotSelf) {
+		if len(self.ActiveMutes) != 0 {
+			t.Fatalf("restored expiry self.updated active_mutes = %+v, want empty", self.ActiveMutes)
+		}
+	})
 }
 
 // TestDeleteConcurrentDurableReplayAfterRemoval proves that Delete does not
@@ -183,22 +241,7 @@ func TestDeleteConcurrentDurableReplayAfterRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursorSigner, err := realtime.NewCursorSigner("0123456789abcdef0123456789abcdef")
-	if err != nil {
-		t.Fatal(err)
-	}
-	visibility := realtime.NewVisibilityResolver()
-	bus, err := realtime.NewEventBus(cursorSigner, visibility)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(bus.Close)
-	syncStrategy, err := realtime.NewFullSnapshotSyncStrategy(f.publication, cursorSigner, visibility, bus)
-	if err != nil {
-		t.Fatal(err)
-	}
 	f.service.SetDurableIdempotency(durable)
-	f.service.SetStateCursorIssuer(syncStrategy)
 
 	created, _, err := f.service.Create(ctx, f.adminID, moderation.CreateInput{
 		Scope:  moderation.Scope{Type: "server"},
@@ -214,7 +257,17 @@ func TestDeleteConcurrentDurableReplayAfterRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	identity, err := realtime.NewHTTPCommandIdentity(f.adminID, http.MethodDelete, "/api/v0/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: created.ID}}, []realtime.CanonicalField{{Name: "If-Match", Value: etag}}, struct{}{})
+	identity, err := realtime.NewHTTPCommandIdentity(
+		f.adminID,
+		http.MethodDelete,
+		"/api/v2/servers/:server_id/mutes/:id",
+		[]realtime.CanonicalField{
+			{Name: "server_id", Value: moderationTestServerID},
+			{Name: "id", Value: created.ID},
+		},
+		[]realtime.CanonicalField{{Name: "If-Match", Value: etag}},
+		struct{}{},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

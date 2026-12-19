@@ -10,6 +10,8 @@ import (
 	"zephyr.vox/server/ce/internal/relay"
 )
 
+var _ relay.Sender = (*protocol.UDPServer)(nil)
+
 type relayGate struct {
 	acquired chan struct{}
 	release  chan struct{}
@@ -31,15 +33,26 @@ type relaySender struct {
 	closed bool
 }
 
-func (s *relaySender) Send(id [16]byte, channelType uint8, speakerID int64, channelSeq uint16, payload []byte) error {
+func (s *relaySender) Send(id [16]byte, header protocol.MediaHeader, speakerID int64, payload []byte) error {
 	s.mu.Lock()
-	s.frames = append(s.frames, relay.Frame{Source: relay.Source{UserID: speakerID, SessionID: id}, ChannelType: channelType, ChannelSeq: channelSeq, Payload: append([]byte(nil), payload...)})
+	s.frames = append(s.frames, relay.Frame{Source: relay.Source{UserID: speakerID, SessionID: id}, Media: header, Payload: append([]byte(nil), payload...)})
 	if !s.closed {
 		s.closed = true
 		close(s.done)
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+func testMediaHeader(streamType uint8, channelSeq uint16) protocol.MediaHeader {
+	return protocol.MediaHeader{
+		StreamType:  streamType,
+		CodecID:     protocol.CodecIDOpus,
+		PtimeMS:     20,
+		MediaFlags:  0,
+		StreamEpoch: 3,
+		ChannelSeq:  channelSeq,
+	}
 }
 
 func (s *relaySender) count() int {
@@ -89,7 +102,15 @@ func TestRelayCopiesAndFansOutValidatedFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := []byte{1, 2, 3}
-	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, ChannelType: 1, ChannelSeq: 17, TransportSeq: 42, Payload: payload})
+	wantMedia := protocol.MediaHeader{
+		StreamType:  1,
+		CodecID:     protocol.CodecIDOpus,
+		PtimeMS:     40,
+		MediaFlags:  0,
+		StreamEpoch: 5,
+		ChannelSeq:  17,
+	}
+	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, Media: wantMedia, TransportSeq: 42, Payload: payload})
 	payload[0] = 9
 	select {
 	case <-sender.done:
@@ -100,10 +121,16 @@ func TestRelayCopiesAndFansOutValidatedFrame(t *testing.T) {
 		t.Fatalf("send count = %d, want 1", got)
 	}
 	sender.mu.Lock()
-	got := sender.frames[0].Payload
+	sent := sender.frames[0]
 	sender.mu.Unlock()
-	if got[0] != 1 || got[1] != 2 || got[2] != 3 {
-		t.Fatalf("payload = %v, want copied original", got)
+	if sent.Source.UserID != source.UserID || sent.Source.SessionID != target.SessionID {
+		t.Fatalf("sent routing = %+v, want speaker=%d targetSession=%x", sent.Source, source.UserID, target.SessionID)
+	}
+	if sent.Media != wantMedia {
+		t.Fatalf("sent MediaHeader = %+v, want %+v", sent.Media, wantMedia)
+	}
+	if sent.Payload[0] != 1 || sent.Payload[1] != 2 || sent.Payload[2] != 3 {
+		t.Fatalf("payload = %v, want copied original", sent.Payload)
 	}
 	if err := r.Close(context.Background()); err != nil {
 		t.Fatal(err)
@@ -141,7 +168,7 @@ func TestRelayDropsQueuedFrameAfterAuthorityGenerationChanges(t *testing.T) {
 	if _, err := r.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, ChannelType: 1, ChannelSeq: 1, TransportSeq: 1, Payload: []byte{1}})
+	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, Media: testMediaHeader(1, 1), TransportSeq: 1, Payload: []byte{1}})
 	select {
 	case <-gate.acquired:
 	case <-time.After(time.Second):

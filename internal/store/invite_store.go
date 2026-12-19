@@ -14,8 +14,12 @@ type InviteStore struct {
 	now   func() int64
 }
 
-// Create inserts an invite and returns it. expiresAt and createdBy may be nil.
-func (s *InviteStore) Create(ctx context.Context, codeHash, roleKey string, usesLeft int64, expiresAt, createdBy *int64) (*db.Invite, error) {
+// Now returns the store's injected Unix-millisecond clock.
+func (s *InviteStore) Now() int64 { return s.now() }
+
+// Create inserts an invite with maxUses initial capacity and returns it.
+// expiresAt and createdBy may be nil.
+func (s *InviteStore) Create(ctx context.Context, codeHash, roleKey string, maxUses int64, expiresAt, createdBy *int64) (*db.Invite, error) {
 	id, err := s.idGen.Next()
 	if err != nil {
 		return nil, err
@@ -24,7 +28,8 @@ func (s *InviteStore) Create(ctx context.Context, codeHash, roleKey string, uses
 		ID:        id,
 		CodeHash:  codeHash,
 		RoleKey:   roleKey,
-		UsesLeft:  usesLeft,
+		MaxUses:   maxUses,
+		UsesLeft:  maxUses,
 		ExpiresAt: nullInt64(expiresAt),
 		CreatedBy: nullInt64(createdBy),
 		CreatedAt: s.now(),
@@ -66,10 +71,10 @@ func (s *InviteStore) Delete(ctx context.Context, id int64) error {
 	return mapError(err)
 }
 
-// List returns invites ordered by creation time descending, with
-// limit/offset pagination.
-func (s *InviteStore) List(ctx context.Context, limit, offset int64) ([]db.Invite, error) {
-	invites, err := s.q.ListInvites(ctx, db.ListInvitesParams{Limit: limit, Offset: offset})
+// List returns invites ordered by ID descending using keyset pagination. A
+// cursorID of 0 starts from the newest invite.
+func (s *InviteStore) List(ctx context.Context, cursorID, limit int64) ([]db.Invite, error) {
+	invites, err := s.q.ListInvites(ctx, db.ListInvitesParams{CursorID: cursorID, Limit: limit})
 	if err != nil {
 		return nil, mapError(err)
 	}

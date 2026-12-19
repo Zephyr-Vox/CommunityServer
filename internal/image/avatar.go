@@ -3,12 +3,15 @@ package image
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
 
 	"zephyr.vox/server/ce/internal/config"
+	"zephyr.vox/server/ce/internal/db"
 	"zephyr.vox/server/ce/internal/oss"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/snowflake"
@@ -16,16 +19,12 @@ import (
 )
 
 // AvatarBucket is the object storage bucket holding avatar files. The public
-// GET route is mounted against it (see internal/server/router.go).
+// GET route (/api/v2/avatars/:file) is mounted against it.
 const AvatarBucket = "avatars"
 
-// AvatarService implements the avatar feature: upload (transcode + store +
-// update the user's avatar column) and reset. The users.avatar column stores
-// only the object name ("<id>.jpg") — never a path — so the public base
-// prefix can change without migrating data. Responses carry the raw name;
-// clients build the full URL by joining it with the public prefix, which
-// today is the fixed route /avatar/ (a server metadata endpoint publishing
-// a configurable prefix is future work, not part of this module).
+// AvatarService implements the avatar feature: upload (transcode + SHA-256
+// digest + store + update users.avatar and users.avatar_hash), reset, and
+// ZephyrPass edge-cache mirroring.
 type AvatarService struct {
 	users          *store.UserStore
 	objects        *oss.LocalObjectStorage
@@ -51,13 +50,14 @@ type MutationGate interface {
 func (s *AvatarService) SetStateMutationGate(gate MutationGate) { s.gate = gate }
 
 // StateMutationFunc applies one avatar metadata update to a transaction-bound
-// store. It must not commit or perform object-storage cleanup.
-type StateMutationFunc func(context.Context, *store.Stores) error
+// store and returns the domain value (for example the updated *db.User). It
+// must not commit or perform object-storage cleanup.
+type StateMutationFunc func(context.Context, *store.Stores) (any, error)
 
 // StateMutationExecutor commits one avatar metadata update together with its
 // account state projection. The object bytes are already durable when this
 // callback runs, while the user-row update remains rollbackable.
-type StateMutationExecutor func(context.Context, int64, StateMutationFunc, any) error
+type StateMutationExecutor func(context.Context, int64, StateMutationFunc) (any, error)
 
 // StateMutationPreparer looks up a completed durable HTTP command before an
 // avatar upload or reset performs object-storage work.
@@ -83,8 +83,6 @@ var (
 )
 
 // AvatarOption configures an AvatarService after its defaults are applied.
-// Options exist so tests can replace the converter or the transcode
-// pipeline; production callers pass none.
 type AvatarOption func(*AvatarService)
 
 // WithConverter replaces the default JPEGConverter (configured quality).
@@ -98,16 +96,13 @@ func WithTranscode(fn func(src io.Reader, conv ImageConverter, size, maxDim int)
 }
 
 // WithAfterMetadataCommit installs a callback invoked after SetAvatar commits
-// and before Upload performs stale-object cleanup. It is intended for
-// integration tests that need to hold the metadata-committed, upload-in-flight
-// window; normal callers should leave it unset.
+// and before Upload performs stale-object cleanup.
 func WithAfterMetadataCommit(fn func()) AvatarOption {
 	return func(s *AvatarService) { s.afterMetadata = fn }
 }
 
 // NewAvatarService returns an AvatarService using JPEGConverter at the
-// configured quality and the standard Transcode pipeline. Options may
-// replace either of those (mainly for tests).
+// configured quality and the standard Transcode pipeline.
 func NewAvatarService(users *store.UserStore, objects *oss.LocalObjectStorage, idGen *snowflake.IDGenerator, cfg config.AvatarConfig, opts ...AvatarOption) *AvatarService {
 	s := &AvatarService{
 		users:          users,
@@ -125,45 +120,31 @@ func NewAvatarService(users *store.UserStore, objects *oss.LocalObjectStorage, i
 	return s
 }
 
-// Upload transcodes src into the configured target format and size, stores
-// the object, and points the user's avatar column at the new name. The old
-// object is deleted best-effort after the metadata commit; a failed metadata
-// commit removes the freshly written object to avoid orphans.
-//
-// It returns the managed name ("<id>.jpg"). Errors: store.ErrNotFound when
-// the user is gone, ErrImageTooLarge, ErrNotAnImage, or ErrTranscodeBusy.
-//
-// A per-user lock covers the read, storage write, metadata update, and stale
-// cleanup, so concurrent upload/reset operations cannot delete a newly
-// committed avatar. The bounded slot is acquired after that lock and covers
-// only content sniffing, reads, decoding and transcoding; storage and metadata
-// work immediately release it so slow I/O cannot exhaust transcode capacity.
-func (s *AvatarService) Upload(ctx context.Context, userID int64, src io.Reader) (string, error) {
+// Upload transcodes src into the configured target format and size, computes
+// its SHA-256 hex digest, stores the object, and updates users.avatar and
+// users.avatar_hash. It returns the updated *db.User.
+func (s *AvatarService) Upload(ctx context.Context, userID int64, src io.Reader) (*db.User, error) {
 	return s.upload(ctx, userID, src)
 }
 
 // upload performs Upload after the bounded transcode finishes and before object
-// or user metadata is changed. HTTP callers validate the complete bounded
-// multipart body before invoking this method.
-func (s *AvatarService) upload(ctx context.Context, userID int64, src io.Reader) (string, error) {
+// or user metadata is changed.
+func (s *AvatarService) upload(ctx context.Context, userID int64, src io.Reader) (*db.User, error) {
 	unlock := s.userLocks.lock(userID)
 	defer unlock()
 	user, err := s.users.GetUserByID(ctx, userID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if user.AuthSource != store.AuthSourceLocal {
-		return "", ErrManagedExternally
+		return nil, ErrManagedExternally
 	}
 	select {
 	case s.transcodeSlots <- struct{}{}:
 	default:
-		return "", ErrTranscodeBusy
+		return nil, ErrTranscodeBusy
 	}
 	data, err := func() ([]byte, error) {
-		// The slot bounds only the memory-heavy input and image pipeline. A
-		// deferred release preserves that bound even if a decoder or converter
-		// panics and the HTTP boundary recovers the request.
 		defer func() { <-s.transcodeSlots }()
 		contentType, reader, err := oss.DetectContentType(src)
 		if err != nil {
@@ -175,68 +156,73 @@ func (s *AvatarService) upload(ctx context.Context, userID int64, src io.Reader)
 		return s.transcode(reader, s.conv, s.cfg.TargetSize, s.cfg.MaxDimension)
 	}()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	id, err := s.idGen.Next()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
 	name := oss.NewName(id, s.conv.Extension())
 	if _, err := s.objects.Put(ctx, AvatarBucket, name, bytes.NewReader(data), oss.PutOptions{
 		ContentType: s.conv.ContentType(),
 	}); err != nil {
-		return "", err
+		return nil, err
 	}
 
+	var updated *db.User
 	if s.executeState != nil {
-		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
-			_, err := txStores.Users.SetAvatar(commandCtx, userID, &name)
-			return err
-		}, name); err != nil {
+		val, err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) (any, error) {
+			return txStores.Users.SetAvatar(commandCtx, userID, &name, &hash)
+		})
+		if err != nil {
 			if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Committed {
-				return "", err
+				return nil, err
 			}
-			// A fatal command error can be returned after the DB commit even for
-			// non-HTTP callers. Preserve the object when commit status is uncertain;
-			// an orphan is recoverable, but a committed row pointing to a deleted
-			// object is not.
 			if errors.Is(err, realtime.ErrSequencerFailed) || errors.Is(err, realtime.ErrCommandPanic) {
-				return "", err
+				return nil, err
 			}
-			_ = s.objects.Delete(ctx, AvatarBucket, name) // best-effort: no orphan objects
-			return "", err
+			_ = s.objects.Delete(ctx, AvatarBucket, name)
+			return nil, err
 		}
 		if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
 			_ = s.objects.Delete(ctx, AvatarBucket, name)
-			return "", nil
+			return nil, nil
 		}
+		u, ok := val.(*db.User)
+		if !ok || u == nil {
+			return nil, errors.New("image: avatar state runtime returned invalid user")
+		}
+		updated = u
 	} else {
 		release, err := acquireMutation(ctx, s.gate)
 		if err != nil {
-			return "", err
+			_ = s.objects.Delete(ctx, AvatarBucket, name)
+			return nil, err
 		}
 		defer release()
-		if _, err := s.users.SetAvatar(ctx, userID, &name); err != nil {
-			_ = s.objects.Delete(ctx, AvatarBucket, name) // best-effort: no orphan objects
-			return "", err
+		u, err := s.users.SetAvatar(ctx, userID, &name, &hash)
+		if err != nil {
+			_ = s.objects.Delete(ctx, AvatarBucket, name)
+			return nil, err
 		}
+		updated = u
 	}
 	if s.afterMetadata != nil {
 		s.afterMetadata()
 	}
 
 	if user.Avatar.Valid && user.Avatar.String != name {
-		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String) // best-effort: stale object
+		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String)
 	}
-	return name, nil
+	return updated, nil
 }
 
-// Reset clears the user's avatar. The stored object, if any, is deleted
-// best-effort after the metadata commit. Errors: store.ErrNotFound when the
-// user is gone. It uses the same per-user lock as Upload so reset cannot race
-// an upload's metadata update or stale-object cleanup.
+// Reset clears the user's avatar and avatar_hash. The stored object, if any, is
+// deleted best-effort after the metadata commit.
 func (s *AvatarService) Reset(ctx context.Context, userID int64) error {
 	unlock := s.userLocks.lock(userID)
 	defer unlock()
@@ -249,10 +235,9 @@ func (s *AvatarService) Reset(ctx context.Context, userID int64) error {
 	}
 
 	if s.executeState != nil {
-		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
-			_, err := txStores.Users.SetAvatar(commandCtx, userID, nil)
-			return err
-		}, nil); err != nil {
+		if _, err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) (any, error) {
+			return txStores.Users.SetAvatar(commandCtx, userID, nil, nil)
+		}); err != nil {
 			return err
 		}
 		if state, ok := realtime.HTTPMutationStateFromContext(ctx); ok && state.Replay != nil {
@@ -264,19 +249,19 @@ func (s *AvatarService) Reset(ctx context.Context, userID int64) error {
 			return err
 		}
 		defer release()
-		if _, err := s.users.SetAvatar(ctx, userID, nil); err != nil {
+		if _, err := s.users.SetAvatar(ctx, userID, nil, nil); err != nil {
 			return err
 		}
 	}
 	if user.Avatar.Valid {
-		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String) // best-effort
+		_ = s.objects.Delete(ctx, AvatarBucket, user.Avatar.String)
 	}
 	return nil
 }
 
 // StoreMirroredAvatar stores an already-verified JPEG avatar fetched from
 // ZephyrPass under the immutable content-addressed filename
-// "<userID>-<hash16>.jpg", commits both users.avatar and
+// "<userID>-<hash16>.jpg", commits users.avatar, users.avatar_hash, and
 // zephyrpass_accounts.avatar_hash in one transaction, and cleans up the old
 // cached object best-effort.
 func (s *AvatarService) StoreMirroredAvatar(ctx context.Context, userID int64, avatarHash string, data []byte) (string, error) {
@@ -295,11 +280,13 @@ func (s *AvatarService) StoreMirroredAvatar(ctx context.Context, userID int64, a
 	}
 	name := fmt.Sprintf("%d-%s.jpg", userID, hash[:16])
 	if user.Avatar.Valid && user.Avatar.String == name {
-		// Re-ensure avatar_hash matches in case a prior run stored the object cleanly.
 		if s.executeState != nil {
-			err = s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
-				return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
-			}, name)
+			_, err = s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) (any, error) {
+				if _, err := txStores.Users.SetAvatar(commandCtx, userID, &name, &hash); err != nil {
+					return nil, err
+				}
+				return name, txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
+			})
 			return name, err
 		}
 		return name, nil
@@ -310,12 +297,12 @@ func (s *AvatarService) StoreMirroredAvatar(ctx context.Context, userID int64, a
 		return "", err
 	}
 	if s.executeState != nil {
-		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
-			if _, err := txStores.Users.SetAvatar(commandCtx, userID, &name); err != nil {
-				return err
+		if _, err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) (any, error) {
+			if _, err := txStores.Users.SetAvatar(commandCtx, userID, &name, &hash); err != nil {
+				return nil, err
 			}
-			return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
-		}, name); err != nil {
+			return name, txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, &hash)
+		}); err != nil {
 			if !errors.Is(err, realtime.ErrSequencerFailed) && !errors.Is(err, realtime.ErrCommandPanic) {
 				_ = s.objects.Delete(ctx, AvatarBucket, name)
 			}
@@ -328,7 +315,7 @@ func (s *AvatarService) StoreMirroredAvatar(ctx context.Context, userID int64, a
 			return "", err
 		}
 		defer release()
-		if _, err := s.users.SetAvatar(ctx, userID, &name); err != nil {
+		if _, err := s.users.SetAvatar(ctx, userID, &name, &hash); err != nil {
 			_ = s.objects.Delete(ctx, AvatarBucket, name)
 			return "", err
 		}
@@ -352,12 +339,12 @@ func (s *AvatarService) ClearMirroredAvatar(ctx context.Context, userID int64) e
 		return ErrManagedExternally
 	}
 	if s.executeState != nil {
-		if err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) error {
-			if _, err := txStores.Users.SetAvatar(commandCtx, userID, nil); err != nil {
-				return err
+		if _, err := s.executeState(ctx, userID, func(commandCtx context.Context, txStores *store.Stores) (any, error) {
+			if _, err := txStores.Users.SetAvatar(commandCtx, userID, nil, nil); err != nil {
+				return nil, err
 			}
-			return txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, nil)
-		}, nil); err != nil {
+			return nil, txStores.ZephyrPass.UpdateAvatarHash(commandCtx, userID, nil)
+		}); err != nil {
 			return err
 		}
 	} else {
@@ -366,7 +353,7 @@ func (s *AvatarService) ClearMirroredAvatar(ctx context.Context, userID int64) e
 			return err
 		}
 		defer release()
-		if _, err := s.users.SetAvatar(ctx, userID, nil); err != nil {
+		if _, err := s.users.SetAvatar(ctx, userID, nil, nil); err != nil {
 			return err
 		}
 	}
@@ -376,11 +363,7 @@ func (s *AvatarService) ClearMirroredAvatar(ctx context.Context, userID int64) e
 	return nil
 }
 
-// DeleteAvatar removes an avatar object by name without touching any user
-// row. It satisfies auth.AvatarCleaner so account deletion can drop the
-// user's avatar file. oss.Delete is idempotent: a missing object is silent
-// success, while an invalid name (e.g. "../escape") returns ErrInvalidKey —
-// callers treat the error as best-effort anyway.
+// DeleteAvatar removes an avatar object by name without touching any user row.
 func (s *AvatarService) DeleteAvatar(ctx context.Context, name string) error {
 	return s.objects.Delete(ctx, AvatarBucket, name)
 }

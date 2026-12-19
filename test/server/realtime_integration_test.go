@@ -11,15 +11,17 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// TestRealtimeHTTPAndWebSocketHandoff exercises metadata, a replace snapshot,
-// connection.ready, replay-to-live handoff and a sequenced presence.set event.
+// TestRealtimeHTTPAndWebSocketHandoff exercises Protocol v2 metadata, a
+// server-scoped snapshot, connection.ready, sync.subscribe replay-to-live
+// handoff, and causal FIFO ordering of presence.set (event written strictly
+// before op:"ok").
 func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	app := newTestApp(t)
 	_, token := activateAdmin(t, app)
-	server := httptest.NewServer(app.Echo())
-	defer server.Close()
+	srv := httptest.NewServer(app.Echo())
+	defer srv.Close()
 
-	metadataResp, err := http.Get(server.URL + "/api/v1/metadata")
+	metadataResp, err := http.Get(srv.URL + "/api/v2/metadata")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,29 +29,33 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	var metadata struct {
 		Code string `json:"code"`
 		Data struct {
-			ProtocolVersion int `json:"protocol_version"`
+			ProtocolVersion int    `json:"protocol_version"`
+			Topology        string `json:"topology"`
+			DefaultServerID string `json:"default_server_id"`
 			Auth            struct {
 				RegistrationMode   string `json:"registration_mode"`
 				ActivationRequired bool   `json:"activation_required"`
 			} `json:"auth"`
-			AvatarBasePath string   `json:"avatar_base_path"`
-			Features       []string `json:"features"`
-			Voice          struct {
-				Endpoint struct {
-					Host string `json:"host"`
-					Port int    `json:"port"`
-				} `json:"endpoint"`
-			} `json:"voice"`
+			AvatarBaseURL string   `json:"avatar_base_url"`
+			Features      []string `json:"features"`
+			Realtime      struct {
+				WSURL               string `json:"ws_url"`
+				MaxInflightCommands int    `json:"max_inflight_commands"`
+			} `json:"realtime"`
+			Voice map[string]any `json:"voice"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(metadataResp.Body).Decode(&metadata); err != nil {
 		t.Fatal(err)
 	}
-	if metadataResp.StatusCode != http.StatusOK || metadata.Code != "ok" || metadata.Data.ProtocolVersion != 1 || metadata.Data.Auth.ActivationRequired || metadata.Data.AvatarBasePath != "/api/v1/avatars" || len(metadata.Data.Features) != 2 || metadata.Data.Features[0] != "voice" || metadata.Data.Features[1] != "temporary_channels" || metadata.Data.Voice.Endpoint.Host == "" || metadata.Data.Voice.Endpoint.Port == 0 {
+	if metadataResp.StatusCode != http.StatusOK || metadata.Code != "ok" || metadata.Data.ProtocolVersion != 2 || metadata.Data.Topology != "community" || metadata.Data.DefaultServerID != app.ServerID() || metadata.Data.Auth.ActivationRequired || metadata.Data.AvatarBaseURL != "/api/v2/avatars" || metadata.Data.Realtime.WSURL != "/api/v2/ws" || metadata.Data.Realtime.MaxInflightCommands != 16 || len(metadata.Data.Features) != 2 {
 		t.Fatalf("metadata = status:%d body:%+v", metadataResp.StatusCode, metadata)
 	}
+	if _, hasStaticEndpoint := metadata.Data.Voice["endpoint"]; hasStaticEndpoint {
+		t.Fatalf("Protocol v2 metadata.voice must NOT advertise a static endpoint: %+v", metadata.Data.Voice)
+	}
 
-	snapshotRequest, err := http.NewRequest(http.MethodGet, server.URL+"/api/v1/state/snapshot", nil)
+	snapshotRequest, err := http.NewRequest(http.MethodGet, srv.URL+serverPath(app, "/snapshot"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,8 +68,9 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	var snapshot struct {
 		Code string `json:"code"`
 		Data struct {
-			Cursor string `json:"cursor"`
-			State  struct {
+			ServerID string `json:"server_id"`
+			Cursor   string `json:"cursor"`
+			State    struct {
 				Users            []json.RawMessage `json:"users"`
 				Roles            []json.RawMessage `json:"roles"`
 				Groups           []json.RawMessage `json:"groups"`
@@ -80,7 +87,7 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	if err := json.NewDecoder(snapshotResp.Body).Decode(&snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if snapshotResp.StatusCode != http.StatusOK || snapshot.Code != "ok" || snapshot.Data.Cursor == "" || snapshot.Data.State.Self.UserID == "" || snapshot.Data.State.Self.Username != "boss" || len(snapshot.Data.State.Self.ServerPermissions) != 1 || snapshot.Data.State.Self.ServerPermissions[0] != "*" {
+	if snapshotResp.StatusCode != http.StatusOK || snapshot.Code != "ok" || snapshot.Data.ServerID != app.ServerID() || snapshot.Data.Cursor == "" || snapshot.Data.State.Self.UserID == "" || snapshot.Data.State.Self.Username != "boss" || len(snapshot.Data.State.Self.ServerPermissions) != 1 || snapshot.Data.State.Self.ServerPermissions[0] != "*" {
 		t.Fatalf("snapshot = status:%d body:%+v", snapshotResp.StatusCode, snapshot)
 	}
 	if snapshot.Data.State.Users == nil || snapshot.Data.State.Roles == nil || snapshot.Data.State.Groups == nil || snapshot.Data.State.Channels == nil || snapshot.Data.State.VoiceMemberships == nil {
@@ -90,7 +97,7 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 		t.Fatalf("snapshot Cache-Control = %q", cacheControl)
 	}
 
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/ws"
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v2/ws"
 	conn, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + token}})
 	if err != nil {
 		if response != nil {
@@ -100,41 +107,44 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var ready struct {
-		Type string `json:"type"`
-		Data struct {
-			ControlConnectionID string `json:"control_connection_id"`
-			AccessExpiresInMS   int64  `json:"access_expires_in_ms"`
-			ServerTime          int64  `json:"server_time"`
-		} `json:"data"`
-	}
+	var ready liveWSFrame
 	if err := conn.ReadJSON(&ready); err != nil {
 		t.Fatal(err)
 	}
-	if ready.Type != "connection.ready" || len(ready.Data.ControlConnectionID) != 32 || ready.Data.AccessExpiresInMS <= 0 || ready.Data.ServerTime <= 0 {
-		t.Fatalf("ready = %+v", ready)
+	var readyBody struct {
+		ControlConnectionID string `json:"control_connection_id"`
+		AccessExpiresInMS   int64  `json:"access_expires_in_ms"`
+		ServerTime          int64  `json:"server_time"`
 	}
-	if err := conn.WriteJSON(map[string]any{"type": "sync.hello", "data": map[string]any{"sync_id": 1, "cursor": snapshot.Data.Cursor}}); err != nil {
+	if err := json.Unmarshal(ready.Body, &readyBody); err != nil {
+		t.Fatal(err)
+	}
+	if ready.Op != "event" || ready.Name != "connection.ready" || len(readyBody.ControlConnectionID) != 32 || readyBody.AccessExpiresInMS <= 0 || readyBody.ServerTime <= 0 {
+		t.Fatalf("ready = %+v body=%+v", ready, readyBody)
+	}
+
+	const subID = "handoff-subscribe-01"
+	if err := conn.WriteJSON(map[string]any{
+		"op":   "cmd",
+		"id":   subID,
+		"name": "sync.subscribe",
+		"meta": map[string]any{"server_id": app.ServerID()},
+		"body": map[string]any{"cursor": snapshot.Data.Cursor},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
 	seenComplete := false
 	for !seenComplete {
-		var frame struct {
-			Type string `json:"type"`
-			Data struct {
-				SyncID int    `json:"sync_id"`
-				Cursor string `json:"cursor"`
-			} `json:"data"`
-		}
-		if err := conn.ReadJSON(&frame); err != nil {
+		frame, err := readLiveWSFrame(conn, 3*time.Second)
+		if err != nil {
 			t.Fatal(err)
 		}
-		switch frame.Type {
-		case "sync.replay":
-		case "sync.complete":
-			if frame.Data.SyncID != 1 || frame.Data.Cursor == "" {
-				t.Fatalf("sync.complete = %+v", frame)
+		switch {
+		case frame.Op == "event" && frame.Name == "sync.replay":
+		case frame.Op == "ok" && frame.ID == subID && frame.Name == "sync.subscribe":
+			if frame.Meta == nil || frame.Meta.Cursor == "" || frame.Meta.ServerID != app.ServerID() {
+				t.Fatalf("sync.subscribe ok = %+v", frame)
 			}
 			seenComplete = true
 		default:
@@ -142,48 +152,43 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 		}
 	}
 
-	if err := conn.WriteJSON(map[string]any{"type": "presence.set", "request_id": "presence-set-0001", "data": map[string]any{"status": "dnd"}}); err != nil {
+	// Send presence.set and verify causal FIFO ordering: presence.updated event
+	// MUST arrive strictly BEFORE op:"ok".
+	const presID = "presence-set-0001"
+	if err := conn.WriteJSON(map[string]any{
+		"op":   "cmd",
+		"id":   presID,
+		"name": "presence.set",
+		"body": map[string]any{"status": "dnd"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	seenPresence := false
 	seenAck := false
-	for !seenPresence || !seenAck {
-		var frame struct {
-			Type      string          `json:"type"`
-			RequestID string          `json:"request_id"`
-			Data      json.RawMessage `json:"data"`
-		}
-		if err := conn.ReadJSON(&frame); err != nil {
+	for !seenAck {
+		frame, err := readLiveWSFrame(conn, 3*time.Second)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type == "state.event" {
+		if frame.Op == "event" && frame.Name == "presence.updated" {
 			var ev struct {
-				EventType string `json:"event_type"`
-				Payload   struct {
-					User struct {
-						Presence struct {
-							Status string `json:"status"`
-						} `json:"presence"`
-					} `json:"user"`
-				} `json:"payload"`
+				Presence struct {
+					Status string `json:"status"`
+				} `json:"presence"`
 			}
-			if err := json.Unmarshal(frame.Data, &ev); err != nil {
+			if err := json.Unmarshal(frame.Body, &ev); err != nil {
 				t.Fatal(err)
 			}
-			if ev.EventType == "presence.updated" && ev.Payload.User.Presence.Status == "dnd" {
+			if ev.Presence.Status == "dnd" {
 				seenPresence = true
 			}
 		}
-		if frame.Type == "command.ok" && frame.RequestID == "presence-set-0001" {
-			var ack struct {
-				CommandType string `json:"command_type"`
-				CommandID   string `json:"command_id"`
+		if frame.Op == "ok" && frame.ID == presID {
+			if !seenPresence {
+				t.Fatal("causal FIFO violation: op:\"ok\" for presence.set arrived before presence.updated event")
 			}
-			if err := json.Unmarshal(frame.Data, &ack); err != nil {
-				t.Fatal(err)
-			}
-			if ack.CommandType != "presence.set" || ack.CommandID == "" {
-				t.Fatalf("presence acknowledgement = %+v", ack)
+			if frame.Name != "presence.set" || frame.Meta == nil || frame.Meta.CommandID == "" {
+				t.Fatalf("presence acknowledgement = %+v", frame)
 			}
 			seenAck = true
 		}

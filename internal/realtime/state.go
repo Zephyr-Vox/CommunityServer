@@ -68,9 +68,11 @@ type Checkpoint struct {
 // User is the credential-free account view retained by the StateStore.
 type User struct {
 	ID          int64
+	AuthSource  string
 	Username    string
 	Nickname    string
 	Avatar      *string
+	AvatarHash  *string
 	AuthVersion int64
 	Banned      bool
 	CreatedAt   int64
@@ -209,10 +211,11 @@ type ExpirySchedule struct {
 // value copies, so callers cannot mutate a published version or another
 // concurrent reader's view.
 type StateVersion struct {
-	number     uint64
-	checkpoint Checkpoint
-	persistent persistentState
-	runtime    runtimeState
+	number      uint64
+	checkpoint  Checkpoint
+	publishedAt int64
+	persistent  persistentState
+	runtime     runtimeState
 }
 
 // Number returns the server-local, monotonically increasing state version.
@@ -360,26 +363,6 @@ func (v *StateVersion) EffectiveMute(userID, channelID int64, kind string, nowMi
 			continue
 		}
 		if muteCoversChannel(mute, channel) {
-			return true
-		}
-	}
-	return false
-}
-
-// HasStoredMute reports whether v currently retains any moderation mute record
-// of kind covering channelID, regardless of wall-clock expiry. Publication-time
-// membership diffing uses this predicate so timed mute expiry commits observe
-// the true -> false transition cleanly when deleting the expired mute record.
-func (v *StateVersion) HasStoredMute(userID, channelID int64, kind string) bool {
-	if v == nil || userID <= 0 || channelID <= 0 || kind == "" {
-		return false
-	}
-	channel, ok := v.persistent.channels[channelID]
-	if !ok {
-		return false
-	}
-	for _, mute := range v.persistent.mutesByUser[userID] {
-		if mute.Kind == kind && muteCoversChannel(mute, channel) {
 			return true
 		}
 	}
@@ -961,9 +944,11 @@ func validateStreamEpoch(streamEpoch string) error {
 func userFromDB(row db.User) User {
 	return User{
 		ID:          row.ID,
+		AuthSource:  row.AuthSource,
 		Username:    row.Username,
 		Nickname:    row.Nickname,
 		Avatar:      optionalString(row.Avatar),
+		AvatarHash:  optionalString(row.AvatarHash),
 		AuthVersion: row.AuthVersion,
 		Banned:      row.BannedAt.Valid,
 		CreatedAt:   row.CreatedAt,
@@ -1162,6 +1147,7 @@ func clonePresence(presence Presence) Presence {
 // cloneUser returns a user with independent optional values.
 func cloneUser(user User) User {
 	user.Avatar = cloneString(user.Avatar)
+	user.AvatarHash = cloneString(user.AvatarHash)
 	return user
 }
 

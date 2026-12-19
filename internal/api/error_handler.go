@@ -11,44 +11,43 @@ import (
 
 const defaultRetryAfterSeconds = 5
 
-// NewErrorHandler returns the Echo error handler wired to logger. Every error
-// that reaches it is rendered as a Protocol v1 Envelope with a global
-// <domain>.<reason> code and explicit retryable flag. Unhandled errors are
-// logged with the [api] module before answering 500.
-func NewErrorHandler(logger *slog.Logger) echo.HTTPErrorHandler {
+// NewErrorHandler returns the Echo error handler wired to logger and optional
+// infrastructure error mappers. Every error that reaches it is rendered as a
+// disjoint Protocol v2 ErrorEnvelope with a global <domain>.<reason> code and
+// explicit retryable flag. Unhandled errors are logged with the [api] module
+// before answering 500 server.internal_error.
+func NewErrorHandler(logger *slog.Logger, mappers ...ErrorMapper) echo.HTTPErrorHandler {
 	return func(c *echo.Context, err error) {
 		if apiErr, ok := errors.AsType[*Error](err); ok {
-			if apiErr.RetryAfter > 0 && c.Response().Header().Get("Retry-After") == "" {
-				c.Response().Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
-			}
-			retryable := apiErr.Retryable
-			_ = c.JSON(apiErr.HTTPCode, Envelope{
-				Code:      apiErr.Code,
-				Message:   apiErr.Message,
-				Retryable: &retryable,
-				Data:      apiErr.Data,
-			})
+			writeAPIError(c, apiErr)
 			return
 		}
 		if valErr, ok := errors.AsType[*ValidationError](err); ok {
-			retryable := false
-			_ = c.JSON(http.StatusBadRequest, Envelope{
+			_ = c.JSON(http.StatusBadRequest, ErrorEnvelope{
 				Code:      CodeInvalidParameters,
 				Message:   valErr.Error(),
-				Retryable: &retryable,
-				Data:      map[string]any{"fields": valErr.Fields},
+				Retryable: false,
+				Details:   map[string]any{"fields": valErr.Fields},
 			})
 			return
 		}
 		if fieldErr, ok := err.(FieldErrors); ok {
-			retryable := false
-			_ = c.JSON(http.StatusBadRequest, Envelope{
+			_ = c.JSON(http.StatusBadRequest, ErrorEnvelope{
 				Code:      CodeInvalidParameters,
 				Message:   MessageInvalidRequest,
-				Retryable: &retryable,
-				Data:      map[string]any{"fields": fieldErr.Fields()},
+				Retryable: false,
+				Details:   map[string]any{"fields": fieldErr.Fields()},
 			})
 			return
+		}
+		for _, mapper := range mappers {
+			if mapper == nil {
+				continue
+			}
+			if mapped := mapper(err); mapped != nil {
+				writeAPIError(c, mapped)
+				return
+			}
 		}
 
 		var sc echo.HTTPStatusCoder
@@ -63,27 +62,41 @@ func NewErrorHandler(logger *slog.Logger) echo.HTTPErrorHandler {
 				if retryable && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) && c.Response().Header().Get("Retry-After") == "" {
 					c.Response().Header().Set("Retry-After", strconv.Itoa(defaultRetryAfterSeconds))
 				}
-				_ = c.JSON(status, Envelope{
+				_ = c.JSON(status, ErrorEnvelope{
 					Code:      code,
 					Message:   message,
-					Retryable: &retryable,
+					Retryable: retryable,
 				})
 				return
 			}
 		}
 
 		logger.With("module", "api").Error("unhandled error: " + err.Error())
-		retryable := true
-		_ = c.JSON(http.StatusInternalServerError, Envelope{
+		_ = c.JSON(http.StatusInternalServerError, ErrorEnvelope{
 			Code:      CodeInternal,
 			Message:   http.StatusText(http.StatusInternalServerError),
-			Retryable: &retryable,
+			Retryable: false,
 		})
 	}
 }
 
-// statusErrorMeta maps an HTTP status to its Protocol v1 global error code and
-// retryability flag.
+// writeAPIError writes one structured ErrorEnvelope and sets Retry-After when
+// requested by the error.
+func writeAPIError(c *echo.Context, apiErr *Error) {
+	if apiErr.RetryAfter > 0 && c.Response().Header().Get("Retry-After") == "" {
+		c.Response().Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
+	}
+	_ = c.JSON(apiErr.HTTPCode, ErrorEnvelope{
+		Code:      apiErr.Code,
+		Message:   apiErr.Message,
+		Retryable: apiErr.Retryable,
+		Details:   apiErr.Details,
+	})
+}
+
+// statusErrorMeta maps a generic HTTP status to its Protocol v2 global error
+// code and retryability flag. Business 409 conflicts must always return an
+// explicit *Error so generic 409 never misreports request.idempotency_mismatch.
 func statusErrorMeta(status int) (string, bool) {
 	switch status {
 	case http.StatusBadRequest:
@@ -96,8 +109,6 @@ func statusErrorMeta(status int) (string, bool) {
 		return CodeNotFound, false
 	case http.StatusMethodNotAllowed:
 		return CodeMethodNotAllowed, false
-	case http.StatusConflict:
-		return CodeIdempotencyMismatch, false
 	case http.StatusPreconditionFailed:
 		return CodePreconditionFailed, false
 	case http.StatusRequestEntityTooLarge:
@@ -111,6 +122,6 @@ func statusErrorMeta(status int) (string, bool) {
 	case http.StatusServiceUnavailable:
 		return CodeUnavailable, true
 	default:
-		return CodeInternal, true
+		return CodeInternal, false
 	}
 }

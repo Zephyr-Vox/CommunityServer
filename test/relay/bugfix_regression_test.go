@@ -18,11 +18,12 @@ func TestQueueRingWrapAroundAndCloseWakesAllWaiters(t *testing.T) {
 	source := relay.Source{UserID: 1}
 	total := relay.MaxShardItems * 3
 	for i := range total {
-		if !q.Enqueue(0, relay.Frame{Source: source, ChannelSeq: uint16(i), Payload: []byte{byte(i)}}) {
+		hdr := testMediaHeader(1, uint16(i))
+		if !q.Enqueue(0, relay.Frame{Source: source, Media: hdr, Payload: []byte{byte(i)}}) {
 			t.Fatalf("Enqueue(%d) failed", i)
 		}
 		frame, ok := q.Pop(context.Background(), 0)
-		if !ok || frame.ChannelSeq != uint16(i) || frame.Payload[0] != byte(i) {
+		if !ok || frame.Media != hdr || frame.Payload[0] != byte(i) {
 			t.Fatalf("Pop(%d) = (%+v, %v)", i, frame, ok)
 		}
 	}
@@ -85,7 +86,7 @@ func TestRelayMutedAndSoftLimitDropsDoNotDriveOverloadLoop(t *testing.T) {
 	for i := range 10 {
 		r.Handle(protocol.InboundFrame{
 			UserID: source.UserID, SessionID: source.SessionID,
-			ChannelType: 1, ChannelSeq: uint16(i + 1), TransportSeq: uint64(i + 1),
+			Media: testMediaHeader(1, uint16(i+1)), TransportSeq: uint64(i + 1),
 			Payload: []byte{1, 2, 3},
 		})
 	}
@@ -131,7 +132,7 @@ func TestRelayCloseDoesNotStealDoneError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, ChannelType: 1, Payload: []byte{1}})
+	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, Media: testMediaHeader(1, 1), Payload: []byte{1}})
 
 	select {
 	case <-panicked:

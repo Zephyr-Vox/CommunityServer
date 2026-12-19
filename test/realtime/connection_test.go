@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
@@ -234,7 +236,7 @@ func TestConnectionCoordinatorSourceAdmissionAndShutdownDrain(t *testing.T) {
 	if _, err := coordinator.ReserveConnectFrom(8, 1, sourceIP); !errors.Is(err, realtime.ErrConnectionAdmissionClosed) {
 		t.Fatalf("reserve after stop = %v, want ErrConnectionAdmissionClosed", err)
 	}
-	coordinator.DisconnectAll(4005, "server shutdown")
+	coordinator.DisconnectAll(websocket.CloseGoingAway, "server shutdown")
 	drained := make(chan error, 1)
 	go func() { drained <- coordinator.Wait(context.Background()) }()
 	select {

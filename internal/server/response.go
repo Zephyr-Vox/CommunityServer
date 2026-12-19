@@ -2,7 +2,13 @@ package server
 
 import "zephyr.vox/server/ce/internal/relay"
 
-// serverMetricsResponse is the stable JSON data shape for GET /admin/metrics.
+// healthResponse is the public JSON payload for GET /healthz.
+type healthResponse struct {
+	Status  string `json:"status"`
+	Version string `json:"version"`
+}
+
+// serverMetricsResponse is the stable JSON data shape for GET /api/v2/admin/metrics.
 // All *_ms fields are integer milliseconds; RelayPPS and RelayDropRatio are
 // measured over the latest one-second controller sample.
 type serverMetricsResponse struct {

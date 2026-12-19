@@ -15,17 +15,20 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// ListHandler handles GET /api/v1/mutes. The route must be mounted behind
-// AuthN; scope authorization is evaluated by Service from immutable state.
+// ListHandler handles GET /api/v2/servers/:server_id/mutes.
 func ListHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		scope, err := scopeFromQuery(c)
 		if err != nil {
-			return api.InvalidField("scope_type", "scope_type and scope_id must identify one exact scope")
+			return err
 		}
-		limit, offset, err := pagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
+			return err
+		}
+		cursorID, _, err := api.DecodeIDCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
 		}
 		userID, err := optionalID(c.QueryParam("user_id"))
 		if err != nil {
@@ -35,7 +38,7 @@ func ListHandler(svc *Service) echo.HandlerFunc {
 		if kind != "" && !validKind(kind) {
 			return api.InvalidField("kind", "must be text, voice, or desktop_audio")
 		}
-		response, err := svc.List(principal.UserID, scope, userID, kind, limit, offset)
+		response, err := svc.List(principal.UserID, scope, userID, kind, cursorID, limit)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
 			return api.NewError(api.CodeNotFound, http.StatusNotFound, "moderation scope not found")
@@ -48,8 +51,7 @@ func ListHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateHandler handles POST /api/v1/mutes. The route must be mounted behind
-// AuthN; Service rechecks scope authority and rank at sequencer dequeue.
+// CreateHandler handles POST /api/v2/servers/:server_id/mutes.
 func CreateHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -62,20 +64,30 @@ func CreateHandler(svc *Service) echo.HandlerFunc {
 		}
 		scope, err := scopeFromRequest(req.Scope)
 		if err != nil {
-			return api.InvalidField("scope", "scope type and ID do not match")
+			return err
 		}
 		userID, err := requiredID(req.UserID)
 		if err != nil {
 			return api.InvalidField("user_id", "must be a positive decimal snowflake ID")
 		}
-		input := CreateInput{
-			Scope:     scope,
-			UserID:    userID,
-			Kind:      req.Kind,
-			ExpiresAt: req.ExpiresAt,
-			Reason:    req.Reason,
+		if req.DurationMS != nil && *req.DurationMS <= 0 {
+			return api.InvalidField("duration_ms", "must be a positive integer")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/mutes", nil, nil, input)
+		input := CreateInput{
+			Scope:      scope,
+			UserID:     userID,
+			Kind:       req.Kind,
+			DurationMS: req.DurationMS,
+			Reason:     req.Reason,
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/mutes",
+			serverPathFields(c),
+			nil,
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -96,7 +108,7 @@ func CreateHandler(svc *Service) echo.HandlerFunc {
 		case errors.Is(err, ErrMuteExists):
 			return api.NewError(api.CodeMuteConflict, http.StatusConflict, "mute already exists")
 		case errors.Is(err, ErrInvalidMute):
-			return api.InvalidField("expires_at", "invalid mute parameters")
+			return api.InvalidField("duration_ms", "invalid mute parameters")
 		case errors.Is(err, ErrResourceLimit):
 			return api.NewError(api.CodeMuteLimitReached, http.StatusConflict, "active mute limit reached")
 		case errors.Is(err, ErrRankProtected):
@@ -107,13 +119,11 @@ func CreateHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		c.Response().Header().Set("ETag", mute.ETag)
-		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, mute)
 	})
 }
 
-// UpdateHandler handles PATCH /api/v1/mutes/:id. The route must be mounted
-// behind AuthN; Service verifies the mute's exact scope and strong ETag.
+// UpdateHandler handles PATCH /api/v2/servers/:server_id/mutes/:id.
 func UpdateHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -132,8 +142,28 @@ func UpdateHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		input := UpdateInput{ExpiresAtSet: req.ExpiresAt.Set, ExpiresAt: req.ExpiresAt.Value, Reason: req.Reason}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		if req.DurationMS == nil && !req.ClearExpiry && req.Reason == nil {
+			return api.InvalidField("body", "at least one mutable field is required")
+		}
+		if req.DurationMS != nil && req.ClearExpiry {
+			return api.InvalidField("clear_expiry", "cannot be combined with duration_ms")
+		}
+		if req.DurationMS != nil && *req.DurationMS <= 0 {
+			return api.InvalidField("duration_ms", "must be a positive integer")
+		}
+		input := UpdateInput{
+			DurationMS:  req.DurationMS,
+			ClearExpiry: req.ClearExpiry,
+			Reason:      req.Reason,
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPatch,
+			"/api/v2/servers/:server_id/mutes/:id",
+			serverAndIDPathFields(c, muteID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -154,7 +184,7 @@ func UpdateHandler(svc *Service) echo.HandlerFunc {
 		case errors.Is(err, ErrPreconditionFailed):
 			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrInvalidMute):
-			return api.InvalidField("expires_at", "invalid mute parameters")
+			return api.InvalidField("duration_ms", "invalid mute parameters")
 		case errors.Is(err, ErrRankProtected):
 			return api.NewError(api.CodeProtectedTarget, http.StatusForbidden, "mute target is protected")
 		case errors.Is(err, ErrPermissionRequired):
@@ -163,13 +193,11 @@ func UpdateHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		c.Response().Header().Set("ETag", mute.ETag)
-		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, mute)
 	})
 }
 
-// DeleteHandler handles DELETE /api/v1/mutes/:id. The route must be mounted
-// behind AuthN; Service validates scope authority, rank, and exact mute ETag.
+// DeleteHandler handles DELETE /api/v2/servers/:server_id/mutes/:id.
 func DeleteHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -184,7 +212,14 @@ func DeleteHandler(svc *Service) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/mutes/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(muteID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/mutes/:id",
+			serverAndIDPathFields(c, muteID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -211,52 +246,55 @@ func DeleteHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		setStateHeaders(c, state)
 		return commandhttp.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// scopeFromQuery parses the exact moderation list scope query contract.
-func scopeFromQuery(c *echo.Context) (Scope, error) {
-	return scopeFromRaw(c.QueryParam("scope_type"), optionalString(c.QueryParam("scope_id")))
+// serverPathFields extracts the server_id path field when present.
+func serverPathFields(c *echo.Context) []realtime.CanonicalField {
+	if sid := c.Param("server_id"); sid != "" {
+		return []realtime.CanonicalField{{Name: "server_id", Value: sid}}
+	}
+	return nil
 }
 
-// scopeFromRequest converts a request scope with JSON string IDs.
+// serverAndIDPathFields returns canonical path fields for server-scoped :id routes.
+func serverAndIDPathFields(c *echo.Context, id int64) []realtime.CanonicalField {
+	fields := serverPathFields(c)
+	return append(fields, realtime.CanonicalField{Name: "id", Value: strconv.FormatInt(id, 10)})
+}
+
+// scopeFromQuery parses the Protocol v2 scope_kind + optional scope_id query
+// parameters with exact field attribution.
+func scopeFromQuery(c *echo.Context) (Scope, error) {
+	return scopeFromRaw(c.QueryParam("scope_kind"), optionalString(c.QueryParam("scope_id")), "scope_kind", "scope_id")
+}
+
+// scopeFromRequest converts a JSON Scope object with exact field attribution.
 func scopeFromRequest(scope scopeRequest) (Scope, error) {
-	return scopeFromRaw(scope.Type, scope.ID)
+	return scopeFromRaw(scope.Kind, scope.ID, "scope.kind", "scope.id")
 }
 
 // scopeFromRaw validates one server/group/channel scope and its matching ID.
-func scopeFromRaw(scopeType string, rawID *string) (Scope, error) {
-	if scopeType == "server" && rawID == nil {
+func scopeFromRaw(kind string, rawID *string, kindField, idField string) (Scope, error) {
+	switch kind {
+	case "server":
+		if rawID != nil {
+			return Scope{}, api.InvalidField(idField, "must be omitted when scope kind is server")
+		}
 		return Scope{Type: "server"}, nil
-	}
-	if (scopeType == "group" || scopeType == "channel") && rawID != nil {
+	case "group", "channel":
+		if rawID == nil {
+			return Scope{}, api.InvalidField(idField, "is required for group or channel scope")
+		}
 		id, err := requiredID(*rawID)
 		if err != nil {
-			return Scope{}, err
+			return Scope{}, api.InvalidField(idField, "must be a positive decimal snowflake ID")
 		}
-		return Scope{Type: scopeType, ID: &id}, nil
+		return Scope{Type: kind, ID: &id}, nil
+	default:
+		return Scope{}, api.InvalidField(kindField, "must be server, group, or channel")
 	}
-	return Scope{}, errors.New("invalid scope")
-}
-
-// pagination parses the shared bounded list query shape.
-func pagination(c *echo.Context) (limit, offset int64, err error) {
-	limit = 50
-	if raw := c.QueryParam("limit"); raw != "" {
-		limit, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || limit < 1 || limit > 100 {
-			return 0, 0, errors.New("invalid limit")
-		}
-	}
-	if raw := c.QueryParam("offset"); raw != "" {
-		offset, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || offset < 0 {
-			return 0, 0, errors.New("invalid offset")
-		}
-	}
-	return limit, offset, nil
 }
 
 // optionalID parses an optional positive decimal snowflake.
@@ -288,8 +326,7 @@ func optionalString(value string) *string {
 	return &value
 }
 
-// exactIfMatch returns one exact mute ETag field value. Missing returns 428
-// request.precondition_required; malformed or repeated headers return 400.
+// exactIfMatch returns one exact mute ETag field value.
 func exactIfMatch(c *echo.Context) (string, error) {
 	values := c.Request().Header.Values("If-Match")
 	if len(values) == 0 {
@@ -299,11 +336,6 @@ func exactIfMatch(c *echo.Context) (string, error) {
 		return "", api.InvalidField("If-Match", "must contain exactly one strong ETag")
 	}
 	return values[0], nil
-}
-
-// setStateHeaders exposes one completed StatePublication checkpoint.
-func setStateHeaders(c *echo.Context, state StateCommand) {
-	commandhttp.SetStateCommandHeaders(c, state.CommandID, state.Checkpoint, state.Cursor)
 }
 
 // idempotencyKey validates the one required retry key field for a mute command.

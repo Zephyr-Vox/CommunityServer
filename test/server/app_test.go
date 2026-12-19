@@ -76,6 +76,10 @@ func testConfigFull(dir string, httpPort int, registrationMode string, loginRate
 	}
 }
 
+func serverPath(app *server.App, suffix string) string {
+	return "/api/v2/servers/" + app.ServerID() + suffix
+}
+
 func get(t *testing.T, app *server.App, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -84,16 +88,32 @@ func get(t *testing.T, app *server.App, path string) *httptest.ResponseRecorder 
 	return rec
 }
 
-func TestStatusRoute(t *testing.T) {
+func TestHealthzAndMetadataRoutes(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v1/metadata")
+
+	healthRec := get(t, app, "/healthz")
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, body = %s", healthRec.Code, healthRec.Body.String())
+	}
+	if healthRec.Header().Get("X-Request-ID") == "" {
+		t.Fatal("healthz missing X-Request-ID header")
+	}
+	healthData := dataOf(t, healthRec)
+	if healthData["status"] != "ok" || healthData["version"] == "" {
+		t.Fatalf("healthz data = %+v", healthData)
+	}
+
+	rec := get(t, app, "/api/v2/metadata")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	var resp struct {
 		Code string `json:"code"`
 		Data struct {
-			Auth struct {
+			ProtocolVersion int    `json:"protocol_version"`
+			Topology        string `json:"topology"`
+			DefaultServerID string `json:"default_server_id"`
+			Auth            struct {
 				RegistrationMode   string `json:"registration_mode"`
 				ActivationRequired bool   `json:"activation_required"`
 			} `json:"auth"`
@@ -102,14 +122,14 @@ func TestStatusRoute(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code != "ok" || resp.Data.Auth.RegistrationMode != "open" || !resp.Data.Auth.ActivationRequired {
-		t.Fatalf("envelope = %+v, want open registration with activation required", resp)
+	if resp.Code != "ok" || resp.Data.ProtocolVersion != 2 || resp.Data.Topology != "community" || resp.Data.DefaultServerID != app.ServerID() || resp.Data.Auth.RegistrationMode != "open" || !resp.Data.Auth.ActivationRequired {
+		t.Fatalf("metadata envelope = %+v", resp)
 	}
 }
 
 func TestProtectedRouteRequiresToken(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v1/me")
+	rec := get(t, app, "/api/v2/me")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
@@ -117,7 +137,7 @@ func TestProtectedRouteRequiresToken(t *testing.T) {
 
 func TestUnknownRouteIsEnvelope404(t *testing.T) {
 	app := newTestApp(t)
-	rec := get(t, app, "/api/v1/nope")
+	rec := get(t, app, "/api/v2/nope")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", rec.Code)
 	}
@@ -130,16 +150,22 @@ func TestUnknownRouteIsEnvelope404(t *testing.T) {
 	if resp.Code != "request.not_found" {
 		t.Fatalf("code = %q, want request.not_found", resp.Code)
 	}
+
+	// v1 routes are completely removed (zero backward compatibility).
+	v1Rec := get(t, app, "/api/v1/metadata")
+	if v1Rec.Code != http.StatusNotFound {
+		t.Fatalf("legacy /api/v1/metadata status = %d, want 404", v1Rec.Code)
+	}
 }
 
 // TestRealtimeRoutesRequireTheirDocumentedAuthentication confirms that metadata
 // is public while snapshot and WebSocket upgrade require an access token.
 func TestRealtimeRoutesRequireTheirDocumentedAuthentication(t *testing.T) {
 	app := newTestApp(t)
-	if rec := get(t, app, "/api/v1/metadata"); rec.Code != http.StatusOK {
+	if rec := get(t, app, "/api/v2/metadata"); rec.Code != http.StatusOK {
 		t.Fatalf("metadata status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	for _, path := range []string{"/api/v1/ws", "/api/v1/state/snapshot"} {
+	for _, path := range []string{"/api/v2/ws", serverPath(app, "/snapshot"), serverPath(app, "/me")} {
 		rec := get(t, app, path)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s status = %d, want 401", path, rec.Code)

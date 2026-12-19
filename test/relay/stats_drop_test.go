@@ -49,7 +49,7 @@ func TestRelayOnSessionDropFiresOnSoftLimitAndOverload(t *testing.T) {
 	for i := range 5 {
 		r.Handle(protocol.InboundFrame{
 			UserID: source.UserID, SessionID: source.SessionID,
-			ChannelType: 1, ChannelSeq: uint16(i + 1), TransportSeq: uint64(i + 1),
+			Media: testMediaHeader(1, uint16(i+1)), TransportSeq: uint64(i + 1),
 			Payload: []byte{1, 2},
 		})
 	}

@@ -46,7 +46,7 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
-	fw, err := w.CreateFormFile("file", "a.png")
+	fw, err := w.CreateFormFile("avatar", "a.png")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/me/avatar", &buf)
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/me/avatar", &buf)
 	req.Header.Set(echo.HeaderContentType, w.FormDataContentType())
 	req.Header.Set(echo.HeaderAuthorization, "Bearer "+token)
 	req.Header.Set("Idempotency-Key", "avatar-upload-0001")
@@ -66,15 +66,19 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("upload status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	name, _ := dataOf(t, rec)["avatar"].(string)
+	data := dataOf(t, rec)
+	name, _ := data["avatar"].(string)
 	if name == "" || strings.HasPrefix(name, "/") || strings.Contains(name, "/") {
 		t.Fatalf("avatar = %q, want a bare object name", name)
 	}
 	if !strings.HasSuffix(name, ".jpg") {
 		t.Fatalf("avatar = %q, want .jpg suffix", name)
 	}
+	if hash, _ := data["avatar_hash"].(string); len(hash) != 64 {
+		t.Fatalf("avatar_hash = %q, want 64-hex sha256", hash)
+	}
 
-	prec := get(t, app, "/api/v1/avatars/"+name)
+	prec := get(t, app, "/api/v2/avatars/"+name)
 	if prec.Code != http.StatusOK {
 		t.Fatalf("public read status = %d", prec.Code)
 	}

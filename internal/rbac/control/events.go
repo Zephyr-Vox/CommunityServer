@@ -3,15 +3,17 @@ package control
 import (
 	"encoding/json"
 	"errors"
-	"strconv"
 
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// StateEventTemplates creates canonical replayable RBAC events from the exact
-// candidate StateVersion that will become visible with the mutation. Affected
-// users also receive complete self.updated data to converge their local
-// permission UI without refetching a server-wide role list.
+// StateEventTemplates creates canonical Protocol v2 RBAC events from the exact
+// candidate StateVersion that will become visible with the mutation:
+//   - role.created, role.updated -> flat SnapshotRole
+//   - role.deleted               -> {"key": "<role_key>"}
+//   - rbac.updated               -> {"scope": ScopeDTO, "version": int64}
+//   - moderation.updated         -> {"scope": ScopeDTO, "moderation_epoch": uint64}
+//   - self.updated               -> flat SnapshotSelf (user-targeted)
 func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
 	if version == nil {
 		return nil, errors.New("rbac control: nil state version")
@@ -22,7 +24,7 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 	}
 	events := make([]realtime.StateEventTemplate, 0, 1+len(change.UserIDs))
 	switch change.EventType {
-	case "rbac.role.created", "rbac.role.updated":
+	case "role.created", "role.updated":
 		role, ok := version.Role(change.RoleKey)
 		if !ok {
 			return nil, errors.New("rbac control: role missing from state projection")
@@ -36,70 +38,63 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 			DisplayName: role.DisplayName,
 			Rank:        role.Rank,
 			Builtin:     role.Builtin,
-			Version:     strconv.FormatInt(role.Version, 10),
+			Immutable:   role.Immutable,
+			Version:     role.Version,
 			ETag:        etag,
 		})
 		if err != nil {
 			return nil, err
 		}
-		events = append(events, realtime.StateEventTemplate{EventType: change.EventType, Scope: realtime.Scope{Type: "server"}, Data: data})
-	case "rbac.role.deleted":
+		events = append(events, realtime.StateEventTemplate{
+			EventType: change.EventType,
+			Scope:     realtime.Scope{Type: "server"},
+			Data:      data,
+		})
+	case "role.deleted":
 		data, err := json.Marshal(struct {
 			Key string `json:"key"`
 		}{Key: change.RoleKey})
 		if err != nil {
 			return nil, err
 		}
-		events = append(events, realtime.StateEventTemplate{EventType: change.EventType, Scope: realtime.Scope{Type: "server"}, Data: data})
+		events = append(events, realtime.StateEventTemplate{
+			EventType: "role.deleted",
+			Scope:     realtime.Scope{Type: "server"},
+			Data:      data,
+		})
 	case "rbac.binding.updated", "rbac.config.updated":
-		data, err := json.Marshal(struct {
-			Scope         stateScope `json:"scope"`
-			EntityVersion string     `json:"entity_version"`
-		}{Scope: stateScopeFrom(scope), EntityVersion: strconv.FormatUint(version.Number(), 10)})
+		data, err := rbacUpdatedData(scope, int64(version.Number()))
 		if err != nil {
 			return nil, err
 		}
-		events = append(events, realtime.StateEventTemplate{EventType: change.EventType, Scope: scope, Data: data})
+		events = append(events, realtime.StateEventTemplate{
+			EventType: "rbac.updated",
+			Scope:     scope,
+			Data:      data,
+		})
 	case "owner.transferred":
 		if change.PreviousOwnerID <= 0 || change.NewOwnerID <= 0 {
 			return nil, errors.New("rbac control: invalid owner transfer event")
 		}
-		transferData, err := json.Marshal(struct {
-			PreviousOwnerID string `json:"previous_owner_id"`
-			NewOwnerID      string `json:"new_owner_id"`
-		}{
-			PreviousOwnerID: strconv.FormatInt(change.PreviousOwnerID, 10),
-			NewOwnerID:      strconv.FormatInt(change.NewOwnerID, 10),
-		})
+		serverScope := realtime.Scope{Type: "server"}
+		data, err := rbacUpdatedData(serverScope, int64(version.Number()))
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, realtime.StateEventTemplate{
-			EventType: "owner.transferred",
-			Scope:     realtime.Scope{Type: "server"},
-			Data:      transferData,
-		})
-		bindingData, err := json.Marshal(struct {
-			Scope         stateScope `json:"scope"`
-			EntityVersion string     `json:"entity_version"`
-		}{Scope: stateScopeFrom(realtime.Scope{Type: "server"}), EntityVersion: strconv.FormatUint(version.Number(), 10)})
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, realtime.StateEventTemplate{
-			EventType: "rbac.binding.updated",
-			Scope:     realtime.Scope{Type: "server"},
-			Data:      bindingData,
+			EventType: "rbac.updated",
+			Scope:     serverScope,
+			Data:      data,
 		})
 		for _, moderationScope := range uniqueScopes(change.ModerationScopes) {
-			data, err := moderationMuteRemovedData(moderationScope, version.ModerationEpoch())
+			modData, err := moderationUpdatedData(moderationScope, version.ModerationEpoch())
 			if err != nil {
 				return nil, err
 			}
 			events = append(events, realtime.StateEventTemplate{
-				EventType: "moderation.mute.removed",
+				EventType: "moderation.updated",
 				Scope:     moderationScope,
-				Data:      data,
+				Data:      modData,
 			})
 		}
 	default:
@@ -109,9 +104,7 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 		if _, exists := version.User(userID); !exists {
 			continue
 		}
-		data, err := json.Marshal(struct {
-			Self realtime.SnapshotSelf `json:"self"`
-		}{Self: realtime.SnapshotSelfFor(userID, version)})
+		data, err := json.Marshal(realtime.SnapshotSelfFor(userID, version))
 		if err != nil {
 			return nil, err
 		}
@@ -126,8 +119,19 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 	return events, nil
 }
 
+// rbacUpdatedData encodes the consolidated Protocol v2 rbac.updated payload.
+func rbacUpdatedData(scope realtime.Scope, stateVersion int64) ([]byte, error) {
+	return json.Marshal(struct {
+		Scope   realtime.ScopeDTO `json:"scope"`
+		Version int64             `json:"version"`
+	}{
+		Scope:   realtime.ScopeToDTO(scope),
+		Version: stateVersion,
+	})
+}
+
 // uniqueScopes removes duplicate moderation invalidation scopes while
-// preserving the deterministic order supplied by the mutation command.
+// preserving deterministic order.
 func uniqueScopes(scopes []realtime.Scope) []realtime.Scope {
 	seen := make(map[realtime.Scope]struct{}, len(scopes))
 	unique := make([]realtime.Scope, 0, len(scopes))
@@ -141,29 +145,14 @@ func uniqueScopes(scopes []realtime.Scope) []realtime.Scope {
 	return unique
 }
 
-// moderationMuteRemovedData builds the compact cache invalidation payload used
-// when an owner transfer removes all mutes for one scope.
-func moderationMuteRemovedData(scope realtime.Scope, epoch uint64) ([]byte, error) {
+// moderationUpdatedData encodes the consolidated Protocol v2
+// moderation.updated payload emitted when owner transfer removes active mutes.
+func moderationUpdatedData(scope realtime.Scope, epoch uint64) ([]byte, error) {
 	return json.Marshal(struct {
-		Scope           stateScope `json:"scope"`
-		ModerationEpoch string     `json:"moderation_epoch"`
+		Scope           realtime.ScopeDTO `json:"scope"`
+		ModerationEpoch uint64            `json:"moderation_epoch"`
 	}{
-		Scope:           stateScopeFrom(scope),
-		ModerationEpoch: strconv.FormatUint(epoch, 10),
+		Scope:           realtime.ScopeToDTO(scope),
+		ModerationEpoch: epoch,
 	})
-}
-
-// stateScope is the JSON-safe scope representation used inside RBAC cache
-// invalidation events. IDs use decimal text to preserve snowflake precision.
-type stateScope struct {
-	Type string `json:"type"`
-	ID   string `json:"id,omitempty"`
-}
-
-// stateScopeFrom converts an internal scope to its wire-safe representation.
-func stateScopeFrom(scope realtime.Scope) stateScope {
-	if scope.Type == "server" {
-		return stateScope{Type: "server"}
-	}
-	return stateScope{Type: scope.Type, ID: strconv.FormatInt(scope.ID, 10)}
 }

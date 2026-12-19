@@ -16,8 +16,8 @@ func TestRebuildAppOnSameDatabase(t *testing.T) {
 	dir := t.TempDir()
 
 	first := newAppAt(t, dir)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/local/register",
-		strings.NewReader(`{"username":"alice","password":"secret123"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/auth/local/register",
+		strings.NewReader(`{"username":"alice","password":"secret123","device_id":"dev-reg"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	req.Header.Set("Idempotency-Key", "restart-register-0001")
 	rec := httptest.NewRecorder()
@@ -30,7 +30,7 @@ func TestRebuildAppOnSameDatabase(t *testing.T) {
 	}
 
 	second := newAppAt(t, dir)
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/local/login",
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/auth/local/login",
 		strings.NewReader(`{"username":"alice","password":"secret123","device_id":"dev-1"}`))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec = httptest.NewRecorder()

@@ -224,12 +224,16 @@ func TestAvatarUpload(t *testing.T) {
 	ctx := context.Background()
 	userID := createUser(t, e, "alice")
 
-	name, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 100, 50, color.NRGBA{R: 10, G: 20, B: 30, A: 255})))
+	uploaded, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 100, 50, color.NRGBA{R: 10, G: 20, B: 30, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !managedNameRE.MatchString(name) {
-		t.Fatalf("name = %q, want <id>.jpg", name)
+	name := uploaded.Avatar.String
+	if !uploaded.Avatar.Valid || !managedNameRE.MatchString(name) {
+		t.Fatalf("avatar = %+v, want <id>.jpg", uploaded.Avatar)
+	}
+	if !uploaded.AvatarHash.Valid || len(uploaded.AvatarHash.String) != 64 {
+		t.Fatalf("avatar_hash = %+v, want 64-hex sha256", uploaded.AvatarHash)
 	}
 
 	user, err := e.stores.Users.GetUserByID(ctx, userID)
@@ -262,14 +266,16 @@ func TestAvatarUploadReplacesAndDeletesOld(t *testing.T) {
 	ctx := context.Background()
 	userID := createUser(t, e, "alice")
 
-	first, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
+	firstUser, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 2, A: 255})))
+	first := firstUser.Avatar.String
+	secondUser, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 2, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
+	second := secondUser.Avatar.String
 	if first == second {
 		t.Fatal("replace must produce a new name")
 	}
@@ -290,10 +296,11 @@ func TestAvatarReset(t *testing.T) {
 	ctx := context.Background()
 	userID := createUser(t, e, "alice")
 
-	name, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
+	uploaded, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
+	name := uploaded.Avatar.String
 	if err := e.svc.Reset(ctx, userID); err != nil {
 		t.Fatal(err)
 	}
@@ -361,10 +368,11 @@ func TestAvatarDeleteAvatar(t *testing.T) {
 	ctx := context.Background()
 	userID := createUser(t, e, "alice")
 
-	name, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
+	uploaded, err := e.svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 64, 64, color.NRGBA{R: 1, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
+	name := uploaded.Avatar.String
 	if err := e.svc.DeleteAvatar(ctx, name); err != nil {
 		t.Fatal(err)
 	}
@@ -399,10 +407,11 @@ func TestAvatarServiceWithInjectedTranscode(t *testing.T) {
 			return []byte("fake-jpeg-bytes"), nil
 		}))
 
-	name, err := svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 8, 8, color.NRGBA{R: 1, A: 255})))
+	uploaded, err := svc.Upload(ctx, userID, bytes.NewReader(pngBytes(t, 8, 8, color.NRGBA{R: 1, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
+	name := uploaded.Avatar.String
 	if !called {
 		t.Fatal("injected transcode was not called")
 	}
@@ -432,19 +441,20 @@ func TestAvatarPreservesObjectWhenMetadataCommitIsFollowedByFailure(t *testing.T
 			return []byte("fake-jpeg"), nil
 		},
 	))
-	svc.SetStateMutationExecutor(func(ctx context.Context, userID int64, mutate img.StateMutationFunc, _ any) error {
+	svc.SetStateMutationExecutor(func(ctx context.Context, userID int64, mutate img.StateMutationFunc) (any, error) {
 		tx, err := e.stores.BeginTx(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := mutate(ctx, e.stores.WithTx(tx)); err != nil {
+		res, err := mutate(ctx, e.stores.WithTx(tx))
+		if err != nil {
 			_ = tx.Rollback()
-			return err
+			return nil, err
 		}
 		if err := tx.Commit(); err != nil {
-			return err
+			return nil, err
 		}
-		return realtime.ErrSequencerFailed
+		return res, realtime.ErrSequencerFailed
 	})
 
 	_, err = svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 8, 8, color.NRGBA{R: 1, A: 255})))
@@ -539,7 +549,11 @@ func TestAvatarSameUserUploadAndResetSerialize(t *testing.T) {
 	}
 	uploadDone := make(chan uploadResult, 1)
 	go func() {
-		name, err := svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 8, 8, color.NRGBA{R: 1, A: 255})))
+		u, err := svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 8, 8, color.NRGBA{R: 1, A: 255})))
+		var name string
+		if u != nil {
+			name = u.Avatar.String
+		}
 		uploadDone <- uploadResult{name: name, err: err}
 	}()
 	<-started
@@ -665,7 +679,11 @@ func TestAvatarSameUserUploadsSerializeAndCleanReplacedObject(t *testing.T) {
 		err  error
 	}, 1)
 	go func() {
-		name, err := svc.Upload(context.Background(), userID, bytes.NewReader(source))
+		u, err := svc.Upload(context.Background(), userID, bytes.NewReader(source))
+		var name string
+		if u != nil {
+			name = u.Avatar.String
+		}
 		firstDone <- struct {
 			name string
 			err  error
@@ -677,7 +695,11 @@ func TestAvatarSameUserUploadsSerializeAndCleanReplacedObject(t *testing.T) {
 		err  error
 	}, 1)
 	go func() {
-		name, err := svc.Upload(context.Background(), userID, bytes.NewReader(source))
+		u, err := svc.Upload(context.Background(), userID, bytes.NewReader(source))
+		var name string
+		if u != nil {
+			name = u.Avatar.String
+		}
 		secondDone <- struct {
 			name string
 			err  error
@@ -761,10 +783,11 @@ func TestDeleteAfterUploadCleansCommittedAvatar(t *testing.T) {
 	if _, err := e.stores.Roles.InsertBinding(context.Background(), bossID, "admin", "server", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	avatar, err := e.svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 32, 32, color.NRGBA{R: 1, A: 255})))
+	uploaded, err := e.svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 32, 32, color.NRGBA{R: 1, A: 255})))
 	if err != nil {
 		t.Fatal(err)
 	}
+	avatar := uploaded.Avatar.String
 	userSvc := auth.NewUserService(e.stores, e.principals, e.svc)
 	if err := userSvc.Delete(context.Background(), bossID, userID); err != nil {
 		t.Fatal(err)
@@ -795,7 +818,11 @@ func TestDeleteAfterAvatarMetadataCommitBeforeUploadReturns(t *testing.T) {
 		err  error
 	}, 1)
 	go func() {
-		name, err := e.svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 32, 32, color.NRGBA{R: 7, A: 255})))
+		u, err := e.svc.Upload(context.Background(), userID, bytes.NewReader(pngBytes(t, 32, 32, color.NRGBA{R: 7, A: 255})))
+		var name string
+		if u != nil {
+			name = u.Avatar.String
+		}
 		uploadDone <- struct {
 			name string
 			err  error

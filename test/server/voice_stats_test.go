@@ -10,9 +10,9 @@ import (
 )
 
 // TestLiveVoiceStatsReportsSequenceGapLossAndRTT verifies end-to-end that after
-// UDP PATH_CHALLENGE/PATH_RESPONSE validation, sending media frames with
+// ZVX2 UDP PATH_CHALLENGE/PATH_RESPONSE validation, sending media frames with
 // TransportSeq gaps causes the periodic voice.stats telemetry event to report
-// true network sequence-gap loss and non-zero bitrate.
+// true network sequence-gap loss, non-zero bitrate, and timestamp in meta.ts.
 func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 	run := startLiveRun(t)
 	owner, _ := bootstrapLiveUsers(t, run)
@@ -21,9 +21,9 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 	cursor := snapshotCursor(t, run, owner)
 	conn, _ := openLiveWS(t, run, owner)
 	defer conn.Close()
-	syncLiveWS(t, conn, cursor)
+	syncLiveWS(t, run, conn, cursor)
 
-	session := joinLiveVoice(t, conn, channelID, "live-stats-join-0001")
+	session := joinLiveVoice(t, run, conn, channelID, "live-stats-join-0001")
 	udpConn := openVoiceClient(t, run)
 	defer udpConn.Close()
 
@@ -37,7 +37,7 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 		payload[i] = byte(i + 1)
 	}
 	for idx, seq := range []uint64{3, 4, 7, 8} {
-		pkt, err := protocol.EncodeC2SMediaPacket(session.id, seq, session.encrypted, nil, 1, uint16(idx+1), 0, payload)
+		pkt, err := protocol.EncodeC2SMediaPacket(session.id, seq, session.encrypted, nil, testMediaHeader(uint16(idx+1)), payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,11 +54,14 @@ func TestLiveVoiceStatsReportsSequenceGapLossAndRTT(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if frame.Type != "voice.stats" {
+		if frame.Op != "event" || frame.Name != "voice.stats" {
 			continue
 		}
+		if frame.Meta == nil || frame.Meta.ServerID != run.serverID || frame.Meta.TS <= 0 {
+			t.Fatalf("voice.stats missing meta.server_id or meta.ts: %+v", frame.Meta)
+		}
 		var stats realtime.VoiceStatsData
-		if err := json.Unmarshal(frame.Data, &stats); err != nil {
+		if err := json.Unmarshal(frame.Body, &stats); err != nil {
 			t.Fatal(err)
 		}
 		// Once the 6 received packets (seq 1,2,3,4,7,8) have been observed, check stats.

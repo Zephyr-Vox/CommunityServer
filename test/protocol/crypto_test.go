@@ -3,9 +3,12 @@ package protocol_test
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"io"
 	"testing"
 
+	"golang.org/x/crypto/hkdf"
 	"zephyr.vox/server/ce/internal/protocol"
 )
 
@@ -24,6 +27,17 @@ func TestDeriveDirectionKeys(t *testing.T) {
 	}
 	if bytes.Equal(c2s, s2c) {
 		t.Fatal("c2s and s2c keys must be direction-separated")
+	}
+	wantC2S := make([]byte, 32)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, master, id[:], []byte("zephyrvox-voice-c2s-v2")), wantC2S); err != nil {
+		t.Fatal(err)
+	}
+	wantS2C := make([]byte, 32)
+	if _, err := io.ReadFull(hkdf.New(sha256.New, master, id[:], []byte("zephyrvox-voice-s2c-v2")), wantS2C); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(c2s, wantC2S) || !bytes.Equal(s2c, wantS2C) {
+		t.Fatal("derived keys must match HKDF-SHA256 Protocol v2 direction labels")
 	}
 	other, _, err := protocol.DeriveDirectionKeys([16]byte{9}, master)
 	if err != nil {
@@ -81,7 +95,8 @@ func TestEncryptedPacketRejectsTampering(t *testing.T) {
 	}
 	id := [16]byte{5}
 	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
-	packet, err := protocol.EncodeC2SMediaPacket(id, 9, true, key, 1, 0, 0, payload)
+	hdr := protocol.MediaHeader{StreamType: 1, CodecID: protocol.CodecIDOpus, PtimeMS: 20, StreamEpoch: 1, ChannelSeq: 7}
+	packet, err := protocol.EncodeC2SMediaPacket(id, 9, true, key, hdr, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +130,8 @@ func TestEncryptedPacketRejectsWrongKeyAndSequence(t *testing.T) {
 	if _, err := rand.Read(other); err != nil {
 		t.Fatal(err)
 	}
-	packet, err := protocol.EncodeC2SMediaPacket([16]byte{5}, 9, true, key, 1, 0, 0, []byte("audio"))
+	hdr := protocol.MediaHeader{StreamType: 1, CodecID: protocol.CodecIDOpus, PtimeMS: 20}
+	packet, err := protocol.EncodeC2SMediaPacket([16]byte{5}, 9, true, key, hdr, []byte("audio"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +183,8 @@ func TestEncryptedMaxPayloadRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := [16]byte{1}
-	packet, err := protocol.EncodeS2CMediaPacket(id, 1, true, key, 1, 0, 0, 42, payload)
+	hdr := protocol.MediaHeader{StreamType: 1, CodecID: protocol.CodecIDOpus, PtimeMS: 20, StreamEpoch: 3, ChannelSeq: 9}
+	packet, err := protocol.EncodeS2CMediaPacket(id, 1, true, key, hdr, 42, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,13 +192,13 @@ func TestEncryptedMaxPayloadRoundTrip(t *testing.T) {
 		t.Fatalf("packet len = %d, want %d", len(packet), protocol.MaxPacketSize)
 	}
 	gotID, seq, frame, ok := protocol.DecodeS2CPacket(packet, true, key)
-	if !ok || gotID != id || seq != 1 || frame.Control || frame.StreamType != 1 || frame.SpeakerID != 42 || !bytes.Equal(frame.Payload, payload) {
+	if !ok || gotID != id || seq != 1 || frame.Control || frame.Media != hdr || frame.SpeakerID != 42 || !bytes.Equal(frame.Payload, payload) {
 		t.Fatal("max payload round trip mismatch")
 	}
-	if _, err := protocol.EncodeS2CMediaPacket(id, 2, true, key, 1, 0, 0, 42, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
+	if _, err := protocol.EncodeS2CMediaPacket(id, 2, true, key, hdr, 42, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
 		t.Fatalf("oversize err = %v, want ErrPayloadTooLarge", err)
 	}
-	if _, err := protocol.EncodeC2SMediaPacket(id, 2, true, key, 1, 0, 0, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
+	if _, err := protocol.EncodeC2SMediaPacket(id, 2, true, key, hdr, make([]byte, protocol.MaxPayloadEncrypted+1)); !errors.Is(err, protocol.ErrPayloadTooLarge) {
 		t.Fatalf("c2s oversize err = %v, want ErrPayloadTooLarge", err)
 	}
 }

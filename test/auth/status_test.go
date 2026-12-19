@@ -14,14 +14,14 @@ import (
 
 func newMetadataEcho(t *testing.T, e *env, mode auth.RegistrationMode) *echo.Echo {
 	t.Helper()
-	base, err := realtime.NewMetadata("127.0.0.1", 8746)
+	base, err := realtime.NewMetadata(e.serverID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base.Auth.RegistrationMode = auth.WireRegistrationMode(string(mode))
+	base.Auth.RegistrationMode = string(mode)
 	app := echo.New()
 	app.HTTPErrorHandler = newErrorHandler()
-	app.GET("/api/v1/metadata", realtime.MetadataHandlerWithProvider(func(ctx context.Context) (realtime.Metadata, error) {
+	app.GET("/api/v2/metadata", realtime.MetadataHandlerWithProvider(func(ctx context.Context) (realtime.Metadata, error) {
 		meta := base
 		inst, err := e.stores.Installation.Get(ctx)
 		if err != nil {
@@ -36,11 +36,17 @@ func newMetadataEcho(t *testing.T, e *env, mode auth.RegistrationMode) *echo.Ech
 func getMetadataAuth(t *testing.T, e *env, mode auth.RegistrationMode) map[string]any {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	newMetadataEcho(t, e, mode).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/metadata", nil))
+	newMetadataEcho(t, e, mode).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/metadata", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	data := decodeEnvelopeData(t, rec)
+	if data["protocol_version"] != float64(2) || data["topology"] != "community" || data["default_server_id"] != e.serverID {
+		t.Fatalf("unexpected v2 metadata envelope: %+v", data)
+	}
+	if data["avatar_base_url"] != "/api/v2/avatars" {
+		t.Fatalf("avatar_base_url = %v, want /api/v2/avatars", data["avatar_base_url"])
+	}
 	authObj, ok := data["auth"].(map[string]any)
 	if !ok {
 		t.Fatalf("auth missing from metadata: %+v", data)
@@ -50,7 +56,7 @@ func getMetadataAuth(t *testing.T, e *env, mode auth.RegistrationMode) map[strin
 
 func TestMetadataAuthRequiresActivation(t *testing.T) {
 	e := newEnv(t)
-	resp := getMetadataAuth(t, e, auth.RegistrationInvite)
+	resp := getMetadataAuth(t, e, auth.RegistrationInviteOnly)
 
 	if resp["registration_mode"] != "invite_only" {
 		t.Fatalf("registration_mode = %v, want invite_only", resp["registration_mode"])
@@ -70,11 +76,11 @@ func TestMetadataAuthNoActivationAfterOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgr.Activate(t.Context(), "activation-owner-0001", code, "boss", "secret123", ""); err != nil {
+	if _, err := mgr.Activate(t.Context(), "activation-owner-0001", code, "boss", "secret123", "", "dev-owner-1"); err != nil {
 		t.Fatal(err)
 	}
 
-	resp := getMetadataAuth(t, e, auth.RegistrationInvite)
+	resp := getMetadataAuth(t, e, auth.RegistrationInviteOnly)
 	if resp["activation_required"] != false {
 		t.Fatalf("activation_required = %v, want false", resp["activation_required"])
 	}

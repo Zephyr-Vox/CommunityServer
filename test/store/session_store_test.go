@@ -67,7 +67,7 @@ func TestRotateAndReuseDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rotated, err := s.Sessions.Rotate(ctx, "hash-1", "hash-2", base+2000)
+	rotated, err := s.Sessions.Rotate(ctx, "hash-1", "hash-2", "idem-rotate-00001", base+30000, base+2000, base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,8 +75,18 @@ func TestRotateAndReuseDetection(t *testing.T) {
 		t.Fatalf("unexpected rotated session: %+v", rotated)
 	}
 
-	// Presenting the rotated-away token is treated as reuse and revokes the session.
-	_, err = s.Sessions.Rotate(ctx, "hash-1", "hash-3", base+3000)
+	// Replaying the rotated-away token with the SAME grace idempotency key
+	// inside the grace window succeeds and keeps prev_token_hash intact.
+	graced, err := s.Sessions.Rotate(ctx, "hash-1", "hash-2b", "idem-rotate-00001", base+30000, base+2500, base+100)
+	if err != nil {
+		t.Fatalf("grace retry failed: %v", err)
+	}
+	if graced.TokenHash != "hash-2b" || !graced.PrevTokenHash.Valid || graced.PrevTokenHash.String != "hash-1" {
+		t.Fatalf("unexpected graced session: %+v", graced)
+	}
+
+	// Presenting the rotated-away token with a DIFFERENT idempotency key is treated as reuse and revokes the session.
+	_, err = s.Sessions.Rotate(ctx, "hash-1", "hash-3", "idem-different-01", base+30000, base+3000, base+200)
 	if !errors.Is(err, store.ErrSessionReused) {
 		t.Fatalf("want ErrSessionReused, got %v", err)
 	}
@@ -89,7 +99,7 @@ func TestRotateAndReuseDetection(t *testing.T) {
 	}
 
 	// Unknown token.
-	_, err = s.Sessions.Rotate(ctx, "unknown", "hash-4", base+4000)
+	_, err = s.Sessions.Rotate(ctx, "unknown", "hash-4", "idem-unknown-0001", base+30000, base+4000, base+300)
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("want ErrNotFound, got %v", err)
 	}
@@ -105,7 +115,7 @@ func TestRotateExpiredSessionRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.set(base + 200)
-	if _, err := s.Sessions.Rotate(ctx, "hash-1", "hash-2", base+300); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.Sessions.Rotate(ctx, "hash-1", "hash-2", "idem-expired-0001", base+30200, base+300, base+200); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("want ErrNotFound for expired session, got %v", err)
 	}
 }
@@ -124,7 +134,7 @@ func TestRotateConcurrent(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 2 {
 		wg.Go(func() {
-			_, err := s.Sessions.Rotate(ctx, "hash-1", fmt.Sprintf("hash-new-%d", i), base+2000)
+			_, err := s.Sessions.Rotate(ctx, "hash-1", fmt.Sprintf("hash-new-%d", i), fmt.Sprintf("idem-concurrent-%02d", i), base+30000, base+2000, base)
 			results <- err
 		})
 	}

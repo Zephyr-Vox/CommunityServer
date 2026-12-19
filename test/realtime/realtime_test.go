@@ -16,7 +16,10 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-const testEpoch = "00112233445566778899aabbccddeeff"
+const (
+	testEpoch    = "00112233445566778899aabbccddeeff"
+	testServerID = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+)
 
 type staticProjectionLoader struct {
 	projection *store.StateProjection
@@ -347,9 +350,20 @@ func TestETagAndCursorContracts(t *testing.T) {
 		t.Fatalf("local provenance etag = %q/%q err=%v", first, third, err)
 	}
 
-	signer, err := realtime.NewCursorSignerWithKey(testEpoch, bytes.Repeat([]byte{0x5a}, 32))
+	if _, err := realtime.NewCursorSigner("", testEpoch); err == nil {
+		t.Fatal("empty serverID cursor signer succeeded, want error")
+	}
+	if _, err := realtime.NewCursorSigner("INVALID_UPPER", testEpoch); err == nil {
+		t.Fatal("invalid uppercase serverID cursor signer succeeded, want error")
+	}
+
+	key := bytes.Repeat([]byte{0x5a}, 32)
+	signer, err := realtime.NewCursorSignerWithKey(testServerID, testEpoch, key)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if signer.ServerID() != testServerID || signer.StreamEpoch() != testEpoch {
+		t.Fatalf("signer identity = (%q, %q), want (%q, %q)", signer.ServerID(), signer.StreamEpoch(), testServerID, testEpoch)
 	}
 	checkpoint := realtime.Checkpoint{StreamEpoch: testEpoch, GEID: 99}
 	token, err := signer.Issue(7, checkpoint, 4)
@@ -359,22 +373,36 @@ func TestETagAndCursorContracts(t *testing.T) {
 	if bytes.ContainsRune([]byte(token), '.') {
 		t.Fatalf("cursor %q is not one base64url token", token)
 	}
-	cursor, err := signer.Parse(7, token)
-	if err != nil || cursor.Checkpoint != checkpoint || cursor.VisibilityEpoch != 4 || cursor.SchemaVersion != realtime.SnapshotSchemaVersion {
+	cursor, err := signer.Parse(7, testServerID, token)
+	if err != nil || cursor.ServerID != testServerID || cursor.Checkpoint != checkpoint || cursor.VisibilityEpoch != 4 || cursor.SchemaVersion != realtime.SnapshotSchemaVersion {
 		t.Fatalf("parsed cursor = %+v, err = %v", cursor, err)
 	}
-	if _, err := signer.Parse(8, token); !errors.Is(err, realtime.ErrCursorPrincipal) {
+	if realtime.SnapshotSchemaVersion != 2 {
+		t.Fatalf("SnapshotSchemaVersion = %d, want 2", realtime.SnapshotSchemaVersion)
+	}
+	if _, err := signer.Parse(8, testServerID, token); !errors.Is(err, realtime.ErrCursorPrincipal) {
 		t.Fatalf("other user cursor = %v, want ErrCursorPrincipal", err)
 	}
-	if _, err := signer.Parse(7, token+"x"); !errors.Is(err, realtime.ErrInvalidCursor) {
-		t.Fatalf("tampered cursor = %v, want ErrInvalidCursor", err)
+	const otherServerID = "b2c3d4e5f60718293a4b5c6d7e8f9011"
+	if _, err := signer.Parse(7, otherServerID, token); !errors.Is(err, realtime.ErrCursorServer) {
+		t.Fatalf("cross-server expected id = %v, want ErrCursorServer", err)
 	}
-	otherEpoch := "ffeeddccbbaa99887766554433221100"
-	otherSigner, err := realtime.NewCursorSignerWithKey(otherEpoch, bytes.Repeat([]byte{0x5a}, 32))
+	otherServerSigner, err := realtime.NewCursorSignerWithKey(otherServerID, testEpoch, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := otherSigner.Parse(7, token); !errors.Is(err, realtime.ErrCursorEpoch) {
+	if _, err := otherServerSigner.Parse(7, otherServerID, token); !errors.Is(err, realtime.ErrCursorServer) {
+		t.Fatalf("cross-server signer parse = %v, want ErrCursorServer", err)
+	}
+	if _, err := signer.Parse(7, testServerID, token+"x"); !errors.Is(err, realtime.ErrInvalidCursor) {
+		t.Fatalf("tampered cursor = %v, want ErrInvalidCursor", err)
+	}
+	otherEpoch := "ffeeddccbbaa99887766554433221100"
+	otherSigner, err := realtime.NewCursorSignerWithKey(testServerID, otherEpoch, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := otherSigner.Parse(7, testServerID, token); !errors.Is(err, realtime.ErrCursorEpoch) {
 		t.Fatalf("old epoch cursor = %v, want ErrCursorEpoch", err)
 	}
 }

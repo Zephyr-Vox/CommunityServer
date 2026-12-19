@@ -14,30 +14,33 @@ import (
 	"zephyr.vox/server/ce/internal/protocol"
 )
 
-// ErrInvalidMetadata reports invalid advertised endpoint or capability input.
+// ErrInvalidMetadata reports invalid advertised endpoint, server ID, or
+// capability input.
 var ErrInvalidMetadata = errors.New("realtime: invalid metadata")
 
-// Metadata is the public process-level protocol discovery document returned by
-// GET /api/v1/metadata. The single protocol_version covers HTTP, WebSocket and
-// UDP, while realtime and voice timing fields eliminate hardcoded timeouts.
+// Metadata is the public Protocol v2 gateway discovery document returned by
+// GET /api/v2/metadata. Global metadata intentionally omits any static UDP
+// voice endpoint; endpoints are negotiated per voice.join / voice.attach.
 type Metadata struct {
 	ProtocolVersion int              `json:"protocol_version"`
-	Server          MetadataServer   `json:"server"`
+	Topology        string           `json:"topology"`
+	Gateway         MetadataGateway  `json:"gateway"`
+	DefaultServerID string           `json:"default_server_id,omitempty"`
 	Auth            MetadataAuth     `json:"auth"`
-	AvatarBasePath  string           `json:"avatar_base_path"`
+	AvatarBaseURL   string           `json:"avatar_base_url"`
 	Realtime        MetadataRealtime `json:"realtime"`
 	Voice           MetadataVoice    `json:"voice"`
 	Features        []string         `json:"features"`
 }
 
-// MetadataServer identifies the running server brand and software version.
-type MetadataServer struct {
+// MetadataGateway identifies the running gateway software brand and version.
+type MetadataGateway struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 }
 
 // MetadataAuth reports public bootstrap, auth policy, and registration settings
-// so clients complete discovery and onboarding in a single RTT.
+// so clients complete discovery and onboarding in one RTT.
 type MetadataAuth struct {
 	Mode               string                  `json:"mode"`
 	RegistrationMode   string                  `json:"registration_mode"`
@@ -48,28 +51,29 @@ type MetadataAuth struct {
 // MetadataAuthZephyrPass describes the ZephyrPass identity provider accepted by
 // this server when auth.mode is hybrid or zephyrpass_only.
 type MetadataAuthZephyrPass struct {
-	Issuer         string `json:"issuer"`
-	InstallationID string `json:"installation_id"`
-	VerifiedClient bool   `json:"verified_client"`
+	Issuer          string `json:"issuer"`
+	Audience        string `json:"audience"`
+	VerifiedClient  bool   `json:"verified_client"`
+	RequireServerFP bool   `json:"require_server_fp"`
 }
 
 // MetadataRealtime publishes authoritative WebSocket transport and sync
 // timings enforced by this server instance.
 type MetadataRealtime struct {
-	WSPath               string `json:"ws_path"`
-	PingIntervalMS       int64  `json:"ping_interval_ms"`
-	LivenessTimeoutMS    int64  `json:"liveness_timeout_ms"`
-	HelloTimeoutMS       int64  `json:"hello_timeout_ms"`
-	ResyncRoundTimeoutMS int64  `json:"resync_round_timeout_ms"`
-	MaxResyncRounds      int    `json:"max_resync_rounds"`
-	MaxPendingCommands   int    `json:"max_pending_commands"`
-	MaxFrameBytes        int    `json:"max_frame_bytes"`
-	PresenceGraceMS      int64  `json:"presence_grace_ms"`
+	WSURL                 string `json:"ws_url"`
+	PingIntervalMS        int64  `json:"ping_interval_ms"`
+	LivenessTimeoutMS     int64  `json:"liveness_timeout_ms"`
+	HelloTimeoutMS        int64  `json:"hello_timeout_ms"`
+	ResyncRoundTimeoutMS  int64  `json:"resync_round_timeout_ms"`
+	MaxResyncRounds       int    `json:"max_resync_rounds"`
+	MaxInflightCommands   int    `json:"max_inflight_commands"`
+	MaxInboundFrameBytes  int    `json:"max_inbound_frame_bytes"`
+	MaxOutboundFrameBytes int    `json:"max_outbound_frame_bytes"`
+	PresenceGraceMS       int64  `json:"presence_grace_ms"`
 }
 
-// MetadataVoice publishes UDP voice endpoint, timers, codecs, and stream types.
+// MetadataVoice publishes UDP voice timers, codecs, and stream types.
 type MetadataVoice struct {
-	Endpoint          VoiceEndpoint     `json:"endpoint"`
 	SessionTTLMS      int64             `json:"session_ttl_ms"`
 	PingIntervalMS    int64             `json:"ping_interval_ms"`
 	LivenessTimeoutMS int64             `json:"liveness_timeout_ms"`
@@ -80,21 +84,33 @@ type MetadataVoice struct {
 	StreamTypes       []VoiceStreamType `json:"stream_types"`
 }
 
-// VoiceEndpoint identifies the public UDP endpoint clients use after a WS
-// voice.join. Host is always a validated advertised address, never a wildcard
-// listen value or an HTTP Host header.
+// VoiceEndpoint identifies the UDP endpoint returned per voice.join /
+// voice.attach negotiation. Host is always a validated advertised address,
+// never a wildcard listen value or an untrusted HTTP Host header.
 type VoiceEndpoint struct {
 	Host string `json:"host"`
 	Port int    `json:"port"`
 }
 
-// VoiceCodec describes one media codec capability supported by the current
-// protocol implementation.
+// ValidateVoiceEndpoint validates an advertised UDP host and port.
+func ValidateVoiceEndpoint(host string, port int) (VoiceEndpoint, error) {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" || port < 1 || port > 65535 {
+		return VoiceEndpoint{}, ErrInvalidMetadata
+	}
+	if net.ParseIP(host) == nil && !validMetadataDNSName(host) {
+		return VoiceEndpoint{}, ErrInvalidMetadata
+	}
+	return VoiceEndpoint{Host: host, Port: port}, nil
+}
+
+// VoiceCodec describes one numeric-ID media codec capability supported by ZVX2.
 type VoiceCodec struct {
+	ID        int    `json:"id"`
 	Name      string `json:"name"`
 	ClockRate int    `json:"clock_rate"`
 	Channels  int    `json:"channels"`
-	PTime     []int  `json:"ptime"`
+	PTimeMS   []int  `json:"ptime_ms"`
 }
 
 // VoiceStreamType describes one registered non-control voice stream type.
@@ -104,10 +120,9 @@ type VoiceStreamType struct {
 	MuteKind string `json:"mute_kind"`
 }
 
-// NewMetadata creates the immutable v1 discovery response. advertisedHost is
-// validated here as a final boundary because callers must not derive it from an
-// untrusted request header.
-func NewMetadata(advertisedHost string, voicePort int) (Metadata, error) {
+// NewMetadata creates the immutable Protocol v2 discovery document for
+// defaultServerID using the standard mic and desktop_audio stream types.
+func NewMetadata(defaultServerID string) (Metadata, error) {
 	registry := protocol.NewChannelTypeRegistry()
 	if err := registry.Register(1, protocol.Capabilities{Name: "mic", MuteKind: "voice"}); err != nil {
 		return Metadata{}, err
@@ -115,17 +130,14 @@ func NewMetadata(advertisedHost string, voicePort int) (Metadata, error) {
 	if err := registry.Register(2, protocol.Capabilities{Name: "desktop_audio", MuteKind: "desktop_audio"}); err != nil {
 		return Metadata{}, err
 	}
-	return NewMetadataFromRegistry(advertisedHost, voicePort, registry)
+	return NewMetadataFromRegistry(defaultServerID, registry)
 }
 
-// NewMetadataFromRegistry creates discovery data from the exact immutable
-// stream registry used by UDP packet validation and relay mute enforcement.
-func NewMetadataFromRegistry(advertisedHost string, voicePort int, registry *protocol.ChannelTypeRegistry) (Metadata, error) {
-	host := strings.TrimSpace(advertisedHost)
-	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" || voicePort < 1 || voicePort > 65535 || registry == nil {
-		return Metadata{}, ErrInvalidMetadata
-	}
-	if net.ParseIP(host) == nil && !validMetadataDNSName(host) {
+// NewMetadataFromRegistry creates Protocol v2 discovery data from the exact
+// immutable stream registry used by ZVX2 UDP packet validation and relay mute
+// enforcement.
+func NewMetadataFromRegistry(defaultServerID string, registry *protocol.ChannelTypeRegistry) (Metadata, error) {
+	if !validServerID(defaultServerID) || registry == nil {
 		return Metadata{}, ErrInvalidMetadata
 	}
 	streams := registry.Snapshot()
@@ -134,60 +146,67 @@ func NewMetadataFromRegistry(advertisedHost string, voicePort int, registry *pro
 		if capabilities.Name == "" || capabilities.MuteKind == "" {
 			return Metadata{}, ErrInvalidMetadata
 		}
-		streamTypes = append(streamTypes, VoiceStreamType{ID: int(id), Name: capabilities.Name, MuteKind: capabilities.MuteKind})
+		streamTypes = append(streamTypes, VoiceStreamType{
+			ID:       int(id),
+			Name:     capabilities.Name,
+			MuteKind: capabilities.MuteKind,
+		})
 	}
 	sort.Slice(streamTypes, func(i, j int) bool { return streamTypes[i].ID < streamTypes[j].ID })
 	return Metadata{
-		ProtocolVersion: 1,
-		Server: MetadataServer{
+		ProtocolVersion: 2,
+		Topology:        "community",
+		Gateway: MetadataGateway{
 			Name:    "ZephyrVox",
 			Version: versioninfo.Version,
 		},
+		DefaultServerID: defaultServerID,
 		Auth: MetadataAuth{
 			Mode:               "hybrid",
 			RegistrationMode:   "invite_only",
 			ActivationRequired: false,
 		},
-		AvatarBasePath: "/api/v1/avatars",
+		AvatarBaseURL: "/api/v2/avatars",
 		Realtime: MetadataRealtime{
-			WSPath:               "/api/v1/ws",
-			PingIntervalMS:       websocketPingInterval.Milliseconds(),
-			LivenessTimeoutMS:    websocketLivenessWindow.Milliseconds(),
-			HelloTimeoutMS:       websocketHelloTimeout.Milliseconds(),
-			ResyncRoundTimeoutMS: websocketResyncTimeout.Milliseconds(),
-			MaxResyncRounds:      websocketMaxResyncRounds,
-			MaxPendingCommands:   MaxWebSocketResponseItems,
-			MaxFrameBytes:        maxSyncReplayBytes,
-			PresenceGraceMS:      DefaultPresenceGrace.Milliseconds(),
+			WSURL:                 "/api/v2/ws",
+			PingIntervalMS:        websocketPingInterval.Milliseconds(),
+			LivenessTimeoutMS:     websocketLivenessWindow.Milliseconds(),
+			HelloTimeoutMS:        websocketHelloTimeout.Milliseconds(),
+			ResyncRoundTimeoutMS:  websocketResyncTimeout.Milliseconds(),
+			MaxResyncRounds:       websocketMaxResyncRounds,
+			MaxInflightCommands:   MaxWebSocketResponseItems,
+			MaxInboundFrameBytes:  MaxInboundWebSocketMessage,
+			MaxOutboundFrameBytes: maxSyncReplayBytes,
+			PresenceGraceMS:       DefaultPresenceGrace.Milliseconds(),
 		},
 		Voice: MetadataVoice{
-			Endpoint:          VoiceEndpoint{Host: host, Port: voicePort},
 			SessionTTLMS:      protocol.SessionTTL.Milliseconds(),
 			PingIntervalMS:    5000,
-			LivenessTimeoutMS: 20000,
+			LivenessTimeoutMS: protocol.LivenessTimeout.Milliseconds(),
 			DetachGraceMS:     DefaultVoiceDetachGrace.Milliseconds(),
 			ReplayWindow:      128,
 			MaxPacketSize:     protocol.MaxPacketSize,
 			Codecs: []VoiceCodec{{
+				ID:        int(protocol.CodecIDOpus),
 				Name:      "opus",
 				ClockRate: 48000,
 				Channels:  2,
-				PTime:     []int{10, 20, 40, 60},
+				PTimeMS:   []int{10, 20, 40, 60},
 			}},
 			StreamTypes: streamTypes,
 		},
-		Features: []string{},
+		Features: []string{"voice", "temporary_channels"},
 	}, nil
 }
 
-// MetadataHandler handles public GET /api/v1/metadata using a static snapshot.
+// MetadataHandler handles public GET /api/v2/metadata using a static snapshot.
 func MetadataHandler(metadata Metadata) echo.HandlerFunc {
 	return MetadataHandlerWithProvider(func(context.Context) (Metadata, error) {
 		return metadata, nil
 	})
 }
 
-// MetadataHandlerWithProvider handles public GET /api/v1/metadata while letting
+// MetadataHandlerWithProvider handles public GET /api/v2/metadata while letting
 // the application supply dynamic fields such as auth.activation_required.
 func MetadataHandlerWithProvider(provider func(context.Context) (Metadata, error)) echo.HandlerFunc {
 	return func(c *echo.Context) error {

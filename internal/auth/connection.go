@@ -58,6 +58,7 @@ type ConnectionRevoker interface {
 // cannot interleave after validation but before opening is reserved.
 type ConnectionAuthenticator struct {
 	secret     []byte
+	issuer     string
 	principals *PrincipalCache
 	sessions   *store.SessionStore
 	now        func() int64
@@ -66,42 +67,41 @@ type ConnectionAuthenticator struct {
 // NewConnectionAuthenticator creates a connection authenticator. A nil now
 // function uses wall-clock Unix milliseconds; nil dependencies are rejected by
 // Authenticate rather than panicking during server assembly.
-func NewConnectionAuthenticator(secret []byte, principals *PrincipalCache, sessions *store.SessionStore, now func() int64) *ConnectionAuthenticator {
+func NewConnectionAuthenticator(secret []byte, issuer string, principals *PrincipalCache, sessions *store.SessionStore, now func() int64) *ConnectionAuthenticator {
 	if now == nil {
 		now = func() int64 { return time.Now().UnixMilli() }
 	}
 	return &ConnectionAuthenticator{
 		secret:     append([]byte(nil), secret...),
+		issuer:     issuer,
 		principals: principals,
 		sessions:   sessions,
 		now:        now,
 	}
 }
 
-// Authenticate parses accessToken, verifies the current account and login
-// session, and invokes reserve under the user's principal read barrier. It
-// returns only after reserve finishes, so a successful result has a matching
-// opening coordinator reservation once the caller supplies one.
+// Authenticate strictly parses accessToken (rejecting exp <= now with zero
+// leeway), verifies the current account and login session, and invokes reserve
+// under the user's principal read barrier.
 func (a *ConnectionAuthenticator) Authenticate(ctx context.Context, accessToken string, reserve ConnectionReserve) (ConnectionAuth, error) {
 	if a == nil || a.principals == nil || a.sessions == nil || a.now == nil || reserve == nil {
 		return ConnectionAuth{}, ErrInvalidConnectionAuthenticator
 	}
-	claims, err := ParseAccess(a.secret, accessToken)
+	claims, err := ParseAccessStrict(a.secret, a.issuer, accessToken, time.UnixMilli(a.now()))
 	if err != nil {
 		return ConnectionAuth{}, err
 	}
 	return a.validate(ctx, claims, reserve)
 }
 
-// UpdateLease validates a new access token for an existing control connection.
-// The token must retain both the original user ID and login-session ID; callers
-// receive a validated expiry only after the update callback ran under the
-// principal read barrier.
+// UpdateLease strictly validates a new access token for an existing control
+// connection. The token must retain both the original user ID and login-session
+// ID and must not be expired.
 func (a *ConnectionAuthenticator) UpdateLease(ctx context.Context, accessToken string, expectedUserID, expectedLoginSessionID int64, update ConnectionLeaseUpdate) (ConnectionAuth, error) {
 	if a == nil || a.principals == nil || a.sessions == nil || a.now == nil || update == nil || expectedUserID <= 0 || expectedLoginSessionID <= 0 {
 		return ConnectionAuth{}, ErrInvalidConnectionAuthenticator
 	}
-	claims, err := ParseAccess(a.secret, accessToken)
+	claims, err := ParseAccessStrict(a.secret, a.issuer, accessToken, time.UnixMilli(a.now()))
 	if err != nil {
 		return ConnectionAuth{}, err
 	}
@@ -112,10 +112,7 @@ func (a *ConnectionAuthenticator) UpdateLease(ctx context.Context, accessToken s
 }
 
 // RevalidateCurrent confirms that an already-admitted control connection still
-// belongs to a current, unbanned principal with a live login session. Queued WS
-// commands call it at dequeue time under the same principal read barrier used
-// for handshake authentication, so a concurrent revoke either precedes the
-// command or waits until it has completed.
+// belongs to a current, unbanned principal with a live login session.
 func (a *ConnectionAuthenticator) RevalidateCurrent(ctx context.Context, userID, loginSessionID int64) error {
 	release, err := a.AcquireCurrent(ctx, userID, loginSessionID)
 	if err != nil {

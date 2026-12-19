@@ -14,13 +14,18 @@ import (
 
 	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/commandhttp"
+	"zephyr.vox/server/ce/internal/db"
 	"zephyr.vox/server/ce/internal/rbac"
 	rbacecho "zephyr.vox/server/ce/internal/rbac/echo"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// UploadAvatarHandler handles POST /api/v1/me/avatar. The route must be
+// avatarMultipartField is the unified multipart form field name across
+// CommunityServer and ZephyrPass.
+const avatarMultipartField = "avatar"
+
+// UploadAvatarHandler handles POST /api/v2/me/avatar. The route must be
 // mounted behind AuthN; no specific permission is required (self-service).
 func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
@@ -35,7 +40,7 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 
 		multipartReader, err := c.Request().MultipartReader()
 		if err != nil {
-			return api.InvalidField("file", "missing file")
+			return api.InvalidField(avatarMultipartField, "missing avatar")
 		}
 		for {
 			part, nextErr := multipartReader.NextPart()
@@ -46,9 +51,9 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 				if isMaxBytesError(nextErr) {
 					return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 				}
-				return api.InvalidField("file", "missing file")
+				return api.InvalidField(avatarMultipartField, "missing avatar")
 			}
-			if part.FormName() == "file" {
+			if part.FormName() == avatarMultipartField {
 				fileName := part.FileName()
 				contentType := part.Header.Get("Content-Type")
 				spool, spoolErr := os.CreateTemp("", "zephyr-avatar-*")
@@ -67,22 +72,22 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 					if isMaxBytesError(readErr) {
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					}
-					return api.InvalidField("file", "missing file")
+					return api.InvalidField(avatarMultipartField, "missing avatar")
 				}
 				if drainErr := drainMultipart(multipartReader, part); drainErr != nil {
 					_ = part.Close()
 					if isMaxBytesError(drainErr) {
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					}
-					return api.InvalidField("file", "missing file")
+					return api.InvalidField(avatarMultipartField, "missing avatar")
 				}
 				if closeErr := part.Close(); closeErr != nil {
-					return api.InvalidField("file", "missing file")
+					return api.InvalidField(avatarMultipartField, "missing avatar")
 				}
 				if _, err := spool.Seek(0, io.SeekStart); err != nil {
 					return err
 				}
-				identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/me/avatar", nil, nil, avatarIdentity{
+				identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v2/me/avatar", nil, nil, avatarIdentity{
 					SHA256: hex.EncodeToString(digest.Sum(nil)), Name: fileName, ContentType: contentType,
 				})
 				if err != nil {
@@ -96,13 +101,13 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 					return nil
 				}
 				ctx = realtime.WithHTTPMutationResponseBuilder(ctx, func(value any) (realtime.HTTPMutationResponse, error) {
-					name, ok := value.(string)
-					if !ok {
+					user, ok := value.(*db.User)
+					if !ok || user == nil {
 						return realtime.HTTPMutationResponse{}, errors.New("image: invalid avatar response")
 					}
-					return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: uploadResponse{Avatar: name}}, nil
+					return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: newAvatarAccountResponse(user)}, nil
 				})
-				name, err := svc.upload(ctx, p.UserID, spool)
+				user, err := svc.upload(ctx, p.UserID, spool)
 				if err != nil {
 					switch {
 					case errors.Is(err, store.ErrNotFound):
@@ -116,7 +121,7 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 					case isMaxBytesError(err):
 						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
 					case errors.Is(err, errUnreadableMultipart):
-						return api.InvalidField("file", "missing file")
+						return api.InvalidField(avatarMultipartField, "missing avatar")
 					case errors.Is(err, ErrNotAnImage):
 						return api.NewError(api.CodeUnsupportedMedia, http.StatusUnsupportedMediaType, "unsupported media type")
 					default:
@@ -126,12 +131,11 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 				if state != nil && state.Replay != nil {
 					return commandhttp.ReplayDurable(c, *state.Replay)
 				}
-				setAvatarStateHeaders(c, state)
-				return commandhttp.OK(c, http.StatusOK, uploadResponse{Avatar: name})
+				return commandhttp.OK(c, http.StatusOK, newAvatarAccountResponse(user))
 			}
 			_ = part.Close()
 		}
-		return api.InvalidField("file", "missing file")
+		return api.InvalidField(avatarMultipartField, "missing avatar")
 	})
 }
 
@@ -178,7 +182,7 @@ func isMaxBytesError(err error) bool {
 	return ok
 }
 
-// DeleteAvatarHandler handles DELETE /api/v1/me/avatar. The route must be
+// DeleteAvatarHandler handles DELETE /api/v2/me/avatar. The route must be
 // mounted behind AuthN; no specific permission is required. It is idempotent:
 // a user without an avatar still gets 204.
 func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
@@ -187,7 +191,7 @@ func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v1/me/avatar", nil, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v2/me/avatar", nil, nil, struct{}{})
 		if err != nil {
 			return err
 		}
@@ -213,7 +217,6 @@ func DeleteAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAvatarStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
@@ -260,12 +263,4 @@ func prepareAvatarHTTPMutation(c *echo.Context, svc *AvatarService, key string, 
 	}
 	state := &realtime.HTTPMutationState{}
 	return realtime.WithHTTPMutationState(ctx, state), state, false, nil
-}
-
-// setAvatarStateHeaders exposes the exact publication checkpoint for an
-// uploaded or reset avatar mutation.
-func setAvatarStateHeaders(c *echo.Context, state *realtime.HTTPMutationState) {
-	if state != nil {
-		commandhttp.SetStateCommandHeaders(c, state.CommandID, state.Checkpoint, state.StateCursor)
-	}
 }

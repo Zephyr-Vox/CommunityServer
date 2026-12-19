@@ -275,16 +275,19 @@ func (q *Queries) ListAllRoleBindings(ctx context.Context) ([]UserRoleBinding, e
 }
 
 const listRoleBindings = `-- name: ListRoleBindings :many
-SELECT id, user_id, role_key, scope_type, group_id, channel_id, created_at FROM user_role_bindings ORDER BY id LIMIT ? OFFSET ?
+SELECT id, user_id, role_key, scope_type, group_id, channel_id, created_at FROM user_role_bindings
+WHERE (?1 = 0 OR id > ?1)
+ORDER BY id ASC
+LIMIT ?2
 `
 
 type ListRoleBindingsParams struct {
-	Limit  int64 `json:"limit"`
-	Offset int64 `json:"offset"`
+	CursorID int64 `json:"cursor_id"`
+	Limit    int64 `json:"limit"`
 }
 
 func (q *Queries) ListRoleBindings(ctx context.Context, arg ListRoleBindingsParams) ([]UserRoleBinding, error) {
-	rows, err := q.db.QueryContext(ctx, listRoleBindings, arg.Limit, arg.Offset)
+	rows, err := q.db.QueryContext(ctx, listRoleBindings, arg.CursorID, arg.Limit)
 	if err != nil {
 		return nil, err
 	}

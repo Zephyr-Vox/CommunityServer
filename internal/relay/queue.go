@@ -4,6 +4,8 @@ package relay
 import (
 	"context"
 	"sync"
+
+	"zephyr.vox/server/ce/internal/protocol"
 )
 
 const (
@@ -20,13 +22,12 @@ const (
 	MaxShardBytes = MaxQueueBytes / ShardCount
 )
 
-// Frame is the owned copy of one validated inbound media frame. Queue
+// Frame is the owned copy of one validated inbound ZVX2 media frame. Queue
 // admission copies Payload because protocol.InboundFrame aliases the UDP read
 // buffer and is valid only during the protocol callback.
 type Frame struct {
 	Source       Source
-	ChannelType  uint8
-	ChannelSeq   uint16
+	Media        protocol.MediaHeader
 	TransportSeq uint64
 	Payload      []byte
 }

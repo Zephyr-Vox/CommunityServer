@@ -8,24 +8,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/labstack/echo-jwt/v5"
 	"github.com/labstack/echo/v5"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/auth"
 	rbacecho "zephyr.vox/server/ce/internal/rbac/echo"
 )
 
 func newProtectedEcho(e *env) *echo.Echo {
 	app := echo.New()
-	jwtMW := echojwt.WithConfig(echojwt.Config{
-		SigningKey: e.secret,
-		NewClaimsFunc: func(c *echo.Context) jwt.Claims {
-			return &auth.Claims{}
-		},
-	})
-	app.Use(jwtMW)
-	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
+	app.HTTPErrorHandler = newErrorHandler()
+	app.Use(newJWTMiddleware(e.secret, e.serverID))
+	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals, e.serverID)))
 	app.GET("/", func(c *echo.Context) error {
 		p, err := rbacecho.PrincipalOf(c)
 		if err != nil {
@@ -54,7 +48,7 @@ func issueTestAccessToken(t *testing.T, e *env, userID, authVersion int64) strin
 		t.Fatal(err)
 	}
 	e.principals.Invalidate(userID)
-	token, err := auth.SignAccess(e.secret, userID, authVersion, sess.ID, time.Hour, time.Now())
+	token, err := auth.SignAccess(e.secret, e.serverID, userID, authVersion, sess.ID, time.Hour, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +80,11 @@ func TestResolverRejectsBannedUser(t *testing.T) {
 	token := issueTestAccessToken(t, e, u.ID, 0)
 	rec := getWithToken(t, newProtectedEcho(e), token)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403", rec.Code)
+		t.Fatalf("status = %d, want 403, body = %s", rec.Code, rec.Body.String())
+	}
+	errEnv := decodeErrorEnvelope(t, rec)
+	if errEnv["code"] != api.CodeAccountBanned || errEnv["retryable"] != false {
+		t.Fatalf("banned error envelope = %+v, want %s", errEnv, api.CodeAccountBanned)
 	}
 }
 
@@ -95,6 +93,36 @@ func TestResolverRejectsInvalidToken(t *testing.T) {
 	rec := getWithToken(t, newProtectedEcho(e), "garbage")
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	errEnv := decodeErrorEnvelope(t, rec)
+	if errEnv["code"] != api.CodeUnauthorized {
+		t.Fatalf("invalid token error = %+v, want %s", errEnv, api.CodeUnauthorized)
+	}
+}
+
+func TestResolverRejectsWrongIssuer(t *testing.T) {
+	e := newEnv(t)
+	u := e.createUser(t, "alice", "secret123", "member")
+	sess, err := e.stores.Sessions.Upsert(context.Background(), u.ID, "test-dev", "tokhash-wrong-iss", e.clock.get()+time.Hour.Milliseconds())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongIss := "00000000000000000000000000000000"
+	if wrongIss == e.serverID {
+		wrongIss = "ffffffffffffffffffffffffffffffff"
+	}
+	token, err := auth.SignAccess(e.secret, wrongIss, u.ID, 0, sess.ID, time.Hour, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := getWithToken(t, newProtectedEcho(e), token)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong issuer status = %d, want 401, body = %s", rec.Code, rec.Body.String())
+	}
+	errEnv := decodeErrorEnvelope(t, rec)
+	if errEnv["code"] != api.CodeUnauthorized {
+		t.Fatalf("wrong issuer error = %+v, want %s", errEnv, api.CodeUnauthorized)
 	}
 }
 
@@ -138,12 +166,9 @@ func TestResolverRolePropagation(t *testing.T) {
 
 	var gotBindings []string
 	app := echo.New()
-	jwtMW := echojwt.WithConfig(echojwt.Config{
-		SigningKey:    e.secret,
-		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
-	})
-	app.Use(jwtMW)
-	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
+	app.HTTPErrorHandler = newErrorHandler()
+	app.Use(newJWTMiddleware(e.secret, e.serverID))
+	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals, e.serverID)))
 	app.GET("/", func(c *echo.Context) error {
 		p, _ := rbacecho.PrincipalOf(c)
 		for _, binding := range p.Bindings {

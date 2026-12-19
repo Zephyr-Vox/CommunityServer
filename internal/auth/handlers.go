@@ -20,7 +20,7 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// LoginHandler handles POST /api/v1/auth/local/login.
+// LoginHandler handles POST /api/v2/auth/local/login.
 func LoginHandler(svc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		var req loginRequest
@@ -42,20 +42,11 @@ func LoginHandler(svc *AuthService) echo.HandlerFunc {
 			}
 		}
 
-		return api.OK(c, http.StatusOK, loginResponse{
-			tokenResponse: tokenResponse{
-				AccessToken:       result.AccessToken,
-				RefreshToken:      result.RefreshToken,
-				AccessExpiresInMS: result.AccessExpiresInMS,
-				AccessExpiresAt:   result.AccessExpiresAt,
-				ServerTime:        result.ServerTime,
-			},
-			User: newUserResponse(result.User),
-		})
+		return api.OK(c, http.StatusOK, newLoginResponse(&result.TokenPair, result.User))
 	}
 }
 
-// ZephyrPassLoginHandler handles POST /api/v1/auth/zephyrpass/login.
+// ZephyrPassLoginHandler handles POST /api/v2/auth/zephyrpass/login.
 func ZephyrPassLoginHandler(svc *ZephyrPassService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		var req zephyrPassLoginRequest
@@ -66,20 +57,11 @@ func ZephyrPassLoginHandler(svc *ZephyrPassService) echo.HandlerFunc {
 		if err != nil {
 			return mapAuthError(err)
 		}
-		return api.OK(c, http.StatusOK, loginResponse{
-			tokenResponse: tokenResponse{
-				AccessToken:       result.AccessToken,
-				RefreshToken:      result.RefreshToken,
-				AccessExpiresInMS: result.AccessExpiresInMS,
-				AccessExpiresAt:   result.AccessExpiresAt,
-				ServerTime:        result.ServerTime,
-			},
-			User: newUserResponse(result.User),
-		})
+		return api.OK(c, http.StatusOK, newLoginResponse(&result.TokenPair, result.User))
 	}
 }
 
-// SyncProfileHandler handles POST /api/v1/me/profile/sync for ZephyrPass-backed
+// SyncProfileHandler handles POST /api/v2/me/profile/sync for ZephyrPass-backed
 // accounts so online clients can push fresh profile snapshots silently.
 func SyncProfileHandler(svc *ZephyrPassService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
@@ -91,17 +73,19 @@ func SyncProfileHandler(svc *ZephyrPassService) echo.HandlerFunc {
 		if err != nil {
 			return mapAuthError(err)
 		}
-		return api.OK(c, http.StatusOK, newUserResponse(user))
+		return api.OK(c, http.StatusOK, NewUserAccount(user))
 	})
 }
 
-// mapAuthError translates shared ZephyrPass/auth sentinel errors to Protocol v1 HTTP errors.
+// mapAuthError translates shared ZephyrPass/auth sentinel errors to Protocol v2 HTTP errors.
 func mapAuthError(err error) error {
 	switch {
 	case errors.Is(err, ErrMethodDisabled):
 		return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
 	case errors.Is(err, ErrManagedExternally):
 		return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
+	case errors.Is(err, ErrManagedLocally):
+		return api.NewError(api.CodeManagedLocally, http.StatusForbidden, "account managed locally")
 	case errors.Is(err, ErrRemoteAccountUnavailable):
 		return api.NewError(api.CodeRemoteAccountUnavailable, http.StatusForbidden, "remote account unavailable")
 	case errors.Is(err, ErrUserBanned):
@@ -123,9 +107,9 @@ func mapAuthError(err error) error {
 	}
 }
 
-// RefreshHandler handles POST /api/v1/auth/refresh. It requires an
+// RefreshHandler handles POST /api/v2/auth/refresh. It requires an
 // Idempotency-Key header so transient response loss can be retried safely
-// within the 30-second rotation grace window without tripping reuse detection.
+// within the 30-second SQLite rotation grace window without tripping reuse detection.
 func RefreshHandler(svc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		key, err := idempotencyKey(c)
@@ -164,7 +148,7 @@ func RefreshHandler(svc *AuthService) echo.HandlerFunc {
 	}
 }
 
-// LogoutHandler handles POST /api/v1/auth/logout. Callers may supply either
+// LogoutHandler handles POST /api/v2/auth/logout. Callers may supply either
 // refresh_token in the JSON body or an Authorization Bearer access token.
 // Success returns 204 with no body.
 func LogoutHandler(svc *AuthService) echo.HandlerFunc {
@@ -206,9 +190,11 @@ func bearerToken(header string) (string, bool) {
 	return token, token != ""
 }
 
-// RegisterHandler handles POST /api/v1/auth/local/register. It never issues tokens:
-// the client signs in afterwards with the same credentials.
-func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
+// RegisterHandler handles POST /api/v2/auth/local/register. It creates the
+// account and issues a fresh session token pair for device_id in 1 RTT.
+// Durable idempotency persists only a non-secret user_id reference and re-issues
+// a fresh session on replay.
+func RegisterHandler(svc *RegisterService, authSvc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -222,33 +208,38 @@ func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, http.MethodPost, "/api/v1/auth/local/register", req)
+		identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, http.MethodPost, "/api/v2/auth/local/register", req)
 		if err != nil {
 			return err
 		}
-		ctx, state, replayed, err := prepareRegistrationHTTPMutation(c, svc.runtime, key, identity)
+		ctx, state, replay, found, err := prepareRegistrationHTTPMutation(c, svc.runtime, key, identity)
 		if err != nil {
 			return err
 		}
-		if replayed {
-			return nil
+		if found {
+			return respondRegistrationReplay(c, svc.stores.Users, authSvc, replay, req.DeviceID)
 		}
 		ctx = withAccountResponseBuilder(ctx, func(value any) (realtime.HTTPMutationResponse, error) {
 			user, ok := value.(*db.User)
 			if !ok {
 				return realtime.HTTPMutationResponse{}, errors.New("auth: invalid register response")
 			}
-			return realtime.HTTPMutationResponse{Status: http.StatusCreated, Data: newUserResponse(user)}, nil
+			return realtime.HTTPMutationResponse{
+				Status: http.StatusCreated,
+				Data:   storedUserRef{UserID: strconv.FormatInt(user.ID, 10)},
+			}, nil
 		})
 
 		user, err := svc.Register(ctx, req.Username, req.Password, req.Nickname, req.Invite)
 		if state != nil && state.Replay != nil {
-			return commandhttp.ReplayDurable(c, *state.Replay)
+			return respondRegistrationReplay(c, svc.stores.Users, authSvc, *state.Replay, req.DeviceID)
 		}
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrMethodDisabled):
 				return api.NewError(api.CodeMethodDisabled, http.StatusForbidden, "authentication method disabled")
+			case errors.Is(err, ErrInviteRequired):
+				return api.NewError(api.CodeInviteRequired, http.StatusBadRequest, "invite code required")
 			case errors.Is(err, ErrInvalidInvite):
 				return api.NewError(api.CodeInviteInvalid, http.StatusBadRequest, "invalid invite code")
 			case errors.Is(err, ErrUsernameTaken):
@@ -257,14 +248,39 @@ func RegisterHandler(svc *RegisterService) echo.HandlerFunc {
 				return err
 			}
 		}
-		setAccountStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusCreated, newUserResponse(user))
+		pair, err := authSvc.IssueSession(c.Request().Context(), user, req.DeviceID)
+		if err != nil {
+			return mapAuthError(err)
+		}
+		return api.OK(c, http.StatusCreated, newLoginResponse(pair, user))
 	}
 }
 
-// ActivateHandler handles POST /api/v1/admin/activate/local. It is intentionally
-// unauthenticated: the endpoint exists precisely before any account does.
-func ActivateHandler(mgr *ActivationManager) echo.HandlerFunc {
+// respondRegistrationReplay handles a completed durable replay for 1-RTT
+// registration: conflict replays are returned verbatim, while 201 replays load
+// the stored non-secret user_id and mint a fresh session for deviceID.
+func respondRegistrationReplay(c *echo.Context, users *store.UserStore, authSvc *AuthService, replay realtime.DurableReplay, deviceID string) error {
+	if replay.Status != http.StatusCreated {
+		return commandhttp.ReplayDurable(c, replay)
+	}
+	userID, err := parseStoredUserID(replay.Body)
+	if err != nil {
+		return err
+	}
+	user, err := users.GetUserByID(c.Request().Context(), userID)
+	if err != nil {
+		return mapAuthError(err)
+	}
+	pair, err := authSvc.IssueSession(c.Request().Context(), user, deviceID)
+	if err != nil {
+		return mapAuthError(err)
+	}
+	return api.OK(c, http.StatusCreated, newLoginResponse(pair, user))
+}
+
+// ActivateHandler handles POST /api/v2/admin/activate/local. It creates the
+// first owner account and issues a fresh session token pair in 1 RTT.
+func ActivateHandler(mgr *ActivationManager, authSvc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -275,16 +291,22 @@ func ActivateHandler(mgr *ActivationManager) echo.HandlerFunc {
 			return err
 		}
 
-		result, err := mgr.Activate(c.Request().Context(), key, req.Code, req.Username, req.Password, req.Nickname)
+		result, err := mgr.Activate(c.Request().Context(), key, req.Code, req.Username, req.Password, req.Nickname, req.DeviceID)
 		if err != nil {
 			return mapActivationError(err)
 		}
-		return respondActivation(c, result)
+		pair, err := authSvc.IssueSession(c.Request().Context(), result.User, req.DeviceID)
+		if err != nil {
+			return mapAuthError(err)
+		}
+		return api.OK(c, http.StatusCreated, newLoginResponse(pair, result.User))
 	}
 }
 
-// ActivateZephyrPassHandler handles POST /api/v1/admin/activate/zephyrpass.
-func ActivateZephyrPassHandler(mgr *ActivationManager) echo.HandlerFunc {
+// ActivateZephyrPassHandler handles POST /api/v2/admin/activate/zephyrpass. It
+// creates the first owner from a verified ZephyrPass ticket and issues a fresh
+// session token pair in 1 RTT.
+func ActivateZephyrPassHandler(mgr *ActivationManager, authSvc *AuthService) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		key, err := idempotencyKey(c)
 		if err != nil {
@@ -298,11 +320,15 @@ func ActivateZephyrPassHandler(mgr *ActivationManager) echo.HandlerFunc {
 		if err != nil {
 			return mapActivationError(err)
 		}
-		return respondActivation(c, result)
+		pair, err := authSvc.IssueSession(c.Request().Context(), result.User, req.DeviceID)
+		if err != nil {
+			return mapAuthError(err)
+		}
+		return api.OK(c, http.StatusCreated, newLoginResponse(pair, result.User))
 	}
 }
 
-// mapActivationError translates activation errors to Protocol v1 HTTP responses.
+// mapActivationError translates activation errors to Protocol v2 HTTP responses.
 func mapActivationError(err error) error {
 	switch {
 	case errors.Is(err, ErrMethodDisabled):
@@ -326,19 +352,54 @@ func mapActivationError(err error) error {
 	}
 }
 
-// respondActivation writes state headers and the 201 user response shared by both activation endpoints.
-func respondActivation(c *echo.Context, result ActivationResult) error {
-	if result.SyncRequired {
-		c.Response().Header().Set("X-Zephyr-Command-ID", strconv.FormatInt(result.CommandID, 10))
-		c.Response().Header().Set("X-Zephyr-Sync-Required", "true")
-	} else {
-		commandhttp.SetStateCommandHeaders(c, result.CommandID, result.Checkpoint, result.StateCursor)
-	}
-	return api.OK(c, http.StatusCreated, newUserResponse(result.User))
+// ServersHandler handles GET /api/v2/servers. CommunityServer hosts exactly one
+// community whose server_id equals its persisted installation_id.
+func ServersHandler(serverID, serverName string, users *UserService) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
+		if _, err := api.ParseLimit(c.QueryParam("limit")); err != nil {
+			return err
+		}
+		_, hasCursor, err := api.DecodeIDCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
+		}
+		if hasCursor {
+			return api.OK(c, http.StatusOK, api.NewPage([]ServerSummary{}, "", 1))
+		}
+		roles, err := users.ServerRoles(c.Request().Context(), p.UserID)
+		if err != nil {
+			return err
+		}
+		if roles == nil {
+			roles = []string{}
+		}
+		items := []ServerSummary{{
+			ID:       serverID,
+			Name:     serverName,
+			Icon:     nil,
+			RoleKeys: roles,
+		}}
+		return api.OK(c, http.StatusOK, api.NewPage(items, "", 1))
+	})
 }
 
-// InviteCreateHandler handles POST /api/v1/admin/invites. The route must be
-// mounted behind AuthN and Require(invite.manage).
+// MeHandler handles GET /api/v2/me. It returns the authenticated user's
+// account-level UserAccount DTO; per-server roles and permissions are returned
+// by GET /api/v2/servers/:server_id/me.
+func MeHandler(users *store.UserStore) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
+		user, err := users.GetUserByID(c.Request().Context(), p.UserID)
+		if errors.Is(err, store.ErrNotFound) {
+			return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
+		}
+		if err != nil {
+			return err
+		}
+		return api.OK(c, http.StatusOK, NewUserAccount(user))
+	})
+}
+
+// InviteCreateHandler handles POST /api/v2/servers/:server_id/invites.
 func InviteCreateHandler(svc *InviteService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -349,7 +410,24 @@ func InviteCreateHandler(svc *InviteService) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/admin/invites", nil, nil, req)
+		maxUses := int64(1)
+		if req.MaxUses != nil {
+			if *req.MaxUses <= 0 {
+				return api.InvalidField("max_uses", "must be a positive integer")
+			}
+			maxUses = *req.MaxUses
+		}
+		if req.DurationMS != nil && *req.DurationMS <= 0 {
+			return api.InvalidField("duration_ms", "must be a positive integer")
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/invites",
+			serverPathFields(c),
+			nil,
+			req,
+		)
 		if err != nil {
 			return err
 		}
@@ -371,7 +449,7 @@ func InviteCreateHandler(svc *InviteService) echo.HandlerFunc {
 			}, nil
 		})
 
-		code, inv, err := svc.Create(ctx, p.UserID, req.Role, req.Uses, optionalInt64(req.ExpiresAt))
+		code, inv, err := svc.Create(ctx, p.UserID, req.RoleKey, maxUses, req.DurationMS)
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
@@ -379,15 +457,14 @@ func InviteCreateHandler(svc *InviteService) echo.HandlerFunc {
 			switch {
 			case errors.Is(err, ErrUnknownRole):
 				return api.NewError(api.CodeRoleNotFound, http.StatusBadRequest, "unknown role")
-			case errors.Is(err, ErrInvalidExpiry):
-				return api.InvalidField("expires_at", "must be in the future")
+			case errors.Is(err, ErrInvalidDuration):
+				return api.InvalidField("duration_ms", "must be a positive integer")
 			case errors.Is(err, ErrPermissionRequired):
 				return echo.ErrForbidden
 			default:
 				return err
 			}
 		}
-		setAccountStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, inviteCreateResponse{
 			Code:   code,
 			Invite: newInviteResponse(inv),
@@ -395,43 +472,93 @@ func InviteCreateHandler(svc *InviteService) echo.HandlerFunc {
 	})
 }
 
-// MeHandler handles GET /api/v1/me. It returns the authenticated user's
-// profile plus the deduplicated, sorted effective permissions. The route must
-// be mounted behind AuthN; no specific permission is required.
-func MeHandler(users *store.UserStore, authz *rbac.Authorizer) echo.HandlerFunc {
-	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
-		user, err := users.GetUserByID(c.Request().Context(), p.UserID)
-		if errors.Is(err, store.ErrNotFound) {
-			return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
-		}
+// InviteListHandler handles GET /api/v2/servers/:server_id/invites.
+func InviteListHandler(svc *InviteService) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, _ *rbac.Principal) error {
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
 			return err
 		}
-		perms, err := authz.Permissions(c.Request().Context(), *p)
+		cursorID, _, err := api.DecodeIDCursor(c.QueryParam("cursor"))
 		if err != nil {
 			return err
 		}
-		permissionStrings := make([]string, len(perms))
-		for i, perm := range perms {
-			permissionStrings[i] = string(perm)
+		invites, nextCursorID, total, err := svc.List(c.Request().Context(), cursorID, limit)
+		if err != nil {
+			return err
 		}
-		return api.OK(c, http.StatusOK, meResponse{
-			userResponse: newUserResponse(user),
-			AuthSource:   user.AuthSource,
-			Permissions:  permissionStrings,
-		})
+		resp := make([]inviteResponse, 0, len(invites))
+		for i := range invites {
+			resp = append(resp, newInviteResponse(&invites[i]))
+		}
+		var nextCursor string
+		if nextCursorID > 0 {
+			nextCursor = api.EncodeIDCursor(nextCursorID)
+		}
+		return api.OK(c, http.StatusOK, api.NewPage(resp, nextCursor, total))
 	})
 }
 
-// ListUsersHandler handles GET /api/v1/users. The route must be mounted
-// behind AuthN and Require(user.read).
+// InviteDeleteHandler handles DELETE /api/v2/servers/:server_id/invites/:id.
+func InviteDeleteHandler(svc *InviteService) echo.HandlerFunc {
+	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
+		key, err := idempotencyKey(c)
+		if err != nil {
+			return err
+		}
+		id, err := parsePathID(c)
+		if err != nil {
+			return api.InvalidField("id", "must be a positive integer")
+		}
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/invites/:id",
+			serverAndIDPathFields(c, id),
+			nil,
+			struct{}{},
+		)
+		if err != nil {
+			return err
+		}
+		ctx, state, replayed, err := prepareAccountHTTPMutation(c, svc.runtime, key, identity)
+		if err != nil {
+			return err
+		}
+		if replayed {
+			return nil
+		}
+		ctx = withAccountResponseBuilder(ctx, func(any) (realtime.HTTPMutationResponse, error) {
+			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
+		})
+		if err := svc.Delete(ctx, p.UserID, id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return api.NewError(api.CodeInviteNotFound, http.StatusNotFound, "invite not found")
+			}
+			if errors.Is(err, ErrPermissionRequired) {
+				return echo.ErrForbidden
+			}
+			return err
+		}
+		if state != nil && state.Replay != nil {
+			return commandhttp.ReplayDurable(c, *state.Replay)
+		}
+		return api.NoContent(c, http.StatusNoContent)
+	})
+}
+
+// ListUsersHandler handles GET /api/v2/servers/:server_id/users.
 func ListUsersHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, _ *rbac.Principal) error {
-		limit, offset, err := parsePagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "invalid limit or offset")
+			return err
 		}
-		users, total, err := svc.List(c.Request().Context(), limit, offset)
+		cursorID, _, err := api.DecodeIDCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
+		}
+		users, nextCursorID, total, err := svc.List(c.Request().Context(), cursorID, limit)
 		if err != nil {
 			return err
 		}
@@ -439,12 +566,15 @@ func ListUsersHandler(svc *UserService) echo.HandlerFunc {
 		for i := range users {
 			resp = append(resp, newUserDetailResponse(&users[i]))
 		}
-		return api.OK(c, http.StatusOK, api.NewPage(resp, limit, offset, total))
+		var nextCursor string
+		if nextCursorID > 0 {
+			nextCursor = api.EncodeIDCursor(nextCursorID)
+		}
+		return api.OK(c, http.StatusOK, api.NewPage(resp, nextCursor, total))
 	})
 }
 
-// GetUserHandler handles GET /api/v1/users/:id. The route must be mounted
-// behind AuthN and Require(user.read).
+// GetUserHandler handles GET /api/v2/servers/:server_id/users/:id.
 func GetUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, _ *rbac.Principal) error {
 		id, err := parsePathID(c)
@@ -452,9 +582,6 @@ func GetUserHandler(svc *UserService) echo.HandlerFunc {
 			return api.InvalidField("id", "must be a positive integer")
 		}
 		user, err := svc.Get(c.Request().Context(), id)
-		if errors.Is(err, ErrManagedExternally) {
-			return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
-		}
 		if errors.Is(err, store.ErrNotFound) {
 			return api.NewError(api.CodeUserNotFound, http.StatusNotFound, "user not found")
 		}
@@ -465,8 +592,7 @@ func GetUserHandler(svc *UserService) echo.HandlerFunc {
 	})
 }
 
-// UpdateUserHandler handles PATCH /api/v1/users/:id. The route must be
-// mounted behind AuthN and checks user.update inside the sequencer.
+// UpdateUserHandler handles PATCH /api/v2/servers/:server_id/users/:id.
 func UpdateUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -484,7 +610,14 @@ func UpdateUserHandler(svc *UserService) echo.HandlerFunc {
 		if req.Nickname == nil || strings.TrimSpace(*req.Nickname) == "" {
 			return api.InvalidField("nickname", "at least one field must be provided")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPatch, "/api/v1/users/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPatch,
+			"/api/v2/servers/:server_id/users/:id",
+			serverAndIDPathFields(c, id),
+			nil,
+			req,
+		)
 		if err != nil {
 			return err
 		}
@@ -500,7 +633,7 @@ func UpdateUserHandler(svc *UserService) echo.HandlerFunc {
 			if !ok {
 				return realtime.HTTPMutationResponse{}, errors.New("auth: invalid profile response")
 			}
-			return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: newUserResponse(user)}, nil
+			return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: NewUserAccount(user)}, nil
 		})
 		user, err := svc.UpdateManagedProfile(ctx, p.UserID, id, *req.Nickname)
 		if state != nil && state.Replay != nil {
@@ -518,13 +651,11 @@ func UpdateUserHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		setAccountStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusOK, newUserResponse(user))
+		return commandhttp.OK(c, http.StatusOK, NewUserAccount(user))
 	})
 }
 
-// ResetUserPasswordHandler handles POST /api/v1/users/:id/password. The
-// route must be mounted behind AuthN and checks user.update inside the sequencer.
+// ResetUserPasswordHandler handles POST /api/v2/servers/:server_id/users/:id/password.
 func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -539,7 +670,14 @@ func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/users/:id/password", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/users/:id/password",
+			serverAndIDPathFields(c, id),
+			nil,
+			req,
+		)
 		if err != nil {
 			return err
 		}
@@ -553,7 +691,7 @@ func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 		ctx = withAccountResponseBuilder(ctx, func(any) (realtime.HTTPMutationResponse, error) {
 			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
 		})
-		if err := svc.ResetPassword(ctx, p.UserID, id, req.Password); err != nil {
+		if err := svc.ResetPassword(ctx, p.UserID, id, req.NewPassword); err != nil {
 			if errors.Is(err, ErrManagedExternally) {
 				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
 			}
@@ -571,13 +709,11 @@ func ResetUserPasswordHandler(svc *AuthService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// KickUserHandler handles POST /api/v1/users/:id/kick. The route must be
-// mounted behind AuthN and checks user.kick inside the sequencer.
+// KickUserHandler handles POST /api/v2/servers/:server_id/users/:id/kick.
 func KickUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -588,7 +724,14 @@ func KickUserHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return api.InvalidField("id", "must be a positive integer")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/users/:id/kick", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/users/:id/kick",
+			serverAndIDPathFields(c, id),
+			nil,
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -619,13 +762,11 @@ func KickUserHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// BanUserHandler handles POST /api/v1/users/:id/ban. The route must be
-// mounted behind AuthN and checks user.update inside the sequencer.
+// BanUserHandler handles POST /api/v2/servers/:server_id/users/:id/ban.
 func BanUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -636,7 +777,14 @@ func BanUserHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return api.InvalidField("id", "must be a positive integer")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/users/:id/ban", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/users/:id/ban",
+			serverAndIDPathFields(c, id),
+			nil,
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -667,13 +815,11 @@ func BanUserHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// UnbanUserHandler handles POST /api/v1/users/:id/unban. The route must be
-// mounted behind AuthN and checks user.update inside the sequencer.
+// UnbanUserHandler handles POST /api/v2/servers/:server_id/users/:id/unban.
 func UnbanUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -684,7 +830,14 @@ func UnbanUserHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return api.InvalidField("id", "must be a positive integer")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/users/:id/unban", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/users/:id/unban",
+			serverAndIDPathFields(c, id),
+			nil,
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -710,13 +863,11 @@ func UnbanUserHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// DeleteUserHandler handles DELETE /api/v1/users/:id. The route must be
-// mounted behind AuthN and checks user.delete inside the sequencer.
+// DeleteUserHandler handles DELETE /api/v2/servers/:server_id/users/:id.
 func DeleteUserHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -727,7 +878,14 @@ func DeleteUserHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return api.InvalidField("id", "must be a positive integer")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v1/users/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			p.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/users/:id",
+			serverAndIDPathFields(c, id),
+			nil,
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -758,13 +916,11 @@ func DeleteUserHandler(svc *UserService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// MeProfileHandler handles PATCH /api/v1/me. The route must be mounted behind
-// AuthN; no specific permission is required.
+// MeProfileHandler handles PATCH /api/v2/me.
 func MeProfileHandler(svc *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -778,7 +934,7 @@ func MeProfileHandler(svc *UserService) echo.HandlerFunc {
 		if req.Nickname == nil || strings.TrimSpace(*req.Nickname) == "" {
 			return api.InvalidField("nickname", "at least one field must be provided")
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPatch, "/api/v1/me", nil, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPatch, "/api/v2/me", nil, nil, req)
 		if err != nil {
 			return err
 		}
@@ -794,7 +950,7 @@ func MeProfileHandler(svc *UserService) echo.HandlerFunc {
 			if !ok {
 				return realtime.HTTPMutationResponse{}, errors.New("auth: invalid profile response")
 			}
-			return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: newUserResponse(user)}, nil
+			return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: NewUserAccount(user)}, nil
 		})
 		user, err := svc.UpdateProfile(ctx, p.UserID, *req.Nickname)
 		if state != nil && state.Replay != nil {
@@ -806,13 +962,11 @@ func MeProfileHandler(svc *UserService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		setAccountStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusOK, newUserResponse(user))
+		return commandhttp.OK(c, http.StatusOK, NewUserAccount(user))
 	})
 }
 
-// MePasswordHandler handles POST /api/v1/me/password. The route must be
-// mounted behind AuthN; no specific permission is required.
+// MePasswordHandler handles POST /api/v2/me/password.
 func MePasswordHandler(svc *AuthService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -823,7 +977,7 @@ func MePasswordHandler(svc *AuthService) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v1/me/password", nil, nil, req)
+		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v2/me/password", nil, nil, req)
 		if err != nil {
 			return err
 		}
@@ -837,7 +991,7 @@ func MePasswordHandler(svc *AuthService) echo.HandlerFunc {
 		ctx = withAccountResponseBuilder(ctx, func(any) (realtime.HTTPMutationResponse, error) {
 			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
 		})
-		if err := svc.ChangeOwnPassword(ctx, p.UserID, req.OldPassword, req.NewPassword); err != nil {
+		if err := svc.ChangeOwnPassword(ctx, p.UserID, req.CurrentPassword, req.NewPassword); err != nil {
 			if errors.Is(err, ErrManagedExternally) {
 				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "account managed by zephyrpass")
 			}
@@ -852,72 +1006,22 @@ func MePasswordHandler(svc *AuthService) echo.HandlerFunc {
 		if state != nil && state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
-		setAccountStateHeaders(c, state)
 		return api.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// InviteListHandler handles GET /api/v1/admin/invites. The route must be
-// mounted behind AuthN and Require(invite.manage).
-func InviteListHandler(svc *InviteService) echo.HandlerFunc {
-	return rbacecho.WithPrincipal(func(c *echo.Context, _ *rbac.Principal) error {
-		limit, offset, err := parsePagination(c)
-		if err != nil {
-			return api.InvalidField("limit", "invalid limit or offset")
-		}
-		invites, total, err := svc.List(c.Request().Context(), limit, offset)
-		if err != nil {
-			return err
-		}
-		resp := make([]inviteResponse, 0, len(invites))
-		for i := range invites {
-			resp = append(resp, newInviteResponse(&invites[i]))
-		}
-		return api.OK(c, http.StatusOK, api.NewPage(resp, limit, offset, total))
-	})
+// serverPathFields extracts the server_id path field when present.
+func serverPathFields(c *echo.Context) []realtime.CanonicalField {
+	if sid := c.Param("server_id"); sid != "" {
+		return []realtime.CanonicalField{{Name: "server_id", Value: sid}}
+	}
+	return nil
 }
 
-// InviteDeleteHandler handles DELETE /api/v1/admin/invites/:id. The route
-// must be mounted behind AuthN and Require(invite.manage).
-func InviteDeleteHandler(svc *InviteService) echo.HandlerFunc {
-	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
-		key, err := idempotencyKey(c)
-		if err != nil {
-			return err
-		}
-		id, err := parsePathID(c)
-		if err != nil {
-			return api.InvalidField("id", "must be a positive integer")
-		}
-		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodDelete, "/api/v1/admin/invites/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(id, 10)}}, nil, struct{}{})
-		if err != nil {
-			return err
-		}
-		ctx, state, replayed, err := prepareAccountHTTPMutation(c, svc.runtime, key, identity)
-		if err != nil {
-			return err
-		}
-		if replayed {
-			return nil
-		}
-		ctx = withAccountResponseBuilder(ctx, func(any) (realtime.HTTPMutationResponse, error) {
-			return realtime.HTTPMutationResponse{Status: http.StatusNoContent}, nil
-		})
-		if err := svc.Delete(ctx, p.UserID, id); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return api.NewError(api.CodeInviteNotFound, http.StatusNotFound, "invite not found")
-			}
-			if errors.Is(err, ErrPermissionRequired) {
-				return echo.ErrForbidden
-			}
-			return err
-		}
-		if state != nil && state.Replay != nil {
-			return commandhttp.ReplayDurable(c, *state.Replay)
-		}
-		setAccountStateHeaders(c, state)
-		return api.NoContent(c, http.StatusNoContent)
-	})
+// serverAndIDPathFields returns canonical path fields for server-scoped :id routes.
+func serverAndIDPathFields(c *echo.Context, id int64) []realtime.CanonicalField {
+	fields := serverPathFields(c)
+	return append(fields, realtime.CanonicalField{Name: "id", Value: strconv.FormatInt(id, 10)})
 }
 
 // idempotencyKey validates the single retry key required by every sequenced
@@ -954,40 +1058,33 @@ func prepareAccountHTTPMutation(c *echo.Context, runtime *StateMutationRuntime, 
 	return realtime.WithHTTPMutationState(ctx, state), state, false, nil
 }
 
-// prepareRegistrationHTTPMutation performs completed replay for registration,
-// whose installation-scoped identity is established before a principal exists.
-func prepareRegistrationHTTPMutation(c *echo.Context, runtime *StateMutationRuntime, key string, identity realtime.RegistrationCommandIdentity) (context.Context, *realtime.HTTPMutationState, bool, error) {
+// prepareRegistrationHTTPMutation performs completed durable lookup for
+// registration without writing a response directly so the caller can mint a
+// fresh session from the stored non-secret user_id reference.
+func prepareRegistrationHTTPMutation(c *echo.Context, runtime *StateMutationRuntime, key string, identity realtime.RegistrationCommandIdentity) (context.Context, *realtime.HTTPMutationState, realtime.DurableReplay, bool, error) {
 	if runtime == nil {
-		return c.Request().Context(), nil, false, nil
+		return c.Request().Context(), nil, realtime.DurableReplay{}, false, nil
 	}
 	command, err := realtime.NewRegistrationHTTPMutationCommand(identity, key)
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, realtime.DurableReplay{}, false, err
 	}
 	ctx, replay, found, err := runtime.PrepareRegistrationHTTPMutation(c.Request().Context(), command)
 	if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		return nil, nil, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
+		return nil, nil, realtime.DurableReplay{}, false, api.NewError(api.CodeIdempotencyMismatch, http.StatusConflict, "idempotency key reused with different request")
 	}
 	if err != nil {
-		return nil, nil, false, err
+		return nil, nil, realtime.DurableReplay{}, false, err
 	}
 	if found {
-		return nil, nil, true, commandhttp.ReplayDurable(c, replay)
+		return nil, nil, replay, true, nil
 	}
 	state := &realtime.HTTPMutationState{}
-	return realtime.WithHTTPMutationState(ctx, state), state, false, nil
+	return realtime.WithHTTPMutationState(ctx, state), state, realtime.DurableReplay{}, false, nil
 }
 
 // withAccountResponseBuilder binds the endpoint's stable response shape to a
 // request so the account runtime can persist it in the same transaction.
 func withAccountResponseBuilder(ctx context.Context, builder realtime.HTTPMutationResponseBuilder) context.Context {
 	return realtime.WithHTTPMutationResponseBuilder(ctx, builder)
-}
-
-// setAccountStateHeaders exposes the checkpoint and cursor returned by the
-// exact StatePublication for one account command.
-func setAccountStateHeaders(c *echo.Context, state *realtime.HTTPMutationState) {
-	if state != nil {
-		commandhttp.SetStateCommandHeaders(c, state.CommandID, state.Checkpoint, state.StateCursor)
-	}
 }

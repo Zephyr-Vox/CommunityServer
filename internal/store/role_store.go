@@ -135,9 +135,10 @@ func (s *RoleStore) ListBindings(ctx context.Context, userID int64) ([]db.UserRo
 	return bindings, nil
 }
 
-// ListAllBindings returns one ordered page of role bindings.
-func (s *RoleStore) ListAllBindings(ctx context.Context, limit, offset int64) ([]db.UserRoleBinding, error) {
-	bindings, err := s.q.ListRoleBindings(ctx, db.ListRoleBindingsParams{Limit: limit, Offset: offset})
+// ListAllBindings returns one ordered page of role bindings using keyset
+// pagination (ascending ID). A cursorID of 0 starts from the first binding.
+func (s *RoleStore) ListAllBindings(ctx context.Context, cursorID, limit int64) ([]db.UserRoleBinding, error) {
+	bindings, err := s.q.ListRoleBindings(ctx, db.ListRoleBindingsParams{CursorID: cursorID, Limit: limit})
 	if err != nil {
 		return nil, mapError(err)
 	}

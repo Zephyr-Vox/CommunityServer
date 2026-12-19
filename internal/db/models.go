@@ -68,13 +68,9 @@ type CommandIdempotency struct {
 	Status         int64          `json:"status"`
 	ResultBody     string         `json:"result_body"`
 	Etag           sql.NullString `json:"etag"`
-	ParentEtag     sql.NullString `json:"parent_etag"`
 	Location       sql.NullString `json:"location"`
 	CacheControl   sql.NullString `json:"cache_control"`
 	Pragma         sql.NullString `json:"pragma"`
-	StreamEpoch    string         `json:"stream_epoch"`
-	Geid           int64          `json:"geid"`
-	StateCursor    string         `json:"state_cursor"`
 	CreatedAt      int64          `json:"created_at"`
 	ExpiresAt      int64          `json:"expires_at"`
 }
@@ -99,6 +95,7 @@ type Invite struct {
 	ID        int64         `json:"id"`
 	CodeHash  string        `json:"code_hash"`
 	RoleKey   string        `json:"role_key"`
+	MaxUses   int64         `json:"max_uses"`
 	UsesLeft  int64         `json:"uses_left"`
 	ExpiresAt sql.NullInt64 `json:"expires_at"`
 	CreatedBy sql.NullInt64 `json:"created_by"`
@@ -136,13 +133,9 @@ type RegistrationIdempotency struct {
 	Status         int64          `json:"status"`
 	ResultBody     string         `json:"result_body"`
 	Etag           sql.NullString `json:"etag"`
-	ParentEtag     sql.NullString `json:"parent_etag"`
 	Location       sql.NullString `json:"location"`
 	CacheControl   sql.NullString `json:"cache_control"`
 	Pragma         sql.NullString `json:"pragma"`
-	StreamEpoch    string         `json:"stream_epoch"`
-	Geid           int64          `json:"geid"`
-	StateCursor    string         `json:"state_cursor"`
 	CreatedAt      int64          `json:"created_at"`
 	ExpiresAt      int64          `json:"expires_at"`
 }
@@ -168,14 +161,16 @@ type ScopePermissionConfig struct {
 }
 
 type Session struct {
-	ID            int64          `json:"id"`
-	UserID        int64          `json:"user_id"`
-	DeviceID      string         `json:"device_id"`
-	TokenHash     string         `json:"token_hash"`
-	PrevTokenHash sql.NullString `json:"prev_token_hash"`
-	ExpiresAt     int64          `json:"expires_at"`
-	LastUsedAt    int64          `json:"last_used_at"`
-	CreatedAt     int64          `json:"created_at"`
+	ID                  int64          `json:"id"`
+	UserID              int64          `json:"user_id"`
+	DeviceID            string         `json:"device_id"`
+	TokenHash           string         `json:"token_hash"`
+	PrevTokenHash       sql.NullString `json:"prev_token_hash"`
+	GraceIdempotencyKey sql.NullString `json:"grace_idempotency_key"`
+	GraceExpiresAt      sql.NullInt64  `json:"grace_expires_at"`
+	ExpiresAt           int64          `json:"expires_at"`
+	LastUsedAt          int64          `json:"last_used_at"`
+	CreatedAt           int64          `json:"created_at"`
 }
 
 type ConsumedTicketJti struct {
@@ -194,6 +189,7 @@ type User struct {
 	Username    string         `json:"username"`
 	Nickname    string         `json:"nickname"`
 	Avatar      sql.NullString `json:"avatar"`
+	AvatarHash  sql.NullString `json:"avatar_hash"`
 	AuthVersion int64          `json:"auth_version"`
 	BannedAt    sql.NullInt64  `json:"banned_at"`
 	LastLoginAt sql.NullInt64  `json:"last_login_at"`

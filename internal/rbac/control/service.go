@@ -65,7 +65,6 @@ type Service struct {
 	sequencer       *realtime.PostCommitSequencer
 	visibility      *realtime.VisibilityResolver
 	scopedAuth      *rbacscope.Authorizer
-	cursors         realtime.StateCursorIssuer
 	durable         *realtime.DurableIdempotency
 	voiceAccessLoss VoiceAccessLossPreparation
 	voiceRelay      *realtime.ConnectionCoordinator
@@ -118,10 +117,6 @@ func (s *Service) SetStateCommandRuntime(state *realtime.StateStore, sequencer *
 // SetStateMutationGate installs the process-wide persistent mutation gate.
 func (s *Service) SetStateMutationGate(gate MutationGate) { s.gate = gate }
 
-// SetStateCursorIssuer installs the process-local cursor issuer used for
-// durable HTTP command results.
-func (s *Service) SetStateCursorIssuer(cursors realtime.StateCursorIssuer) { s.cursors = cursors }
-
 // SetDurableIdempotency installs restart-safe completed HTTP command storage.
 func (s *Service) SetDurableIdempotency(durable *realtime.DurableIdempotency) {
 	s.durable = durable
@@ -141,13 +136,10 @@ func (s *Service) SetVoiceRelayCoordinator(coordinator *realtime.ConnectionCoord
 	s.voiceRelay = coordinator
 }
 
-// StateCommand identifies the exact command and state checkpoint completed by
-// one RBAC control mutation.
+// StateCommand identifies the command metadata for one sequenced RBAC mutation.
 type StateCommand struct {
-	CommandID  int64
-	Cursor     string
-	Checkpoint realtime.Checkpoint
-	Replay     *realtime.DurableReplay
+	CommandID int64
+	Replay    *realtime.DurableReplay
 }
 
 // PrepareHTTPMutation checks durable completion before a new RBAC command
@@ -156,11 +148,7 @@ func (s *Service) PrepareHTTPMutation(ctx context.Context, command realtime.HTTP
 	if s == nil || s.durable == nil {
 		return nil, realtime.DurableReplay{}, false, ErrRealtimeUnavailable
 	}
-	version, err := s.currentState()
-	if err != nil {
-		return nil, realtime.DurableReplay{}, false, err
-	}
-	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey)
 	if err != nil || found {
 		return nil, replay, found, err
 	}
@@ -210,7 +198,7 @@ func (s *Service) CreateRole(ctx context.Context, actorID int64, key, displayNam
 		if err != nil {
 			return mutationResult{}, err
 		}
-		return mutationResult{value: role, change: StateChange{EventType: "rbac.role.created", RoleKey: role.Key}}, nil
+		return mutationResult{value: role, change: StateChange{EventType: "role.created", RoleKey: role.Key}}, nil
 	})
 	if err != nil {
 		return nil, StateCommand{}, err
@@ -282,7 +270,7 @@ func (s *Service) UpdateRole(ctx context.Context, actorID int64, key, expectedET
 		if err != nil {
 			return mutationResult{}, err
 		}
-		return mutationResult{value: updated, change: StateChange{EventType: "rbac.role.updated", RoleKey: updated.Key, UserIDs: userIDs}}, nil
+		return mutationResult{value: updated, change: StateChange{EventType: "role.updated", RoleKey: updated.Key, UserIDs: userIDs}}, nil
 	})
 	if err != nil {
 		return nil, StateCommand{}, err
@@ -336,7 +324,7 @@ func (s *Service) DeleteRole(ctx context.Context, actorID int64, key, expectedET
 		if err := txStores.Roles.Delete(commandCtx, key); err != nil {
 			return mutationResult{}, err
 		}
-		return mutationResult{change: StateChange{EventType: "rbac.role.deleted", RoleKey: key, UserIDs: userIDs}}, nil
+		return mutationResult{change: StateChange{EventType: "role.deleted", RoleKey: key, UserIDs: userIDs}}, nil
 	})
 	if err != nil {
 		return StateCommand{}, err
@@ -344,38 +332,47 @@ func (s *Service) DeleteRole(ctx context.Context, actorID int64, key, expectedET
 	return completion.state, nil
 }
 
-// ListBindings returns one page of bindings the actor may manage along with
-// the total visible binding count. Non-owners do not see peer or higher-rank
+// ListBindings returns one keyset-paginated page (ordered by ID ascending) of
+// bindings the actor may manage, returning items, nextCursorID (0 on the final
+// page), and total visible count. Non-owners do not see peer or higher-rank
 // targets, including the current owner binding.
-func (s *Service) ListBindings(ctx context.Context, actorID, limit, offset int64) ([]db.UserRoleBinding, int64, error) {
+func (s *Service) ListBindings(ctx context.Context, actorID, cursorID, limit int64) ([]db.UserRoleBinding, int64, int64, error) {
+	if limit <= 0 {
+		return nil, 0, 0, nil
+	}
 	actor, err := s.authority(ctx, s.stores, actorID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	if actor.owner {
 		total, err := s.stores.Roles.CountBindings(ctx)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
-		bindings, err := s.stores.Roles.ListAllBindings(ctx, limit, offset)
+		bindings, err := s.stores.Roles.ListAllBindings(ctx, cursorID, limit+1)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
-		return bindings, total, nil
+		var nextCursorID int64
+		if int64(len(bindings)) > limit {
+			bindings = bindings[:limit]
+			nextCursorID = bindings[len(bindings)-1].ID
+		}
+		return bindings, nextCursorID, total, nil
 	}
 	allBindings, err := s.stores.Roles.ListEveryBinding(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	version, err := s.currentState()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	visible := make([]db.UserRoleBinding, 0, len(allBindings))
 	for i := range allBindings {
 		target, err := s.authority(ctx, s.stores, allBindings[i].UserID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		if actor.rank <= target.rank {
 			continue
@@ -389,11 +386,19 @@ func (s *Service) ListBindings(ctx context.Context, actorID, limit, offset int64
 		visible = append(visible, allBindings[i])
 	}
 	total := int64(len(visible))
-	if offset >= total {
-		return []db.UserRoleBinding{}, total, nil
+	items := make([]db.UserRoleBinding, 0)
+	var nextCursorID int64
+	for _, b := range visible {
+		if cursorID > 0 && b.ID <= cursorID {
+			continue
+		}
+		if int64(len(items)) == limit {
+			nextCursorID = items[len(items)-1].ID
+			break
+		}
+		items = append(items, b)
 	}
-	end := min(offset+limit, total)
-	return visible[offset:end], total, nil
+	return items, nextCursorID, total, nil
 }
 
 // CreateBinding adds one non-owner binding after checking server rank against

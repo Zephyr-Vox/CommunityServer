@@ -3,10 +3,13 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"zephyr.vox/server/ce/internal/auth"
+	"zephyr.vox/server/ce/internal/snowflake"
 	"zephyr.vox/server/ce/internal/store"
 )
 
@@ -22,13 +25,22 @@ func TestLoginSuccess(t *testing.T) {
 	if result.AccessToken == "" || result.RefreshToken == "" {
 		t.Fatal("tokens must not be empty")
 	}
+	if result.AccessExpiresInMS != (15 * time.Minute).Milliseconds() {
+		t.Fatalf("access_expires_in_ms = %d, want %d", result.AccessExpiresInMS, (15 * time.Minute).Milliseconds())
+	}
+	if result.AccessExpiresAt != result.ServerTime+result.AccessExpiresInMS {
+		t.Fatalf("access_expires_at = %d, want %d", result.AccessExpiresAt, result.ServerTime+result.AccessExpiresInMS)
+	}
 
-	claims, err := auth.ParseAccess(e.secret, result.AccessToken)
+	claims, err := auth.ParseAccess(e.secret, e.serverID, result.AccessToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims.UserID != u.ID {
-		t.Fatalf("access token user_id = %d, want %d", claims.UserID, u.ID)
+	if claims.Issuer != e.serverID {
+		t.Fatalf("access token iss = %q, want %q", claims.Issuer, e.serverID)
+	}
+	if claims.UserID != u.ID || claims.Subject != strconv.FormatInt(u.ID, 10) {
+		t.Fatalf("access token sub=%q user_id=%d, want %d", claims.Subject, claims.UserID, u.ID)
 	}
 
 	sess, err := e.stores.Sessions.GetByTokenHash(ctx, sha256Hex(result.RefreshToken))
@@ -38,8 +50,8 @@ func TestLoginSuccess(t *testing.T) {
 	if sess.DeviceID != "dev-1" {
 		t.Fatalf("session device = %q, want dev-1", sess.DeviceID)
 	}
-	if claims.LoginSessionID != sess.ID {
-		t.Fatalf("access token sid = %d, want %d", claims.LoginSessionID, sess.ID)
+	if claims.LoginSessionID != sess.ID || claims.SID != strconv.FormatInt(sess.ID, 10) {
+		t.Fatalf("access token sid=%q (%d), want %d", claims.SID, claims.LoginSessionID, sess.ID)
 	}
 }
 
@@ -83,7 +95,7 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstRefresh := login.RefreshToken
-	initialClaims, err := auth.ParseAccess(e.secret, login.AccessToken)
+	initialClaims, err := auth.ParseAccess(e.secret, e.serverID, login.AccessToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +107,10 @@ func TestRefreshRotates(t *testing.T) {
 	if pair.RefreshToken == firstRefresh {
 		t.Fatal("refresh token must rotate")
 	}
-	refreshedClaims, err := auth.ParseAccess(e.secret, pair.AccessToken)
+	if pair.AccessExpiresInMS != (15*time.Minute).Milliseconds() || pair.AccessExpiresAt != pair.ServerTime+pair.AccessExpiresInMS {
+		t.Fatalf("invalid refresh timing fields: %+v", pair)
+	}
+	refreshedClaims, err := auth.ParseAccess(e.secret, e.serverID, pair.AccessToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,26 +118,234 @@ func TestRefreshRotates(t *testing.T) {
 		t.Fatalf("refresh access sid = %d, want %d", refreshedClaims.LoginSessionID, initialClaims.LoginSessionID)
 	}
 
-	// Same token + same Idempotency-Key within 30s grace replays the exact pair.
+	// Protocol v2 crash-safe grace: retrying firstRefresh with the exact same
+	// Idempotency-Key within 30s mints a fresh token pair for the same session.
 	replayed, err := e.svc.Refresh(ctx, firstRefresh, "refresh-rotate-key-01")
 	if err != nil {
 		t.Fatalf("grace replay failed: %v", err)
 	}
-	if replayed.RefreshToken != pair.RefreshToken || replayed.AccessToken != pair.AccessToken {
-		t.Fatalf("grace replay did not return identical token pair")
+	if replayed.RefreshToken == firstRefresh || replayed.RefreshToken == pair.RefreshToken {
+		t.Fatalf("grace replay must mint a fresh refresh token")
+	}
+	replayedClaims, err := auth.ParseAccess(e.secret, e.serverID, replayed.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayedClaims.LoginSessionID != initialClaims.LoginSessionID {
+		t.Fatalf("grace replay access sid = %d, want %d", replayedClaims.LoginSessionID, initialClaims.LoginSessionID)
 	}
 
-	// Before any reuse, the new token rotates again normally.
-	if _, err := e.svc.Refresh(ctx, pair.RefreshToken, "refresh-rotate-key-02"); err != nil {
-		t.Fatalf("new refresh token must work: %v", err)
+	// The freshly minted token rotates again normally.
+	nextPair, err := e.svc.Refresh(ctx, replayed.RefreshToken, "refresh-rotate-key-02")
+	if err != nil {
+		t.Fatalf("newest refresh token must work: %v", err)
 	}
 
-	// Presenting a pre-rotation token with a different key is reuse: the session is revoked.
-	if _, err := e.svc.Refresh(ctx, firstRefresh, "refresh-rotate-key-03"); !errors.Is(err, auth.ErrInvalidRefresh) && !errors.Is(err, auth.ErrRefreshReused) {
-		t.Fatalf("old refresh must be rejected, got %v", err)
+	// Presenting the previous rotated token with a different key is reuse: revokes session.
+	if _, err := e.svc.Refresh(ctx, replayed.RefreshToken, "refresh-rotate-key-03"); !errors.Is(err, auth.ErrRefreshReused) {
+		t.Fatalf("replayed previous token err = %v, want ErrRefreshReused", err)
 	}
-	if _, err := e.svc.Refresh(ctx, pair.RefreshToken, "refresh-rotate-key-04"); !errors.Is(err, auth.ErrRefreshReused) && !errors.Is(err, auth.ErrInvalidRefresh) {
-		t.Fatalf("newest refresh must also be rejected after reuse, got %v", err)
+	if _, err := e.svc.Refresh(ctx, nextPair.RefreshToken, "refresh-rotate-key-04"); !errors.Is(err, auth.ErrInvalidRefresh) {
+		t.Fatalf("active token after reuse revocation err = %v, want ErrInvalidRefresh", err)
+	}
+}
+
+func TestCrashSafeSQLiteRefreshGraceSurvivesFreshAuthService(t *testing.T) {
+	newRestartedService := func(t *testing.T, dbPath string, secret []byte, clock *fakeClock) (*store.Stores, *auth.AuthService) {
+		t.Helper()
+		conn, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		idGen, err := snowflake.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores := store.New(conn, idGen, clock.get)
+		principals := auth.NewPrincipalCache(stores, time.Minute)
+		svc := auth.NewAuthService(stores, principals, secret, 15*time.Minute, 30*24*time.Hour, clock.get)
+		return stores, svc
+	}
+
+	t.Run("same key within grace succeeds across restart", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		u := e.createUser(t, "alice", "secret123", "member")
+
+		login, err := e.svc.Login(ctx, "alice", "secret123", "dev-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origClaims, err := auth.ParseAccess(e.secret, e.serverID, login.AccessToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		const idemKey = "grace-restart-key-0001"
+		rotatedAt := e.clock.get()
+		pair1, err := e.svc.Refresh(ctx, login.RefreshToken, idemKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify SQLite persisted prev_token_hash and grace window metadata.
+		sess, err := e.stores.Sessions.GetByTokenHash(ctx, sha256Hex(pair1.RefreshToken))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sess.PrevTokenHash.Valid || sess.PrevTokenHash.String != sha256Hex(login.RefreshToken) {
+			t.Fatalf("prev_token_hash = %+v, want hash of original refresh token", sess.PrevTokenHash)
+		}
+		if !sess.GraceIdempotencyKey.Valid || sess.GraceIdempotencyKey.String != idemKey {
+			t.Fatalf("grace_idempotency_key = %+v, want %q", sess.GraceIdempotencyKey, idemKey)
+		}
+		if !sess.GraceExpiresAt.Valid || sess.GraceExpiresAt.Int64 != rotatedAt+(30*time.Second).Milliseconds() {
+			t.Fatalf("grace_expires_at = %+v, want %d", sess.GraceExpiresAt, rotatedAt+(30*time.Second).Milliseconds())
+		}
+
+		// Simulate server restart: fresh SQLite handle, fresh PrincipalCache, fresh AuthService.
+		restartedStores, restartedSvc := newRestartedService(t, e.dbPath, e.secret, e.clock)
+		e.clock.set(rotatedAt + (10 * time.Second).Milliseconds())
+
+		pair2, err := restartedSvc.Refresh(ctx, login.RefreshToken, idemKey)
+		if err != nil {
+			t.Fatalf("grace replay on fresh AuthService failed: %v", err)
+		}
+		if pair2.RefreshToken == login.RefreshToken || pair2.RefreshToken == pair1.RefreshToken {
+			t.Fatal("grace replay must mint a fresh refresh token")
+		}
+		claims2, err := auth.ParseAccess(e.secret, e.serverID, pair2.AccessToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claims2.LoginSessionID != origClaims.LoginSessionID || claims2.UserID != u.ID {
+			t.Fatalf("grace replay claims = %+v, want uid=%d sid=%d", claims2, u.ID, origClaims.LoginSessionID)
+		}
+
+		// A second retry within the 30s grace window still works because prev_token_hash and grace fields remain intact.
+		e.clock.set(rotatedAt + (20 * time.Second).Milliseconds())
+		pair3, err := restartedSvc.Refresh(ctx, login.RefreshToken, idemKey)
+		if err != nil {
+			t.Fatalf("second grace replay failed: %v", err)
+		}
+		if pair3.RefreshToken == pair2.RefreshToken {
+			t.Fatal("second grace replay must mint a fresh refresh token")
+		}
+
+		// Continuing forward with the latest minted refresh token succeeds.
+		if _, err := restartedSvc.Refresh(ctx, pair3.RefreshToken, "grace-restart-key-0002"); err != nil {
+			t.Fatalf("forward rotation after grace replay failed: %v", err)
+		}
+		sessions, err := restartedStores.Sessions.ListByUser(ctx, u.ID)
+		if err != nil || len(sessions) != 1 {
+			t.Fatalf("sessions = %d err=%v, want 1", len(sessions), err)
+		}
+	})
+
+	t.Run("different idempotency key triggers ErrRefreshReused and revokes session", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		u := e.createUser(t, "alice", "secret123", "member")
+
+		login, err := e.svc.Login(ctx, "alice", "secret123", "dev-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pair1, err := e.svc.Refresh(ctx, login.RefreshToken, "grace-mismatch-key-001")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restartedStores, restartedSvc := newRestartedService(t, e.dbPath, e.secret, e.clock)
+		var disconnects atomic.Int32
+		restartedSvc.SetConnectionRevoker(&loginDisconnectSpy{count: &disconnects})
+
+		if _, err := restartedSvc.Refresh(ctx, login.RefreshToken, "grace-mismatch-key-002"); !errors.Is(err, auth.ErrRefreshReused) {
+			t.Fatalf("replay with different key = %v, want ErrRefreshReused", err)
+		}
+		if disconnects.Load() != 1 {
+			t.Fatalf("disconnect count = %d, want 1", disconnects.Load())
+		}
+		sessions, err := restartedStores.Sessions.ListByUser(ctx, u.ID)
+		if err != nil || len(sessions) != 0 {
+			t.Fatalf("sessions after reuse = %d err=%v, want 0", len(sessions), err)
+		}
+		if _, err := restartedSvc.Refresh(ctx, pair1.RefreshToken, "grace-mismatch-key-003"); !errors.Is(err, auth.ErrInvalidRefresh) {
+			t.Fatalf("revoked rotated token = %v, want ErrInvalidRefresh", err)
+		}
+	})
+
+	t.Run("same idempotency key after grace expiry triggers ErrRefreshReused and revokes session", func(t *testing.T) {
+		e := newEnv(t)
+		ctx := context.Background()
+		u := e.createUser(t, "alice", "secret123", "member")
+
+		login, err := e.svc.Login(ctx, "alice", "secret123", "dev-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		const idemKey = "grace-expired-key-0001"
+		rotatedAt := e.clock.get()
+		pair1, err := e.svc.Refresh(ctx, login.RefreshToken, idemKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		restartedStores, restartedSvc := newRestartedService(t, e.dbPath, e.secret, e.clock)
+		var disconnects atomic.Int32
+		restartedSvc.SetConnectionRevoker(&loginDisconnectSpy{count: &disconnects})
+
+		// Advance clock to the exact grace expiry boundary (grace_expires_at <= now).
+		e.clock.set(rotatedAt + (30 * time.Second).Milliseconds())
+
+		if _, err := restartedSvc.Refresh(ctx, login.RefreshToken, idemKey); !errors.Is(err, auth.ErrRefreshReused) {
+			t.Fatalf("replay after grace expiry = %v, want ErrRefreshReused", err)
+		}
+		if disconnects.Load() != 1 {
+			t.Fatalf("disconnect count = %d, want 1", disconnects.Load())
+		}
+		sessions, err := restartedStores.Sessions.ListByUser(ctx, u.ID)
+		if err != nil || len(sessions) != 0 {
+			t.Fatalf("sessions after expired grace reuse = %d err=%v, want 0", len(sessions), err)
+		}
+		if _, err := restartedSvc.Refresh(ctx, pair1.RefreshToken, "grace-expired-key-0002"); !errors.Is(err, auth.ErrInvalidRefresh) {
+			t.Fatalf("revoked rotated token = %v, want ErrInvalidRefresh", err)
+		}
+	})
+}
+
+func TestSessionStoreRotateGraceContract(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.createUser(t, "alice", "secret123", "member")
+	now := e.clock.get()
+	sess, err := e.stores.Sessions.Upsert(ctx, u.ID, "dev-1", sha256Hex("tok-0"), now+time.Hour.Milliseconds())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	graceExp := now + (30 * time.Second).Milliseconds()
+	rot1, err := e.stores.Sessions.Rotate(ctx, sha256Hex("tok-0"), sha256Hex("tok-1"), "store-grace-key-0001", graceExp, now+time.Hour.Milliseconds(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rot1.ID != sess.ID || rot1.TokenHash != sha256Hex("tok-1") {
+		t.Fatalf("rot1 = %+v", rot1)
+	}
+
+	// Matching grace key before graceExp updates token_hash while keeping prev_token_hash.
+	rot2, err := e.stores.Sessions.Rotate(ctx, sha256Hex("tok-0"), sha256Hex("tok-2"), "store-grace-key-0001", graceExp, now+time.Hour.Milliseconds(), now+(15*time.Second).Milliseconds())
+	if err != nil {
+		t.Fatalf("grace rotate = %v", err)
+	}
+	if rot2.ID != sess.ID || rot2.TokenHash != sha256Hex("tok-2") || rot2.PrevTokenHash.String != sha256Hex("tok-0") {
+		t.Fatalf("rot2 = %+v", rot2)
+	}
+
+	// Past graceExp with same key deletes session and returns ErrSessionReused.
+	if _, err := e.stores.Sessions.Rotate(ctx, sha256Hex("tok-0"), sha256Hex("tok-3"), "store-grace-key-0001", graceExp, now+time.Hour.Milliseconds(), graceExp); !errors.Is(err, store.ErrSessionReused) {
+		t.Fatalf("post-grace rotate = %v, want store.ErrSessionReused", err)
 	}
 }
 
@@ -253,7 +476,7 @@ func TestRefreshRejectsExpiredSession(t *testing.T) {
 	}
 
 	// Advance past the 30-day refresh lifetime.
-	e.clock.set(e.clock.get() + int64((30*24*time.Hour+time.Minute)/time.Millisecond))
+	e.clock.set(e.clock.get() + (30*24*time.Hour + time.Minute).Milliseconds())
 	if _, err := e.svc.Refresh(ctx, login.RefreshToken, "refresh-expired-00001"); !errors.Is(err, auth.ErrInvalidRefresh) {
 		t.Fatalf("expired refresh must be rejected, got %v", err)
 	}

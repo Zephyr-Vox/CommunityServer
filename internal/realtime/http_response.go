@@ -22,14 +22,13 @@ func NewHTTPCommandIdentity(principalID int64, method, route string, pathIDs, pr
 	}, nil
 }
 
-// CanonicalSuccessBody encodes the server's standard successful JSON envelope
-// in canonical key order before a durable command commits it with its domain mutation.
+// CanonicalSuccessBody encodes the Protocol v2 disjoint success JSON envelope
+// in canonical key order before a durable command commits it with its mutation.
 func CanonicalSuccessBody(data any) (json.RawMessage, error) {
 	body, err := json.Marshal(struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-		Data    any    `json:"data"`
-	}{Code: "ok", Message: "", Data: data})
+		Code string `json:"code"`
+		Data any    `json:"data"`
+	}{Code: "ok", Data: data})
 	if err != nil {
 		return nil, err
 	}

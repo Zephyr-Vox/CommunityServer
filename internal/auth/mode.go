@@ -45,9 +45,11 @@ var (
 	ErrMethodDisabled = errors.New("auth: authentication method disabled")
 	// ErrManagedExternally is returned when a local-only profile or password mutation targets a ZephyrPass user.
 	ErrManagedExternally = errors.New("auth: account managed by zephyrpass")
+	// ErrManagedLocally is returned when a ZephyrPass-only profile sync targets a local account.
+	ErrManagedLocally = errors.New("auth: account managed locally")
 	// ErrRemoteAccountUnavailable is returned when ZephyrPass reports the account banned or deleted.
 	ErrRemoteAccountUnavailable = errors.New("auth: remote account unavailable")
-	// ErrInviteRequired is returned when a new ZephyrPass user signs in on an invite-only server without an invite code.
+	// ErrInviteRequired is returned when a new account signs up on an invite_only server without an invite code.
 	ErrInviteRequired = errors.New("auth: invite code required")
 	// ErrTicketInvalid is returned when a ZephyrPass ticket fails verification or replay checks.
 	ErrTicketInvalid = errors.New("auth: invalid zephyrpass ticket")

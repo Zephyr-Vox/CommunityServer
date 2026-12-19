@@ -45,6 +45,7 @@ func (s *UserStore) CreateUser(ctx context.Context, username, passwordHash, nick
 			Username:   username,
 			Nickname:   nickname,
 			Avatar:     nullString(avatar),
+			AvatarHash: nullString(nil),
 			CreatedAt:  now,
 			UpdatedAt:  now,
 		})
@@ -156,6 +157,7 @@ func (s *UserStore) GetLocalUserByUsername(ctx context.Context, username string)
 			Username:    row.Username,
 			Nickname:    row.Nickname,
 			Avatar:      row.Avatar,
+			AvatarHash:  row.AvatarHash,
 			AuthVersion: row.AuthVersion,
 			BannedAt:    row.BannedAt,
 			LastLoginAt: row.LastLoginAt,
@@ -205,13 +207,17 @@ func (s *UserStore) UpdateIdentity(ctx context.Context, id int64, username, nick
 	return &user, nil
 }
 
-// SetAvatar sets the user's avatar to the given object name, or clears it
-// when avatar is nil. It returns the updated user.
-func (s *UserStore) SetAvatar(ctx context.Context, id int64, avatar *string) (*db.User, error) {
+// SetAvatar sets the user's avatar object name and SHA-256 hex digest, or
+// clears both when avatar is nil. It returns the updated user.
+func (s *UserStore) SetAvatar(ctx context.Context, id int64, avatar, avatarHash *string) (*db.User, error) {
+	if avatar == nil {
+		avatarHash = nil
+	}
 	user, err := s.q.SetUserAvatar(ctx, db.SetUserAvatarParams{
-		Avatar:    nullString(avatar),
-		UpdatedAt: s.now(),
-		ID:        id,
+		Avatar:     nullString(avatar),
+		AvatarHash: nullString(avatarHash),
+		UpdatedAt:  s.now(),
+		ID:         id,
 	})
 	if err != nil {
 		return nil, mapError(err)
@@ -292,10 +298,10 @@ func (s *UserStore) BumpAuthVersion(ctx context.Context, id int64) error {
 	}))
 }
 
-// ListUsers returns users ordered by creation time descending, with
-// limit/offset pagination.
-func (s *UserStore) ListUsers(ctx context.Context, limit, offset int64) ([]db.User, error) {
-	users, err := s.q.ListUsers(ctx, db.ListUsersParams{Limit: limit, Offset: offset})
+// ListUsers returns users ordered by ID descending using keyset pagination. A
+// cursorID of 0 starts from the newest user.
+func (s *UserStore) ListUsers(ctx context.Context, cursorID, limit int64) ([]db.User, error) {
+	users, err := s.q.ListUsers(ctx, db.ListUsersParams{CursorID: cursorID, Limit: limit})
 	if err != nil {
 		return nil, mapError(err)
 	}

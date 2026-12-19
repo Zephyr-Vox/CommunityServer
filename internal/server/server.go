@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"zephyr.vox/server/ce/internal/cert"
 	"zephyr.vox/server/ce/internal/config"
 	"zephyr.vox/server/ce/internal/servercard"
@@ -131,14 +133,14 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 		}
 		ln = tls.NewListener(ln, tlsCfg)
 		a.serverFP.Store(bundle.Fingerprint)
-		joinHosts := serverCardHosts(a.cfg.Server.Host)
+		joinHosts := serverCardHosts(a.cfg.Server.AdvertisedHost, a.cfg.Server.Host)
 		joinURLs := make([]string, 0, len(joinHosts))
 		for _, host := range joinHosts {
 			if bundle.Leaf.VerifyHostname(host) != nil {
 				// Do not advertise a host that clients will reject during TLS.
 				continue
 			}
-			card, err := servercard.New(host, a.cfg.Server.HTTPPort, bundle.Fingerprint, "", true)
+			card, err := servercard.New(host, a.cfg.Server.HTTPPort, bundle.Fingerprint, "", "", true)
 			if err != nil {
 				ln.Close()
 				return fmt.Errorf("server: build join url: %w", err)
@@ -219,10 +221,13 @@ func isWildcardHost(host string) bool {
 	return host == "0.0.0.0" || host == "::" || host == "[::]"
 }
 
-// serverCardHosts returns simple local aliases for wildcard binds and the
-// configured host for a specific bind address. Wildcard addresses themselves
-// are listen targets and must not be advertised to clients.
-func serverCardHosts(listenHost string) []string {
+// serverCardHosts returns the configured advertised host when set, or simple
+// local aliases for wildcard binds and the configured listen host otherwise.
+// Wildcard addresses themselves are listen targets and must not be advertised.
+func serverCardHosts(advertisedHost, listenHost string) []string {
+	if advertisedHost != "" {
+		return []string{advertisedHost}
+	}
 	if !isWildcardHost(listenHost) {
 		return []string{listenHost}
 	}
@@ -314,7 +319,7 @@ func (a *App) fatalShutdown(srv *http.Server, supervisor *ProcessSupervisor, cau
 	}
 	a.connections.SetCloseObserver(nil)
 	a.connections.SetVoiceAuthorityObserver(nil)
-	a.connections.DisconnectAll(4005, "server failure")
+	a.connections.DisconnectAll(websocket.CloseGoingAway, "server failure")
 	a.connections.ForceCloseAll()
 	httpErr := srv.Close()
 	supervisor.BeginShutdown()

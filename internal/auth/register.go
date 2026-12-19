@@ -11,8 +11,8 @@ import (
 )
 
 var (
-	// ErrInvalidInvite is returned when an invite code is missing, unknown,
-	// expired, exhausted, or loses the concurrent redemption race.
+	// ErrInvalidInvite is returned when an invite code is unknown, expired,
+	// exhausted, or loses the concurrent redemption race.
 	ErrInvalidInvite = errors.New("auth: invalid invite code")
 	// ErrUsernameTaken is returned when the username already exists.
 	ErrUsernameTaken = errors.New("auth: username already taken")
@@ -24,21 +24,9 @@ type RegistrationMode string
 const (
 	// RegistrationOpen lets anyone register without an invite.
 	RegistrationOpen RegistrationMode = "open"
-	// RegistrationInvite requires a valid invite code to register (config alias).
-	RegistrationInvite RegistrationMode = "invite"
-	// RegistrationInviteOnly is the canonical Protocol v1 wire name for invite-only registration.
+	// RegistrationInviteOnly requires a valid invite code to register.
 	RegistrationInviteOnly RegistrationMode = "invite_only"
 )
-
-// WireRegistrationMode returns the canonical Protocol v1 string for mode.
-func WireRegistrationMode(mode string) string {
-	switch mode {
-	case string(RegistrationOpen):
-		return string(RegistrationOpen)
-	default:
-		return string(RegistrationInviteOnly)
-	}
-}
 
 // RegisterService creates accounts and redeems invites atomically: user,
 // role binding and invite consumption either all commit or all roll back.
@@ -72,37 +60,38 @@ func NewRegisterService(stores *store.Stores, mode RegistrationMode) *RegisterSe
 	return &RegisterService{stores: stores, mode: mode, authMode: AuthModeHybrid}
 }
 
-// Register validates the invite (invite mode), creates the user with the
+// Register validates the invite (invite_only mode), creates the user with the
 // granted role, and consumes the invite in a single transaction.
 func (s *RegisterService) Register(ctx context.Context, username, password, nickname, inviteCode string) (*db.User, error) {
 	if !s.authMode.AllowsLocal() {
 		return nil, ErrMethodDisabled
 	}
 	// 1) Resolve the granted role before touching the database. Open
-	//    registration always grants member; invite registration adopts a live,
-	//    non-owner role that still exists in the database.
+	//    registration always grants member; invite_only registration adopts a
+	//    live, non-owner role that still exists in the database.
 	var invite *db.Invite
 	var inviteErr error
 	roleKey := memberRole
-	if s.mode == RegistrationInvite || s.mode == RegistrationInviteOnly {
+	if s.mode == RegistrationInviteOnly {
 		code := normalizeCode(inviteCode)
 		if code == "" {
-			return nil, ErrInvalidInvite
-		}
-		got, err := s.stores.Invites.GetByCodeHash(ctx, sha256Hex(code))
-		if errors.Is(err, store.ErrNotFound) {
-			inviteErr = ErrInvalidInvite
-		} else if err != nil {
-			return nil, err
-		} else if got.UsesLeft <= 0 || got.RoleKey == ownerRole {
-			inviteErr = ErrInvalidInvite
-		} else if _, err := s.stores.Roles.Get(ctx, got.RoleKey); errors.Is(err, store.ErrNotFound) {
-			inviteErr = ErrInvalidInvite
-		} else if err != nil {
-			return nil, err
+			inviteErr = ErrInviteRequired
 		} else {
-			invite = got
-			roleKey = got.RoleKey
+			got, err := s.stores.Invites.GetByCodeHash(ctx, sha256Hex(code))
+			if errors.Is(err, store.ErrNotFound) {
+				inviteErr = ErrInvalidInvite
+			} else if err != nil {
+				return nil, err
+			} else if got.UsesLeft <= 0 || got.RoleKey == ownerRole {
+				inviteErr = ErrInvalidInvite
+			} else if _, err := s.stores.Roles.Get(ctx, got.RoleKey); errors.Is(err, store.ErrNotFound) {
+				inviteErr = ErrInvalidInvite
+			} else if err != nil {
+				return nil, err
+			} else {
+				invite = got
+				roleKey = got.RoleKey
+			}
 		}
 	}
 	if inviteErr != nil {
@@ -185,10 +174,7 @@ func (s *RegisterService) Register(ctx context.Context, username, password, nick
 	defer release()
 
 	// 3) Create the user, assign the server binding and consume the invite in one
-	//    transaction: either all three persist or none do. The invite is
-	//    consumed last so a failed user or role write never eats a code, and
-	//    Consume's atomic "uses_left > 0" update makes the last-code race
-	//    exactly one winner.
+	//    transaction: either all three persist or none do.
 	tx, err := s.stores.BeginTx(ctx)
 	if err != nil {
 		return nil, err

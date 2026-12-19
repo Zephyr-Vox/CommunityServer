@@ -11,15 +11,16 @@ import (
 	"time"
 )
 
-// InboundFrame is one validated c2s media frame handed to the relay callback.
-// Payload aliases the read-loop buffer (or the decrypted buffer): it is only
-// valid for the duration of the callback, and an asynchronous consumer must
-// copy it first.
+const controlReplyQueueSize = 1024
+
+// InboundFrame is one validated c2s ZVX2 media frame handed to the relay
+// callback. Payload aliases the read-loop buffer (or the decrypted buffer): it
+// is only valid for the duration of the callback, and an asynchronous consumer
+// must copy it first.
 type InboundFrame struct {
 	UserID       int64
 	SessionID    [16]byte
-	ChannelType  uint8
-	ChannelSeq   uint16
+	Media        MediaHeader
 	TransportSeq uint64
 	Payload      []byte
 }
@@ -80,7 +81,17 @@ var (
 	ErrEmptyPayload = errors.New("protocol: media payload must not be empty")
 )
 
-// UDPServer owns the datagram read loop, s2c Send path and control responses.
+type controlReplyTask struct {
+	sess        *Session
+	remote      *net.UDPAddr
+	op          ControlOp
+	payload     []byte
+	successKind StatsKind
+}
+
+// UDPServer owns the datagram read loop, s2c Send path, and an asynchronous
+// bounded control-reply worker so the UDP ingress loop never blocks on
+// Session.sendMu while answering PING or PATH_CHALLENGE/PATH_CONFIRMED frames.
 type UDPServer struct {
 	manager      *Manager
 	registry     *ChannelTypeRegistry
@@ -89,6 +100,10 @@ type UDPServer struct {
 	ingress      *IngressLimiter
 	receiveGate  func()
 	handlerMu    sync.RWMutex
+
+	controlCh   chan controlReplyTask
+	controlStop chan struct{}
+	stopOnce    sync.Once
 
 	connMu  sync.Mutex
 	conn    net.PacketConn
@@ -164,10 +179,12 @@ func NewUDPServer(manager *Manager, registry *ChannelTypeRegistry, onFrame Frame
 		return nil, err
 	}
 	s := &UDPServer{
-		manager:  manager,
-		registry: registry,
-		onFrame:  onFrame,
-		ingress:  ingress,
+		manager:     manager,
+		registry:    registry,
+		onFrame:     onFrame,
+		ingress:     ingress,
+		controlCh:   make(chan controlReplyTask, controlReplyQueueSize),
+		controlStop: make(chan struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -175,7 +192,8 @@ func NewUDPServer(manager *Manager, registry *ChannelTypeRegistry, onFrame Frame
 	return s, nil
 }
 
-// Start registers pc synchronously and starts the datagram read loop.
+// Start registers pc synchronously and starts the datagram read loop and its
+// bounded asynchronous control-reply worker.
 func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 	if pc == nil {
 		return nil, errors.New("protocol: nil packet conn")
@@ -199,9 +217,10 @@ func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 	s.registry.Seal()
 	s.started = true
 	s.conn = pc
-	s.wg.Add(1)
+	s.wg.Add(2)
 	s.connMu.Unlock()
 
+	go s.runControlWorker()
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- s.serve(pc)
@@ -209,9 +228,35 @@ func (s *UDPServer) Start(pc net.PacketConn) (<-chan error, error) {
 	return errCh, nil
 }
 
+// runControlWorker drains bounded s2c control replies off the UDP ingress loop
+// so a slow relay WriteTo holding Session.sendMu can never stall datagram reads.
+func (s *UDPServer) runControlWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case task := <-s.controlCh:
+			s.sendControlFrame(task.sess, task.remote, task.op, task.payload, task.successKind)
+		case <-s.controlStop:
+			return
+		}
+	}
+}
+
+// enqueueControlReply submits one s2c control reply without blocking the UDP
+// ingress loop. Payloads must already be owned copies.
+func (s *UDPServer) enqueueControlReply(task controlReplyTask) {
+	select {
+	case s.controlCh <- task:
+	default:
+		// Bounded queue saturated under extreme control flood: drop control
+		// reply rather than stalling media ingress.
+	}
+}
+
 // serve owns the registered read loop and its defer cleanup.
 func (s *UDPServer) serve(pc net.PacketConn) error {
 	defer func() {
+		s.stopOnce.Do(func() { close(s.controlStop) })
 		_ = pc.Close()
 		s.connMu.Lock()
 		if s.conn == pc {
@@ -234,13 +279,15 @@ func (s *UDPServer) serve(pc net.PacketConn) error {
 	}
 }
 
-// Close idempotently closes the served PacketConn and waits for the read loop.
+// Close idempotently closes the served PacketConn and waits for both the read
+// loop and the control-reply worker to exit.
 func (s *UDPServer) Close() error {
 	s.connMu.Lock()
 	s.closed = true
 	pc := s.conn
 	s.connMu.Unlock()
 
+	s.stopOnce.Do(func() { close(s.controlStop) })
 	if pc != nil {
 		_ = pc.Close()
 	}
@@ -270,27 +317,31 @@ func (s *UDPServer) HandleRevocation(reason RevocationReason, snap RevokedSessio
 	_ = s.sendRevoked(reason, snap)
 }
 
-// Send encrypts and writes one s2c media frame (12B inner media header) for the
-// target session. Empty payloads and control channel_type 0 are refused.
-func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channelSeq uint16, payload []byte) error {
+// Send encrypts and writes one s2c ZVX2 media frame (16B inner media header)
+// for the target session. Empty payloads, invalid headers, and control
+// stream_type 0 are refused.
+func (s *UDPServer) Send(id [16]byte, header MediaHeader, speakerID int64, payload []byte) error {
 	fail := func(err error) error {
 		s.reportStats(StatsSample{
 			Kind:        StatsSendError,
 			SessionID:   id,
-			ChannelType: channelType,
+			ChannelType: header.StreamType,
 			Bytes:       len(payload),
 		})
 		return err
 	}
 
-	if channelType == ControlChannelType {
+	if header.StreamType == ControlChannelType {
 		return fail(ErrChannelTypeReserved)
 	}
 	if speakerID <= 0 {
 		return fail(ErrInvalidSpeakerID)
 	}
-	if !s.registry.Registered(channelType) {
+	if !s.registry.Registered(header.StreamType) {
 		return fail(ErrChannelNotRegistered)
+	}
+	if header.MediaFlags != 0 || !ValidCodecID(header.CodecID) || !ValidPtimeMS(header.PtimeMS) {
+		return fail(ErrInvalidMediaHeader)
 	}
 	if len(payload) == 0 {
 		return fail(ErrEmptyPayload)
@@ -305,7 +356,7 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 			Kind:        StatsSendError,
 			SessionID:   id,
 			UserID:      sess.UserID,
-			ChannelType: channelType,
+			ChannelType: header.StreamType,
 			Bytes:       len(payload),
 		})
 		return err
@@ -326,10 +377,8 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 	}
 
 	body := make([]byte, S2CMediaHeaderSize+len(payload))
-	body[0] = channelType
-	binary.BigEndian.PutUint16(body[1:3], channelSeq)
-	body[3] = 0
-	binary.BigEndian.PutUint64(body[4:12], uint64(speakerID))
+	putMediaHeader(body[:C2SMediaHeaderSize], header)
+	binary.BigEndian.PutUint64(body[8:16], uint64(speakerID))
 	copy(body[S2CMediaHeaderSize:], payload)
 
 	packet, err := buildBodyPacket(id, seq, encrypted, aead, body)
@@ -351,7 +400,7 @@ func (s *UDPServer) Send(id [16]byte, channelType uint8, speakerID int64, channe
 		Kind:        StatsSendSuccess,
 		SessionID:   id,
 		UserID:      sess.UserID,
-		ChannelType: channelType,
+		ChannelType: header.StreamType,
 		Bytes:       len(packet),
 	})
 	return nil
@@ -396,12 +445,22 @@ func (s *UDPServer) sendControlFrame(sess *Session, remote *net.UDPAddr, op Cont
 	}
 }
 
-// sendPathChallenge transmits one s2c 0x03 PATH_CHALLENGE control datagram.
-func (s *UDPServer) sendPathChallenge(sess *Session, plan *pathChallengePlan) {
+// enqueuePathChallenge queues one 17-byte s2c 0x03 PATH_CHALLENGE control
+// datagram (16-byte token + 1-byte purpose).
+func (s *UDPServer) enqueuePathChallenge(sess *Session, plan *pathChallengePlan) {
 	if plan == nil {
 		return
 	}
-	s.sendControlFrame(sess, plan.remote, ControlOpPathChallenge, plan.token[:], StatsPathChallengeSent)
+	payload := make([]byte, PathChallengePayloadSize)
+	copy(payload[:PathTokenSize], plan.token[:])
+	payload[PathTokenSize] = byte(plan.purpose)
+	s.enqueueControlReply(controlReplyTask{
+		sess:        sess,
+		remote:      plan.remote,
+		op:          ControlOpPathChallenge,
+		payload:     payload,
+		successKind: StatsPathChallengeSent,
+	})
 }
 
 // sendRevoked sends one best-effort 0x05 REVOCATION control datagram using the
@@ -421,7 +480,7 @@ func (s *UDPServer) sendRevoked(reason RevocationReason, snap RevokedSessionSnap
 	if snap.SendSeq == 0 {
 		return fail(ErrSequenceExhausted)
 	}
-	body := []byte{ControlChannelType, byte(ControlOpRevocation), byte(reason)}
+	body := []byte{ControlChannelType, byte(ControlOpRevocation), byte(normalizeRevocationReason(reason))}
 	packet, err := buildBodyPacket(snap.ID, snap.SendSeq, snap.Encrypted, snap.S2CAEAD, body)
 	if err != nil {
 		return fail(err)
@@ -499,7 +558,7 @@ func (s *UDPServer) packetConn() net.PacketConn {
 	return s.conn
 }
 
-// handleDatagram implements the ordered ZVX1 v1 read pipeline.
+// handleDatagram implements the non-blocking ordered ZVX2 read pipeline.
 func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 	s.reportStats(StatsSample{Bytes: len(p), Kind: StatsPacketReceived})
 
@@ -585,7 +644,7 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 	if !ok || !s.validInboundFrame(frame, encrypted) {
 		chType := uint8(0)
 		if !frame.Control {
-			chType = frame.StreamType
+			chType = frame.Media.StreamType
 		}
 		s.reportStats(StatsSample{
 			Kind:        StatsDroppedChannel,
@@ -603,14 +662,14 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		controlOp = frame.ControlOp
 		controlPayload = frame.Payload
 	}
-	decision, challenge, pongRemote, confirmedRemote, rtt, validated := sess.acceptPacket(seq, now, udpAddr, len(p), controlOp, controlPayload)
-	switch decision {
+	outcome := sess.acceptPacket(seq, now, udpAddr, len(p), controlOp, controlPayload)
+	switch outcome.decision {
 	case receiveDroppedReplay:
 		s.reportStats(StatsSample{
 			Kind:        StatsDroppedReplay,
 			SessionID:   sessionID,
 			UserID:      sess.UserID,
-			ChannelType: frame.StreamType,
+			ChannelType: frame.Media.StreamType,
 			Bytes:       len(p),
 		})
 		return
@@ -619,7 +678,7 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 			Kind:        StatsDroppedSessionRateLimit,
 			SessionID:   sessionID,
 			UserID:      sess.UserID,
-			ChannelType: frame.StreamType,
+			ChannelType: frame.Media.StreamType,
 			Bytes:       len(p),
 		})
 		return
@@ -627,27 +686,54 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		return
 	}
 
-	if pongRemote != nil {
-		s.sendControlFrame(sess, pongRemote, ControlOpPong, frame.Payload, StatsPongSent)
+	if outcome.byeReceived {
+		// Remove session from Manager immediately and signal control-plane
+		// teardown outside Session.mu without touching TTL.
+		s.manager.HandleBye(sessionID, sess.UserID)
+		s.reportStats(StatsSample{
+			Kind:         StatsByeReceived,
+			SessionID:    sessionID,
+			UserID:       sess.UserID,
+			Bytes:        len(p),
+			TransportSeq: seq,
+		})
+		return
 	}
-	if confirmedRemote != nil {
-		s.sendControlFrame(sess, confirmedRemote, ControlOpPathConfirmed, nil, StatsPathConfirmedSent)
+
+	// Enqueue all control replies onto the bounded worker channel so this read
+	// loop never acquires Session.sendMu or blocks on WriteTo syscalls.
+	if outcome.pongRemote != nil {
+		s.enqueueControlReply(controlReplyTask{
+			sess:        sess,
+			remote:      outcome.pongRemote,
+			op:          ControlOpPong,
+			payload:     append([]byte(nil), frame.Payload...),
+			successKind: StatsPongSent,
+		})
 	}
-	if challenge != nil {
-		s.sendPathChallenge(sess, challenge)
+	if outcome.confirmedRemote != nil {
+		s.enqueueControlReply(controlReplyTask{
+			sess:        sess,
+			remote:      outcome.confirmedRemote,
+			op:          ControlOpPathConfirmed,
+			successKind: StatsPathConfirmedSent,
+		})
+	}
+	if outcome.challenge != nil {
+		s.enqueuePathChallenge(sess, outcome.challenge)
 	}
 
 	if frame.Control {
 		switch frame.ControlOp {
 		case ControlOpPathResponse:
-			if validated {
+			if outcome.pathValidated || outcome.rttMeasured {
 				s.reportStats(StatsSample{
 					Kind:         StatsPathValidated,
 					SessionID:    sessionID,
 					UserID:       sess.UserID,
 					Bytes:        len(p),
 					TransportSeq: seq,
-					RTT:          rtt,
+					RTT:          outcome.rtt,
 				})
 			} else {
 				s.reportStats(StatsSample{
@@ -658,14 +744,6 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 					TransportSeq: seq,
 				})
 			}
-		case ControlOpBye:
-			s.reportStats(StatsSample{
-				Kind:         StatsByeReceived,
-				SessionID:    sessionID,
-				UserID:       sess.UserID,
-				Bytes:        len(p),
-				TransportSeq: seq,
-			})
 		case ControlOpPing:
 			s.reportStats(StatsSample{
 				Kind:         StatsHeartbeatReceived,
@@ -685,8 +763,7 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		handler(InboundFrame{
 			UserID:       sess.UserID,
 			SessionID:    sessionID,
-			ChannelType:  frame.StreamType,
-			ChannelSeq:   frame.ChannelSeq,
+			Media:        frame.Media,
 			TransportSeq: seq,
 			Payload:      frame.Payload,
 		})
@@ -695,19 +772,20 @@ func (s *UDPServer) handleDatagram(p []byte, addr net.Addr) {
 		Kind:         StatsFrameDelivered,
 		SessionID:    sessionID,
 		UserID:       sess.UserID,
-		ChannelType:  frame.StreamType,
+		ChannelType:  frame.Media.StreamType,
 		Bytes:        len(p),
 		TransportSeq: seq,
 	})
 }
 
-// validInboundFrame enforces the c2s ZVX1 v1 legal-value table before replay,
+// validInboundFrame enforces the c2s ZVX2 legal-value table before replay,
 // TTL, or path-validation state updates:
 //
 //   - control 0x01 PING: 8B client_ts_ms payload
 //   - control 0x04 PATH_RESPONSE: 16B token payload
 //   - control 0x06 BYE: 0B payload
-//   - media stream_type 1..255: media_flags==0, registered stream, 1..=MaxPayload bytes
+//   - media stream_type 1..255: registered stream, valid codec_id, valid ptime_ms,
+//     media_flags==0, 1..=MaxPayload bytes
 func (s *UDPServer) validInboundFrame(frame C2SFrame, encrypted bool) bool {
 	if frame.Control {
 		switch frame.ControlOp {
@@ -721,10 +799,13 @@ func (s *UDPServer) validInboundFrame(frame C2SFrame, encrypted bool) bool {
 			return false
 		}
 	}
-	if frame.MediaFlags != 0 {
+	if frame.Media.MediaFlags != 0 {
 		return false
 	}
-	if !s.registry.Registered(frame.StreamType) {
+	if !s.registry.Registered(frame.Media.StreamType) {
+		return false
+	}
+	if !ValidCodecID(frame.Media.CodecID) || !ValidPtimeMS(frame.Media.PtimeMS) {
 		return false
 	}
 	return len(frame.Payload) > 0 && len(frame.Payload) <= MaxPayload(encrypted)

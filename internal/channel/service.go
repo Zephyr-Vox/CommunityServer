@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/protocol"
 	"zephyr.vox/server/ce/internal/rbac"
 	"zephyr.vox/server/ce/internal/rbac/scope"
@@ -88,11 +89,11 @@ type Service struct {
 	sequencer          *realtime.PostCommitSequencer
 	authorizer         *scope.Authorizer
 	visibility         *realtime.VisibilityResolver
-	cursors            realtime.StateCursorIssuer
 	scheduler          *realtime.DeadlineScheduler
 	durable            *realtime.DurableIdempotency
 	voiceManager       *protocol.Manager
 	connections        *realtime.ConnectionCoordinator
+	voiceEndpoint      realtime.VoiceEndpoint
 	voiceEncrypted     bool
 	voiceCreateLimiter *voiceCreateLimiter
 	voiceNow           func() int64
@@ -149,17 +150,15 @@ type AccessPrincipalInput struct {
 type ChannelAccessInput struct {
 	Principal   AccessPrincipalInput
 	GrantParent bool
-	ParentETag  string
 }
 
 // AccessMutation is the completed response state for one ACL POST. Created is
-// false only for a fully duplicate request, which therefore has no checkpoint.
+// false only for a fully duplicate request.
 type AccessMutation struct {
-	Entry      realtime.AccessEntry
-	ETag       string
-	ParentETag string
-	Created    bool
-	State      StateCommand
+	Entry   realtime.AccessEntry
+	ETag    string
+	Created bool
+	State   StateCommand
 }
 
 // NewService builds a channel service over the persistent stores and principal
@@ -186,12 +185,6 @@ func (s *Service) SetStateMutationGate(gate MutationGate) {
 	s.gate = gate
 }
 
-// SetStateCursorIssuer installs the process-owned signer used to return the
-// exact cursor for a completed sequenced HTTP mutation.
-func (s *Service) SetStateCursorIssuer(cursors realtime.StateCursorIssuer) {
-	s.cursors = cursors
-}
-
 // SetDurableIdempotency installs the restart-safe HTTP command store used by
 // the assembled server. Direct service callers remain outside the HTTP retry
 // contract unless they attach a validated HTTPMutationCommand to their context.
@@ -204,12 +197,12 @@ func (s *Service) SetDeadlineScheduler(scheduler *realtime.DeadlineScheduler) {
 	s.scheduler = scheduler
 }
 
-// SetVoiceRuntime installs the process-owned voice manager and connection
-// coordinator used by channel join/leave commands. The manager remains
-// transport-only; this adapter owns the application authority binding.
-func (s *Service) SetVoiceRuntime(manager *protocol.Manager, connections *realtime.ConnectionCoordinator, encrypted bool) {
+// SetVoiceRuntime installs the process-owned voice manager, connection
+// coordinator, and negotiated UDP voice endpoint used by voice signaling.
+func (s *Service) SetVoiceRuntime(manager *protocol.Manager, connections *realtime.ConnectionCoordinator, endpoint realtime.VoiceEndpoint, encrypted bool) {
 	s.voiceManager = manager
 	s.connections = connections
+	s.voiceEndpoint = endpoint
 	s.voiceEncrypted = encrypted
 }
 
@@ -219,14 +212,10 @@ func (s *Service) SetVoiceClock(now func() int64) {
 	s.voiceNow = now
 }
 
-// StateCommand identifies the exact published checkpoint for one successful
-// channel mutation. Cursor is empty only in focused service setups that do not
-// install a process cursor signer.
+// StateCommand identifies the command metadata for one sequenced channel mutation.
 type StateCommand struct {
-	CommandID  int64
-	Cursor     string
-	Checkpoint realtime.Checkpoint
-	Replay     *realtime.DurableReplay
+	CommandID int64
+	Replay    *realtime.DurableReplay
 }
 
 // PrepareHTTPMutation looks up a completed durable command before the caller
@@ -235,64 +224,87 @@ func (s *Service) PrepareHTTPMutation(ctx context.Context, command realtime.HTTP
 	if s == nil || s.durable == nil {
 		return nil, realtime.DurableReplay{}, false, ErrRealtimeUnavailable
 	}
-	version, err := s.currentVersion()
-	if err != nil {
-		return nil, realtime.DurableReplay{}, false, err
-	}
-	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey)
 	if err != nil || found {
 		return nil, replay, found, err
 	}
 	return realtime.WithHTTPMutationCommand(ctx, command), realtime.DurableReplay{}, false, nil
 }
 
-// ListGroups returns the actor-visible groups from one immutable StateVersion.
-// It never queries SQLite, so the page cannot mix independently read rows.
-func (s *Service) ListGroups(actorID, limit, offset int64) (groupPageResponse, error) {
+// ListGroups returns the actor-visible groups from one immutable StateVersion
+// using keyset pagination ordered by (position ASC, id ASC).
+func (s *Service) ListGroups(actorID, cursorPos, cursorID int64, hasCursor bool, limit int64) (api.Page[realtime.SnapshotGroup], error) {
 	version, err := s.currentVersion()
 	if err != nil {
-		return groupPageResponse{}, err
+		return api.Page[realtime.SnapshotGroup]{}, err
 	}
 	if _, exists := version.User(actorID); !exists {
-		return groupPageResponse{}, ErrPermissionRequired
+		return api.Page[realtime.SnapshotGroup]{}, ErrPermissionRequired
 	}
-	visible := make([]realtime.SnapshotGroup, 0)
+	visible := make([]realtime.Group, 0)
 	for _, group := range version.Groups() {
 		if s.visibility.CanSeeGroup(actorID, group.ID, version) {
-			visible = append(visible, snapshotGroup(group))
+			visible = append(visible, group)
 		}
 	}
-	items := page(visible, limit, offset)
-	return groupPageResponse{Items: items, Limit: limit, Offset: offset, Total: int64(len(visible))}, nil
+	total := int64(len(visible))
+	items := make([]realtime.SnapshotGroup, 0)
+	var nextCursor string
+	for _, group := range visible {
+		if hasCursor && !afterPositionCursor(group.Position, group.ID, cursorPos, cursorID) {
+			continue
+		}
+		if int64(len(items)) == limit {
+			last := items[len(items)-1]
+			lastID, _ := strconv.ParseInt(last.ID, 10, 64)
+			nextCursor = api.EncodePositionCursor(last.Position, lastID)
+			break
+		}
+		items = append(items, snapshotGroup(group))
+	}
+	return api.NewPage(items, nextCursor, total), nil
 }
 
 // ListChannels returns the actor-visible channels from one immutable
-// StateVersion. When parentGroupID is non-nil, inaccessible and missing parents
-// intentionally produce the same error.
-func (s *Service) ListChannels(actorID int64, parentGroupID *int64, limit, offset int64) (channelPageResponse, error) {
+// StateVersion using keyset pagination ordered by (position ASC, id ASC).
+func (s *Service) ListChannels(actorID int64, parentGroupID *int64, cursorPos, cursorID int64, hasCursor bool, limit int64) (api.Page[realtime.SnapshotChannel], error) {
 	version, err := s.currentVersion()
 	if err != nil {
-		return channelPageResponse{}, err
+		return api.Page[realtime.SnapshotChannel]{}, err
 	}
 	if _, exists := version.User(actorID); !exists {
-		return channelPageResponse{}, ErrPermissionRequired
+		return api.Page[realtime.SnapshotChannel]{}, ErrPermissionRequired
 	}
 	if parentGroupID != nil {
 		if _, exists := version.Group(*parentGroupID); !exists || !s.visibility.CanSeeGroup(actorID, *parentGroupID, version) {
-			return channelPageResponse{}, ErrParentNotFound
+			return api.Page[realtime.SnapshotChannel]{}, ErrParentNotFound
 		}
 	}
-	visible := make([]realtime.SnapshotChannel, 0)
-	for _, channel := range version.Channels() {
-		if parentGroupID != nil && (channel.GroupID == nil || *channel.GroupID != *parentGroupID) {
+	visible := make([]realtime.Channel, 0)
+	for _, ch := range version.Channels() {
+		if parentGroupID != nil && (ch.GroupID == nil || *ch.GroupID != *parentGroupID) {
 			continue
 		}
-		if s.visibility.CanAccessChannel(actorID, channel.ID, version) {
-			visible = append(visible, snapshotChannel(channel))
+		if s.visibility.CanAccessChannel(actorID, ch.ID, version) {
+			visible = append(visible, ch)
 		}
 	}
-	items := page(visible, limit, offset)
-	return channelPageResponse{Items: items, Limit: limit, Offset: offset, Total: int64(len(visible))}, nil
+	total := int64(len(visible))
+	items := make([]realtime.SnapshotChannel, 0)
+	var nextCursor string
+	for _, ch := range visible {
+		if hasCursor && !afterPositionCursor(ch.Position, ch.ID, cursorPos, cursorID) {
+			continue
+		}
+		if int64(len(items)) == limit {
+			last := items[len(items)-1]
+			lastID, _ := strconv.ParseInt(last.ID, 10, 64)
+			nextCursor = api.EncodePositionCursor(last.Position, lastID)
+			break
+		}
+		items = append(items, snapshotChannel(ch))
+	}
+	return api.NewPage(items, nextCursor, total), nil
 }
 
 // GetGroup returns one actor-visible group and its strong entity ETag from a
@@ -340,59 +352,49 @@ func (s *Service) GetChannel(actorID, channelID int64) (realtime.SnapshotChannel
 }
 
 // ListGroupAccess returns one actor-manageable page of a group's ACL entries
-// and the group entity ETag required by later ACL writes. The same immutable
-// state version supplies visibility, scoped authorization, and page contents.
-func (s *Service) ListGroupAccess(ctx context.Context, actorID, groupID, limit, offset int64) (accessPageResponse, string, error) {
+// using keyset pagination (ID ASC) and the group entity ETag.
+func (s *Service) ListGroupAccess(ctx context.Context, actorID, groupID, cursorID, limit int64) (api.Page[AccessResponse], string, error) {
 	version, err := s.currentVersion()
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
 	group, decision, err := s.authorizeGroupTarget(ctx, actorID, groupID, rbac.PermGroupManage, version)
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
 	if !decision.Allow {
-		return accessPageResponse{}, "", ErrPermissionRequired
+		return api.Page[AccessResponse]{}, "", ErrPermissionRequired
 	}
 	etag, err := realtime.NumericEntityETag("group", group.ID, group.Version)
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
 	entries := version.GroupAccess(groupID)
-	paged := page(entries, limit, offset)
-	items := make([]accessResponse, 0, len(paged))
-	for _, entry := range paged {
-		items = append(items, snapshotAccessResponse(entry))
-	}
-	return accessPageResponse{Items: items, Limit: limit, Offset: offset, Total: int64(len(entries))}, etag, nil
+	items, nextCursor := paginateAccessEntries(entries, cursorID, limit)
+	return api.NewPage(items, nextCursor, int64(len(entries))), etag, nil
 }
 
 // ListChannelAccess returns one actor-manageable page of a channel's ACL
-// entries and the channel entity ETag required by later ACL writes. It uses the
-// channel.manage read authority rather than the narrower invite authority.
-func (s *Service) ListChannelAccess(ctx context.Context, actorID, channelID, limit, offset int64) (accessPageResponse, string, error) {
+// entries using keyset pagination (ID ASC) and the channel entity ETag.
+func (s *Service) ListChannelAccess(ctx context.Context, actorID, channelID, cursorID, limit int64) (api.Page[AccessResponse], string, error) {
 	version, err := s.currentVersion()
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
-	channel, decision, err := s.authorizeChannelTarget(ctx, actorID, channelID, rbac.PermChannelManage, version)
+	ch, decision, err := s.authorizeChannelTarget(ctx, actorID, channelID, rbac.PermChannelManage, version)
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
 	if !decision.Allow {
-		return accessPageResponse{}, "", ErrPermissionRequired
+		return api.Page[AccessResponse]{}, "", ErrPermissionRequired
 	}
-	etag, err := realtime.NumericEntityETag("channel", channel.ID, channel.Version)
+	etag, err := realtime.NumericEntityETag("channel", ch.ID, ch.Version)
 	if err != nil {
-		return accessPageResponse{}, "", err
+		return api.Page[AccessResponse]{}, "", err
 	}
 	entries := version.ChannelAccess(channelID)
-	paged := page(entries, limit, offset)
-	items := make([]accessResponse, 0, len(paged))
-	for _, entry := range paged {
-		items = append(items, snapshotAccessResponse(entry))
-	}
-	return accessPageResponse{Items: items, Limit: limit, Offset: offset, Total: int64(len(entries))}, etag, nil
+	items, nextCursor := paginateAccessEntries(entries, cursorID, limit)
+	return api.NewPage(items, nextCursor, int64(len(entries))), etag, nil
 }
 
 // AddGroupAccess creates one group ACL entry after exact group.manage
@@ -538,8 +540,8 @@ func (s *Service) DeleteGroupAccess(ctx context.Context, actorID, groupID, acces
 // AddChannelAccess creates one channel ACL entry after exact channel.invite
 // reauthorization and ETag comparison inside the sequencer. When GrantParent
 // is set, the same principal is atomically added to the parent group after a
-// second group.manage authorization and parent ETag comparison.
-func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64, expectedETag, expectedParentETag string, input ChannelAccessInput) (AccessMutation, error) {
+// second group.manage authorization under the channel's single If-Match header.
+func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64, expectedETag string, input ChannelAccessInput) (AccessMutation, error) {
 	if err := validateAccessPrincipal(input.Principal); err != nil {
 		return AccessMutation{}, err
 	}
@@ -548,7 +550,7 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 		if value.created {
 			status = http.StatusCreated
 		}
-		return status, snapshotChannelAccessResponse(value.access, value.parentETag), store.IdempotencyHeaders{ETag: value.etag}
+		return status, snapshotAccessResponse(value.access), store.IdempotencyHeaders{ETag: value.etag}
 	}, func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
 		version, err := s.currentVersion()
 		if err != nil {
@@ -590,9 +592,6 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 				if !parentDecision.Visible {
 					return mutationValue{}, ErrTargetNotFound
 				}
-				if err := entityETagMatches("group", parent.ID, parent.Version, expectedParentETag); err != nil {
-					return mutationValue{}, err
-				}
 				if !parentDecision.Allow {
 					return mutationValue{}, ErrPermissionRequired
 				}
@@ -608,14 +607,7 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 			if err != nil {
 				return mutationValue{}, err
 			}
-			parentETag := ""
-			if input.GrantParent {
-				parentETag, err = realtime.NumericEntityETag("group", parent.ID, parent.Version)
-				if err != nil {
-					return mutationValue{}, err
-				}
-			}
-			return mutationValue{access: childEntry, etag: etag, parentETag: parentETag, noop: true}, nil
+			return mutationValue{access: childEntry, etag: etag, noop: true}, nil
 		}
 		if parentChanged {
 			count, err := txStores.Access.CountGroup(commandCtx, parent.ID)
@@ -660,7 +652,6 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 			return mutationValue{}, ErrRealtimeUnavailable
 		}
 		events := make([]realtime.StateEventTemplate, 0, 4)
-		parentETag := ""
 		if parentChanged {
 			updatedParent, exists := candidate.Version().Group(parent.ID)
 			if !exists {
@@ -671,15 +662,6 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 				return mutationValue{}, err
 			}
 			events = append(events, parentEvents...)
-			parentETag, err = realtime.NumericEntityETag("group", updatedParent.ID, updatedParent.Version)
-			if err != nil {
-				return mutationValue{}, err
-			}
-		} else if input.GrantParent {
-			parentETag, err = realtime.NumericEntityETag("group", parent.ID, parent.Version)
-			if err != nil {
-				return mutationValue{}, err
-			}
 		}
 		if childChanged {
 			channelEvents, err := channelAccessEvents(updatedChannel)
@@ -695,12 +677,12 @@ func (s *Service) AddChannelAccess(ctx context.Context, actorID, channelID int64
 		if err != nil {
 			return mutationValue{}, err
 		}
-		return mutationValue{access: entry, etag: etag, parentETag: parentETag, created: true}, nil
+		return mutationValue{access: entry, etag: etag, created: true}, nil
 	})
 	if err != nil {
 		return AccessMutation{}, err
 	}
-	return AccessMutation{Entry: result.value.access, ETag: result.value.etag, ParentETag: result.value.parentETag, Created: result.value.created, State: result.state}, nil
+	return AccessMutation{Entry: result.value.access, ETag: result.value.etag, Created: result.value.created, State: result.state}, nil
 }
 
 // DeleteChannelAccess removes one channel ACL entry after exact channel.invite
@@ -869,7 +851,7 @@ func (s *Service) DeleteGroup(ctx context.Context, actorID, groupID int64, expec
 		if err != nil {
 			return mutationValue{}, err
 		}
-		events, err = appendModerationMuteRemovedEvent(events, realtime.Scope{Type: "group", ID: group.ID}, version, candidate, beforeUsers)
+		events, err = appendModerationUpdatedEvent(events, realtime.Scope{Type: "group", ID: group.ID}, version, candidate, beforeUsers)
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -1068,7 +1050,7 @@ func (s *Service) DeleteChannel(ctx context.Context, actorID, channelID int64, e
 		if err != nil {
 			return mutationValue{}, err
 		}
-		events, err = appendModerationMuteRemovedEvent(events, realtime.Scope{Type: "channel", ID: channel.ID}, version, candidate, beforeUsers)
+		events, err = appendModerationUpdatedEvent(events, realtime.Scope{Type: "channel", ID: channel.ID}, version, candidate, beforeUsers)
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -1268,7 +1250,6 @@ type mutationValue struct {
 	channel           realtime.SnapshotChannel
 	access            realtime.AccessEntry
 	etag              string
-	parentETag        string
 	created           bool
 	temporarySchedule *realtime.ExpirySchedule
 	noop              bool
@@ -1417,11 +1398,7 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, g
 		},
 		Execute: func(commandCtx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			if durableCommand {
-				version, err := s.currentVersion()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey)
 				if err != nil {
 					if errors.Is(err, realtime.ErrIdempotencyMismatch) {
 						if markErr := execution.MarkNoop(); markErr != nil {
@@ -1456,30 +1433,17 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, g
 			}
 			if result.noop {
 				if durableCommand {
-					version, err := s.currentVersion()
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if s.cursors == nil {
-						return realtime.CommandOutput{}, ErrRealtimeUnavailable
-					}
-					state := StateCommand{CommandID: commandID, Checkpoint: version.Checkpoint()}
-					state.Cursor, err = s.cursors.IssueStateCursor(actorID, version)
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
+					state := StateCommand{CommandID: commandID}
 					status, data, headers := response(result)
 					body, err := durableBody(status, data)
 					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
 					if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-						CommandID:   commandID,
-						Status:      status,
-						Body:        body,
-						Headers:     headers,
-						Checkpoint:  state.Checkpoint,
-						StateCursor: state.Cursor,
+						CommandID: commandID,
+						Status:    status,
+						Body:      body,
+						Headers:   headers,
 					}); err != nil {
 						return realtime.CommandOutput{}, err
 					}
@@ -1495,30 +1459,16 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, g
 			}
 			state := StateCommand{CommandID: commandID}
 			if durableCommand {
-				reserved, err := execution.ReservedResult()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				if s.cursors == nil || reserved.Version == nil {
-					return realtime.CommandOutput{}, ErrRealtimeUnavailable
-				}
-				state.Checkpoint = reserved.Checkpoint
-				state.Cursor, err = s.cursors.IssueStateCursor(actorID, reserved.Version)
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
 				status, data, headers := response(result)
 				body, err := durableBody(status, data)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
 				if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-					CommandID:   commandID,
-					Status:      status,
-					Body:        body,
-					Headers:     headers,
-					Checkpoint:  state.Checkpoint,
-					StateCursor: state.Cursor,
+					CommandID: commandID,
+					Status:    status,
+					Body:      body,
+					Headers:   headers,
 				}); err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -1536,18 +1486,6 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, g
 	if !ok {
 		return mutationResult{}, ErrRealtimeUnavailable
 	}
-	if result.state.Checkpoint.StreamEpoch != "" || completion.Publication.Version == nil {
-		return result, nil
-	}
-	result.state.Checkpoint = completion.Publication.Checkpoint
-	if s.cursors == nil {
-		return result, nil
-	}
-	cursor, err := s.cursors.IssueStateCursor(actorID, completion.Publication.Version)
-	if err != nil {
-		return mutationResult{}, err
-	}
-	result.state.Cursor = cursor
 	return result, nil
 }
 
@@ -1971,7 +1909,7 @@ func (s *Service) ExpireTemporary(ctx context.Context, channelID int64, generati
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			events, err = appendModerationMuteRemovedEvent(events, realtime.Scope{Type: "channel", ID: channel.ID}, version, candidate, beforeUsers)
+			events, err = appendModerationUpdatedEvent(events, realtime.Scope{Type: "channel", ID: channel.ID}, version, candidate, beforeUsers)
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -2110,27 +2048,27 @@ func groupUpdatedEvents(group realtime.Group) ([]realtime.StateEventTemplate, er
 	}}, nil
 }
 
-// groupAccessEvents emits the canonical replacement group event followed by a
-// compact ACL invalidation event. Both are built from the same after-candidate
-// resource version, so access caches cannot outlive the parent entity ETag.
+// groupAccessEvents emits the canonical replacement group event followed by
+// the consolidated Protocol v2 access.updated invalidation event.
 func groupAccessEvents(group realtime.Group) ([]realtime.StateEventTemplate, error) {
 	events, err := groupUpdatedEvents(group)
 	if err != nil {
 		return nil, err
 	}
+	scope := realtime.Scope{Type: "group", ID: group.ID}
 	data, err := json.Marshal(struct {
-		GroupID string `json:"group_id"`
-		Version string `json:"version"`
+		Scope   realtime.ScopeDTO `json:"scope"`
+		Version int64             `json:"version"`
 	}{
-		GroupID: strconv.FormatInt(group.ID, 10),
-		Version: strconv.FormatInt(group.Version, 10),
+		Scope:   realtime.ScopeToDTO(scope),
+		Version: group.Version,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return append(events, realtime.StateEventTemplate{
-		EventType: "group.access.updated",
-		Scope:     realtime.Scope{Type: "group", ID: group.ID},
+		EventType: "access.updated",
+		Scope:     scope,
 		Data:      data,
 	}), nil
 }
@@ -2139,11 +2077,9 @@ func groupAccessEvents(group realtime.Group) ([]realtime.StateEventTemplate, err
 // could see the group before its deletion.
 func groupDeletedEvents(group realtime.Group, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(struct {
-		ID      string `json:"id"`
-		Version string `json:"version"`
+		ID string `json:"id"`
 	}{
-		ID:      strconv.FormatInt(group.ID, 10),
-		Version: strconv.FormatInt(group.Version, 10),
+		ID: strconv.FormatInt(group.ID, 10),
 	})
 	if err != nil {
 		return nil, err
@@ -2187,27 +2123,26 @@ func channelUpdatedEvents(channel realtime.Channel) ([]realtime.StateEventTempla
 }
 
 // channelAccessEvents emits the canonical replacement channel event followed
-// by a compact ACL invalidation event. Both are built from the same
-// after-candidate resource version, so access caches cannot outlive the parent
-// entity ETag.
+// by the consolidated Protocol v2 access.updated invalidation event.
 func channelAccessEvents(channel realtime.Channel) ([]realtime.StateEventTemplate, error) {
 	events, err := channelUpdatedEvents(channel)
 	if err != nil {
 		return nil, err
 	}
+	scope := realtime.Scope{Type: "channel", ID: channel.ID}
 	data, err := json.Marshal(struct {
-		ChannelID string `json:"channel_id"`
-		Version   string `json:"version"`
+		Scope   realtime.ScopeDTO `json:"scope"`
+		Version int64             `json:"version"`
 	}{
-		ChannelID: strconv.FormatInt(channel.ID, 10),
-		Version:   strconv.FormatInt(channel.Version, 10),
+		Scope:   realtime.ScopeToDTO(scope),
+		Version: channel.Version,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return append(events, realtime.StateEventTemplate{
-		EventType: "channel.access.updated",
-		Scope:     realtime.Scope{Type: "channel", ID: channel.ID},
+		EventType: "access.updated",
+		Scope:     scope,
 		Data:      data,
 	}), nil
 }
@@ -2216,11 +2151,9 @@ func channelAccessEvents(channel realtime.Channel) ([]realtime.StateEventTemplat
 // could access the channel before its deletion.
 func channelDeletedEvents(channel realtime.Channel, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	data, err := json.Marshal(struct {
-		ID      string `json:"id"`
-		Version string `json:"version"`
+		ID string `json:"id"`
 	}{
-		ID:      strconv.FormatInt(channel.ID, 10),
-		Version: strconv.FormatInt(channel.Version, 10),
+		ID: strconv.FormatInt(channel.ID, 10),
 	})
 	if err != nil {
 		return nil, err
@@ -2234,10 +2167,10 @@ func channelDeletedEvents(channel realtime.Channel, visibleBeforeUserIDs []int64
 	}}, nil
 }
 
-// appendModerationMuteRemovedEvent adds one visible-before moderation
-// invalidation and targeted self.updated events when deleting a resource
-// cascades at least one mute.
-func appendModerationMuteRemovedEvent(events []realtime.StateEventTemplate, scope realtime.Scope, before *realtime.StateVersion, candidate *realtime.StateCandidate, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
+// appendModerationUpdatedEvent adds one visible-before Protocol v2
+// moderation.updated invalidation and flat targeted self.updated events when
+// deleting a resource cascades at least one mute.
+func appendModerationUpdatedEvent(events []realtime.StateEventTemplate, scope realtime.Scope, before *realtime.StateVersion, candidate *realtime.StateCandidate, visibleBeforeUserIDs []int64) ([]realtime.StateEventTemplate, error) {
 	if before == nil || candidate == nil || candidate.Version() == nil {
 		return nil, realtime.ErrInvalidPublication
 	}
@@ -2258,29 +2191,18 @@ func appendModerationMuteRemovedEvent(events []realtime.StateEventTemplate, scop
 	if err := candidate.IncrementModerationEpoch(); err != nil {
 		return nil, err
 	}
-	var id *string
-	if scope.Type != "server" {
-		value := strconv.FormatInt(scope.ID, 10)
-		id = &value
-	}
 	data, err := json.Marshal(struct {
-		Scope struct {
-			Type string  `json:"type"`
-			ID   *string `json:"id,omitempty"`
-		} `json:"scope"`
-		ModerationEpoch string `json:"moderation_epoch"`
+		Scope           realtime.ScopeDTO `json:"scope"`
+		ModerationEpoch uint64            `json:"moderation_epoch"`
 	}{
-		Scope: struct {
-			Type string  `json:"type"`
-			ID   *string `json:"id,omitempty"`
-		}{Type: scope.Type, ID: id},
-		ModerationEpoch: strconv.FormatUint(candidate.Version().ModerationEpoch(), 10),
+		Scope:           realtime.ScopeToDTO(scope),
+		ModerationEpoch: candidate.Version().ModerationEpoch(),
 	})
 	if err != nil {
 		return nil, err
 	}
 	events = append(events, realtime.StateEventTemplate{
-		EventType:            "moderation.mute.removed",
+		EventType:            "moderation.updated",
 		Scope:                scope,
 		Data:                 data,
 		DeliveryPolicy:       realtime.StateDeliveryVisibleBefore,
@@ -2290,9 +2212,7 @@ func appendModerationMuteRemovedEvent(events []realtime.StateEventTemplate, scop
 		if _, exists := candidate.Version().User(userID); !exists {
 			continue
 		}
-		selfData, err := json.Marshal(struct {
-			Self realtime.SnapshotSelf `json:"self"`
-		}{Self: realtime.SnapshotSelfFor(userID, candidate.Version())})
+		selfData, err := json.Marshal(realtime.SnapshotSelfFor(userID, candidate.Version()))
 		if err != nil {
 			return nil, err
 		}
@@ -2315,7 +2235,7 @@ func snapshotGroup(group realtime.Group) realtime.SnapshotGroup {
 		Name:       group.Name,
 		Position:   group.Position,
 		Visibility: group.Visibility,
-		Version:    strconv.FormatInt(group.Version, 10),
+		Version:    group.Version,
 		ETag:       etag,
 	}
 }
@@ -2339,23 +2259,36 @@ func snapshotChannel(channel realtime.Channel) realtime.SnapshotChannel {
 		Capacity:   channel.Capacity,
 		Position:   channel.Position,
 		Pinned:     channel.Pinned,
-		Version:    strconv.FormatInt(channel.Version, 10),
+		Version:    channel.Version,
 		ETag:       etag,
 	}
 }
 
-// page returns the stable page of items beginning at offset. It always returns
-// a non-nil empty slice so JSON clients receive [] instead of null.
-func page[T any](items []T, limit, offset int64) []T {
-	start := offset
-	if start >= int64(len(items)) {
-		return []T{}
+// afterPositionCursor reports whether (pos, id) sorts strictly after
+// (cursorPos, cursorID) in ascending (position, id) order.
+func afterPositionCursor(pos, id, cursorPos, cursorID int64) bool {
+	if pos != cursorPos {
+		return pos > cursorPos
 	}
-	end := start + limit
-	if end > int64(len(items)) {
-		end = int64(len(items))
+	return id > cursorID
+}
+
+// paginateAccessEntries slices ascending ID-ordered ACL entries past cursorID.
+func paginateAccessEntries(entries []realtime.AccessEntry, cursorID, limit int64) ([]AccessResponse, string) {
+	items := make([]AccessResponse, 0)
+	var nextCursor string
+	for _, entry := range entries {
+		if cursorID > 0 && entry.ID <= cursorID {
+			continue
+		}
+		if int64(len(items)) == limit {
+			lastID, _ := strconv.ParseInt(items[len(items)-1].ID, 10, 64)
+			nextCursor = api.EncodeIDCursor(lastID)
+			break
+		}
+		items = append(items, snapshotAccessResponse(entry))
 	}
-	return append([]T(nil), items[start:end]...)
+	return items, nextCursor
 }
 
 // defaultCapacity returns the v1 capacity used when a create request omits it.

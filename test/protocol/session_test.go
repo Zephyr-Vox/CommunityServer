@@ -152,13 +152,13 @@ func TestManagerInvalidateUserRevokes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := m.InvalidateUser(7); n != 1 {
+	if n := m.InvalidateUser(7, protocol.RevocationAuthRevoked); n != 1 {
 		t.Fatalf("InvalidateUser = %d, want 1", n)
 	}
 	if _, ok := m.Get(info.ID); ok {
 		t.Fatal("invalidated session still present")
 	}
-	if n := m.InvalidateUser(7); n != 0 {
+	if n := m.InvalidateUser(7, protocol.RevocationAuthRevoked); n != 0 {
 		t.Fatalf("second InvalidateUser = %d, want 0", n)
 	}
 }
@@ -424,7 +424,7 @@ func TestManagerInvalidateAndActivatePreparedLeaveNoStaleIndex(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Go(func() {
 			<-start
-			_ = m.InvalidateUser(7)
+			_ = m.InvalidateUser(7, protocol.RevocationAuthRevoked)
 		})
 		wg.Go(func() {
 			<-start
@@ -619,7 +619,7 @@ func TestManagerRevokeRecoversPriorExpiryDrain(t *testing.T) {
 		t.Fatalf("Purge = %d, want 1", n)
 	}
 
-	drain, cleanup, err := m.RevokeStagedForPublication(info.ID, info.UserID)
+	drain, cleanup, err := m.RevokeStagedForPublication(info.ID, info.UserID, protocol.RevocationAccessLost)
 	if !errors.Is(err, protocol.ErrSessionNotFound) {
 		t.Fatalf("RevokeStagedForPublication = %v, want ErrSessionNotFound", err)
 	}
@@ -642,7 +642,7 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cleanup, err := m.RevokeStaged(sess.ID, 7)
+	cleanup, err := m.RevokeStaged(sess.ID, 7, protocol.RevocationAccessLost)
 	if err != nil {
 		t.Fatalf("staged revoke = %v", err)
 	}
@@ -652,7 +652,7 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 	if _, ok := m.Get(sess.ID); ok {
 		t.Fatal("session remained in Manager indexes after staged revoke")
 	}
-	if _, err := m.RevokeStaged(sess.ID, 7); !errors.Is(err, protocol.ErrSessionNotFound) {
+	if _, err := m.RevokeStaged(sess.ID, 7, protocol.RevocationAccessLost); !errors.Is(err, protocol.ErrSessionNotFound) {
 		t.Fatalf("repeated staged revoke = %v, want ErrSessionNotFound", err)
 	}
 	cleanup()
@@ -661,7 +661,112 @@ func TestManagerRevokeStagedIsSynchronousInactive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.RevokeStaged(foreign.ID, 7); !errors.Is(err, protocol.ErrSessionNotOwned) {
+	if _, err := m.RevokeStaged(foreign.ID, 7, protocol.RevocationAccessLost); !errors.Is(err, protocol.ErrSessionNotOwned) {
 		t.Fatalf("foreign staged revoke = %v, want ErrSessionNotOwned", err)
+	}
+}
+
+func TestRevocationReasonCodesAndStrings(t *testing.T) {
+	cases := []struct {
+		reason protocol.RevocationReason
+		code   uint8
+		name   string
+	}{
+		{protocol.RevocationReplaced, 1, "replaced"},
+		{protocol.RevocationLeft, 2, "left"},
+		{protocol.RevocationChannelDeleted, 3, "channel_deleted"},
+		{protocol.RevocationAccessLost, 4, "access_lost"},
+		{protocol.RevocationKicked, 5, "kicked"},
+		{protocol.RevocationBanned, 6, "banned"},
+		{protocol.RevocationAuthRevoked, 7, "auth_revoked"},
+		{protocol.RevocationExpired, 8, "expired"},
+		{protocol.RevocationServerShutdown, 9, "server_shutdown"},
+	}
+	for _, tc := range cases {
+		if uint8(tc.reason) != tc.code {
+			t.Fatalf("RevocationReason %s code = %d, want %d", tc.name, tc.reason, tc.code)
+		}
+		if tc.reason.String() != tc.name {
+			t.Fatalf("RevocationReason(%d).String() = %q, want %q", tc.code, tc.reason.String(), tc.name)
+		}
+	}
+	if protocol.RevocationReason(0).String() != "auth_revoked" || protocol.RevocationReason(99).String() != "auth_revoked" {
+		t.Fatal("unknown revocation reason did not normalize to auth_revoked")
+	}
+}
+
+func TestManagerHandleByeInvokesByeBarrierHandlerNotExpiry(t *testing.T) {
+	m, clock := newTestManager(t)
+	info, err := activateSession(t, m, 7, "dev-bye", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type byeEvent struct {
+		userID    int64
+		sessionID [16]byte
+		drain     protocol.SessionSendDrain
+	}
+	byeCh := make(chan byeEvent, 2)
+	expiryCh := make(chan [16]byte, 2)
+	revokeCh := make(chan protocol.RevocationReason, 2)
+	m.SetByeBarrierHandler(func(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain) {
+		byeCh <- byeEvent{userID: userID, sessionID: sessionID, drain: drain}
+	})
+	m.SetExpiryBarrierHandler(func(_ int64, sessionID [16]byte, _ protocol.SessionSendDrain) {
+		expiryCh <- sessionID
+	})
+	m.SetRevocationHandler(func(reason protocol.RevocationReason, _ protocol.RevokedSessionSnapshot) {
+		revokeCh <- reason
+	})
+
+	// Foreign user must not affect session.
+	m.HandleBye(info.ID, 999)
+	if _, ok := m.Get(info.ID); !ok {
+		t.Fatal("HandleBye with wrong userID removed session")
+	}
+
+	clock.Advance(10 * time.Second)
+	m.HandleBye(info.ID, 7)
+
+	if _, ok := m.Get(info.ID); ok {
+		t.Fatal("session remained active after HandleBye")
+	}
+	if _, ok := m.SessionIDByUser(7); ok {
+		t.Fatal("user index remained active after HandleBye")
+	}
+	if m.Len() != 0 {
+		t.Fatalf("Len after HandleBye = %d, want 0", m.Len())
+	}
+
+	select {
+	case ev := <-byeCh:
+		if ev.userID != 7 || ev.sessionID != info.ID || ev.drain == nil {
+			t.Fatalf("unexpected bye event: %+v", ev)
+		}
+		if _, stagedDrain, ok := m.GetStaged(info.ID); ok || stagedDrain == nil {
+			t.Fatalf("GetStaged before drain = (ok=%v, drain=%v), want pending drain", ok, stagedDrain != nil)
+		}
+		ev.drain()
+		if _, stagedDrain, ok := m.GetStaged(info.ID); ok || stagedDrain != nil {
+			t.Fatalf("GetStaged after drain = (ok=%v, drain=%v), want cleared", ok, stagedDrain != nil)
+		}
+	default:
+		t.Fatal("HandleBye did not invoke SetByeBarrierHandler")
+	}
+
+	clock.Advance(protocol.SessionTTL)
+	if purged := m.Purge(); purged != 0 {
+		t.Fatalf("Purge after HandleBye = %d, want 0", purged)
+	}
+	select {
+	case id := <-expiryCh:
+		t.Fatalf("unexpected expiry callback for BYE session %x", id)
+	default:
+	}
+	select {
+	case r := <-revokeCh:
+		t.Fatalf("unexpected revocation callback %v for BYE", r)
+	default:
 	}
 }

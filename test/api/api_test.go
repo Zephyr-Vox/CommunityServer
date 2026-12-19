@@ -67,8 +67,14 @@ func TestBindValid(t *testing.T) {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	resp := decodeEnvelope(t, rec)
-	if resp["code"] != api.CodeOK || resp["message"] != "" {
+	if resp["code"] != api.CodeOK {
 		t.Fatalf("envelope = %+v, want success", resp)
+	}
+	if _, hasMessage := resp["message"]; hasMessage {
+		t.Fatalf("success envelope must omit message: %+v", resp)
+	}
+	if _, hasRetryable := resp["retryable"]; hasRetryable {
+		t.Fatalf("success envelope must omit retryable: %+v", resp)
 	}
 	data, ok := resp["data"].(map[string]any)
 	if !ok || data["username"] != "alice01" {
@@ -97,9 +103,19 @@ func TestBindValidationCarriesFieldMessages(t *testing.T) {
 	if resp["message"] != api.MessageInvalidRequest {
 		t.Fatalf("message = %v, want uniform invalid request parameters", resp["message"])
 	}
-	fields, ok := resp["data"].(map[string]any)["fields"].(map[string]any)
+	if _, hasData := resp["data"]; hasData {
+		t.Fatalf("error envelope must omit data: %+v", resp)
+	}
+	if retryable, ok := resp["retryable"].(bool); !ok || retryable {
+		t.Fatalf("retryable = %v, want false", resp["retryable"])
+	}
+	details, ok := resp["details"].(map[string]any)
 	if !ok {
-		t.Fatalf("data.fields missing: %v", resp["data"])
+		t.Fatalf("details missing: %+v", resp)
+	}
+	fields, ok := details["fields"].(map[string]any)
+	if !ok {
+		t.Fatalf("details.fields missing: %v", resp["details"])
 	}
 	if username, _ := fields["username"].(string); username == "" {
 		t.Fatalf("username message missing: %v", fields)

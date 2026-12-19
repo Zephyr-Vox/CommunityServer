@@ -14,9 +14,10 @@ import (
 )
 
 // NewPrincipalResolver builds the rbac PrincipalResolver from an
-// echo-jwt-validated access token and the principal cache. Banned users are
-// rejected with 403 auth.account_banned via an api.Error that AuthN passes through.
-func NewPrincipalResolver(principals *PrincipalCache) rbacecho.PrincipalResolver {
+// echo-jwt-validated access token and the principal cache. When expectedIssuer
+// is non-empty, tokens from any other issuer are rejected as unauthorized.
+// Banned users are rejected with 403 auth.account_banned via an api.Error.
+func NewPrincipalResolver(principals *PrincipalCache, expectedIssuer string) rbacecho.PrincipalResolver {
 	return func(c *echo.Context) (*rbac.Principal, error) {
 		token, err := echo.ContextGet[*jwt.Token](c, "user")
 		if err != nil {
@@ -25,6 +26,9 @@ func NewPrincipalResolver(principals *PrincipalCache) rbacecho.PrincipalResolver
 		claims, ok := token.Claims.(*Claims)
 		if !ok {
 			return nil, errors.New("auth: unexpected claims type")
+		}
+		if expectedIssuer != "" && claims.Issuer != expectedIssuer {
+			return nil, ErrInvalidAccessClaims
 		}
 
 		snap, err := principals.Get(c.Request().Context(), claims.UserID)

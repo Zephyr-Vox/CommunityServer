@@ -18,8 +18,8 @@ const (
 )
 
 var (
-	c2sKeyInfo = []byte("zephyrvox-voice-c2s-v1")
-	s2cKeyInfo = []byte("zephyrvox-voice-s2c-v1")
+	c2sKeyInfo = []byte("zephyrvox-voice-c2s-v2")
+	s2cKeyInfo = []byte("zephyrvox-voice-s2c-v2")
 
 	// ErrInvalidKey is returned when a key is not exactly 32 bytes.
 	ErrInvalidKey = errors.New("protocol: key must be 32 bytes")

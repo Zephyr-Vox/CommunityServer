@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/base32"
 	"encoding/json"
 	"errors"
@@ -29,6 +28,13 @@ var (
 	ErrActivationIdempotencyKey = errors.New("auth: invalid activation idempotency key")
 )
 
+// storedUserRef is the strictly non-secret reference stored in activation and
+// registration idempotency tables. Plaintext tokens are never persisted; on
+// durable replay the handler loads the user by ID and issues a fresh session.
+type storedUserRef struct {
+	UserID string `json:"user_id"`
+}
+
 // ActivationManager hands out the first-owner activation code. The
 // plaintext code is returned exactly once (to the startup log); only its
 // SHA-256 digest is kept in memory. A pending code never expires until the
@@ -44,7 +50,6 @@ type ActivationManager struct {
 	durable  *realtime.DurableActivationIdempotency
 	gate     MutationGate
 	runtime  *StateMutationRuntime
-	cursors  realtime.StateCursorIssuer
 }
 
 // SetAuthMode configures which activation methods are accepted.
@@ -84,12 +89,6 @@ func (m *ActivationManager) SetStateMutationGate(gate MutationGate) { m.gate = g
 // configured once during server assembly before activation is exposed.
 func (m *ActivationManager) SetStateCommandRuntime(runtime *StateMutationRuntime) {
 	m.runtime = runtime
-}
-
-// SetStateCursorIssuer installs the process-local signer used to persist and
-// return the exact checkpoint produced by first-owner activation.
-func (m *ActivationManager) SetStateCursorIssuer(cursors realtime.StateCursorIssuer) {
-	m.cursors = cursors
 }
 
 // NewActivationManager returns an ActivationManager bound to stores. identityKey
@@ -142,30 +141,27 @@ func (m *ActivationManager) EnsureCode(ctx context.Context) (code string, ok boo
 }
 
 // ActivationResult is the stable first-owner activation outcome. Replayed
-// results reconstruct User from the stored canonical DTO and preserve the
-// original command ID.
+// results load the persisted owner by ID from the stored non-secret reference
+// so the HTTP adapter can re-issue a fresh session token pair in 1 RTT.
 type ActivationResult struct {
-	User         *db.User
-	CommandID    int64
-	Replayed     bool
-	Checkpoint   realtime.Checkpoint
-	StateCursor  string
-	SyncRequired bool
+	User      *db.User
+	CommandID int64
+	Replayed  bool
 }
 
-// Activate executes or replays a first-owner activation under the
+// Activate executes or replays a first-owner local activation under the
 // installation-scoped durable retry contract. Only one concurrent caller can
-// win. A retry must provide the original key, code and validated account DTO;
-// only their hashes and the canonical response are persisted.
-func (m *ActivationManager) Activate(ctx context.Context, idempotencyKey, code, username, password, nickname string) (ActivationResult, error) {
+// win. A retry must provide the original key, code, and validated account DTO
+// (including device_id); only their hashes and a non-secret user_id reference
+// are persisted.
+func (m *ActivationManager) Activate(ctx context.Context, idempotencyKey, code, username, password, nickname, deviceID string) (ActivationResult, error) {
 	if !m.authMode.AllowsLocal() {
 		return ActivationResult{}, ErrMethodDisabled
 	}
 	if !realtime.IdempotencyKeyValid(idempotencyKey) {
 		return ActivationResult{}, ErrActivationIdempotencyKey
 	}
-	result, err := m.activate(ctx, idempotencyKey, code, username, password, nickname)
-	return result, err
+	return m.activate(ctx, idempotencyKey, code, username, password, nickname, deviceID)
 }
 
 // ActivateZephyrPass performs or replays first-owner activation using a
@@ -186,22 +182,14 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
 		return ActivationResult{}, err
 	} else if found {
-		user, err := userFromActivationResult(replay.Body)
-		if err != nil {
-			return ActivationResult{}, err
-		}
-		return m.activationReplayResult(user, replay), nil
+		return m.resolveReplay(ctx, replay)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
 		return ActivationResult{}, err
 	} else if found {
-		user, err := userFromActivationResult(replay.Body)
-		if err != nil {
-			return ActivationResult{}, err
-		}
-		return m.activationReplayResult(user, replay), nil
+		return m.resolveReplay(ctx, replay)
 	}
 	if m.codeHash == "" {
 		return ActivationResult{}, ErrInvalidActivationCode
@@ -257,7 +245,7 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
-			body, err := json.Marshal(newUserResponse(user))
+			body, err := json.Marshal(storedUserRef{UserID: strconv.FormatInt(user.ID, 10)})
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -265,20 +253,12 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 			return AccountMutationResult{
 				Value:  &activation,
 				Change: StateChange{EventType: "user.created", UserID: user.ID},
-				BeforeCommit: func(commitCtx context.Context, commitStores *store.Stores, commandID int64, publication realtime.PublicationResult) error {
-					if m.cursors == nil || publication.Version == nil {
-						return errors.New("auth: activation state cursor issuer unavailable")
-					}
-					cursor, err := m.cursors.IssueStateCursor(user.ID, publication.Version)
-					if err != nil {
-						return err
-					}
+				BeforeCommit: func(commitCtx context.Context, commitStores *store.Stores, commandID int64, _ realtime.PublicationResult) error {
 					activation.CommandID = commandID
-					activation.Checkpoint = publication.Checkpoint
-					activation.StateCursor = cursor
 					return m.durable.Save(commitCtx, commitStores, identity, idempotencyKey, realtime.ActivationCommandResult{
-						CommandID: commandID, Status: 201, Body: body,
-						Checkpoint: publication.Checkpoint, StateCursor: cursor,
+						CommandID: commandID,
+						Status:    201,
+						Body:      body,
 					})
 				},
 			}, nil
@@ -318,7 +298,7 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 	if err != nil {
 		return ActivationResult{}, err
 	}
-	body, err := json.Marshal(newUserResponse(user))
+	body, err := json.Marshal(storedUserRef{UserID: strconv.FormatInt(user.ID, 10)})
 	if err != nil {
 		return ActivationResult{}, err
 	}
@@ -339,23 +319,19 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 	return ActivationResult{User: user, CommandID: commandID}, nil
 }
 
-// activate performs the shared locked activation and replay flow.
-func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, username, password, nickname string) (ActivationResult, error) {
+// activate performs the shared locked local activation and replay flow.
+func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, username, password, nickname, deviceID string) (ActivationResult, error) {
 	// Hand-typed codes are case-insensitive: normalize before hashing so the
 	// comparison below sees the same digest that EnsureCode stored.
 	code = normalizeCode(code)
-	identity, err := m.activationIdentity(ctx, code, username, password, nickname)
+	identity, err := m.activationIdentity(ctx, code, username, password, nickname, deviceID)
 	if err != nil {
 		return ActivationResult{}, err
 	}
 	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
 		return ActivationResult{}, err
 	} else if found {
-		user, err := userFromActivationResult(replay.Body)
-		if err != nil {
-			return ActivationResult{}, err
-		}
-		return m.activationReplayResult(user, replay), nil
+		return m.resolveReplay(ctx, replay)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -364,11 +340,7 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 	if replay, found, err := m.durable.Lookup(ctx, identity, idempotencyKey); err != nil {
 		return ActivationResult{}, err
 	} else if found {
-		user, err := userFromActivationResult(replay.Body)
-		if err != nil {
-			return ActivationResult{}, err
-		}
-		return m.activationReplayResult(user, replay), nil
+		return m.resolveReplay(ctx, replay)
 	}
 
 	// The code is one-shot: anything but an exact digest match fails without
@@ -416,7 +388,7 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 			if err := txStores.ActivateFirstOwner(commandCtx, user.ID); err != nil {
 				return AccountMutationResult{}, err
 			}
-			body, err := json.Marshal(newUserResponse(user))
+			body, err := json.Marshal(storedUserRef{UserID: strconv.FormatInt(user.ID, 10)})
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -424,20 +396,12 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 			return AccountMutationResult{
 				Value:  &activation,
 				Change: StateChange{EventType: "user.created", UserID: user.ID},
-				BeforeCommit: func(commitCtx context.Context, commitStores *store.Stores, commandID int64, publication realtime.PublicationResult) error {
-					if m.cursors == nil || publication.Version == nil {
-						return errors.New("auth: activation state cursor issuer unavailable")
-					}
-					cursor, err := m.cursors.IssueStateCursor(user.ID, publication.Version)
-					if err != nil {
-						return err
-					}
+				BeforeCommit: func(commitCtx context.Context, commitStores *store.Stores, commandID int64, _ realtime.PublicationResult) error {
 					activation.CommandID = commandID
-					activation.Checkpoint = publication.Checkpoint
-					activation.StateCursor = cursor
 					return m.durable.Save(commitCtx, commitStores, identity, idempotencyKey, realtime.ActivationCommandResult{
-						CommandID: commandID, Status: 201, Body: body,
-						Checkpoint: publication.Checkpoint, StateCursor: cursor,
+						CommandID: commandID,
+						Status:    201,
+						Body:      body,
 					})
 				},
 			}, nil
@@ -462,9 +426,6 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 		return ActivationResult{}, err
 	}
 
-	// Create the user, grant the owner binding and flip installation state in
-	// one transaction. The code is cleared only after commit, so a failed write
-	// keeps the owner able to retry with the same code.
 	tx, err := m.stores.BeginTx(ctx)
 	if err != nil {
 		return ActivationResult{}, err
@@ -482,7 +443,7 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 	if err := txStores.ActivateFirstOwner(ctx, user.ID); err != nil {
 		return ActivationResult{}, err
 	}
-	body, err := json.Marshal(newUserResponse(user))
+	body, err := json.Marshal(storedUserRef{UserID: strconv.FormatInt(user.ID, 10)})
 	if err != nil {
 		return ActivationResult{}, err
 	}
@@ -500,33 +461,37 @@ func (m *ActivationManager) activate(ctx context.Context, idempotencyKey, code, 
 	return ActivationResult{User: user, CommandID: commandID}, nil
 }
 
-// activationReplayResult turns a durable activation replay into the public
-// outcome and suppresses an obsolete or incomplete cursor.
-func (m *ActivationManager) activationReplayResult(user *db.User, replay realtime.ActivationReplay) ActivationResult {
-	result := ActivationResult{
-		User: user, CommandID: replay.CommandID, Replayed: true,
-		Checkpoint: replay.Checkpoint, StateCursor: replay.StateCursor,
+// resolveReplay loads the persisted owner from a stored non-secret activation
+// user reference so the caller can re-issue a fresh login session.
+func (m *ActivationManager) resolveReplay(ctx context.Context, replay realtime.ActivationReplay) (ActivationResult, error) {
+	userID, err := parseStoredUserID(replay.Body)
+	if err != nil {
+		return ActivationResult{}, err
 	}
-	if m.runtime == nil {
-		return result
+	user, err := m.stores.Users.GetUserByID(ctx, userID)
+	if err != nil {
+		return ActivationResult{}, err
 	}
-	current := m.runtime.CurrentCheckpoint()
-	if result.Checkpoint.StreamEpoch == "" || result.Checkpoint.GEID == 0 || result.StateCursor == "" || current.StreamEpoch == "" || result.Checkpoint.StreamEpoch != current.StreamEpoch {
-		result.SyncRequired = true
-		result.Checkpoint = realtime.Checkpoint{}
-		result.StateCursor = ""
-	}
-	return result
+	return ActivationResult{
+		User:      user,
+		CommandID: replay.CommandID,
+		Replayed:  true,
+	}, nil
 }
 
 // activationIdentity builds the canonical request identity after validating
 // the installation row. It is safe to retain only in memory for this call.
-func (m *ActivationManager) activationIdentity(ctx context.Context, code, username, password, nickname string) (realtime.InstallationCommandIdentity, error) {
+func (m *ActivationManager) activationIdentity(ctx context.Context, code, username, password, nickname, deviceID string) (realtime.InstallationCommandIdentity, error) {
 	state, err := m.stores.Installation.Get(ctx)
 	if err != nil {
 		return realtime.InstallationCommandIdentity{}, err
 	}
-	dto, err := json.Marshal(activationIdentityRequest{Username: username, Password: password, Nickname: nickname})
+	dto, err := json.Marshal(activationIdentityRequest{
+		Username: username,
+		Password: password,
+		Nickname: nickname,
+		DeviceID: deviceID,
+	})
 	if err != nil {
 		return realtime.InstallationCommandIdentity{}, err
 	}
@@ -534,13 +499,13 @@ func (m *ActivationManager) activationIdentity(ctx context.Context, code, userna
 		InstallationID:     state.InstallationID,
 		ActivationCodeHash: sha256Hex(code),
 		Method:             "POST",
-		RouteTemplate:      "/api/v1/admin/activate/local",
+		RouteTemplate:      "/api/v2/admin/activate/local",
 		CanonicalDTO:       dto,
 	}, nil
 }
 
 // zephyrPassActivationIdentity builds the canonical request identity for
-// POST /api/v1/admin/activate/zephyrpass.
+// POST /api/v2/admin/activate/zephyrpass.
 func (m *ActivationManager) zephyrPassActivationIdentity(ctx context.Context, code, ticket, deviceID string) (realtime.InstallationCommandIdentity, error) {
 	state, err := m.stores.Installation.Get(ctx)
 	if err != nil {
@@ -560,27 +525,34 @@ func (m *ActivationManager) zephyrPassActivationIdentity(ctx context.Context, co
 		InstallationID:     state.InstallationID,
 		ActivationCodeHash: sha256Hex(code),
 		Method:             "POST",
-		RouteTemplate:      "/api/v1/admin/activate/zephyrpass",
+		RouteTemplate:      "/api/v2/admin/activate/zephyrpass",
 		CanonicalDTO:       dto,
 	}, nil
 }
 
-// userFromActivationResult reconstructs the original public user DTO without
-// querying mutable post-activation state, so a retry remains a true replay.
-func userFromActivationResult(body []byte) (*db.User, error) {
-	var dto userResponse
-	if err := json.Unmarshal(body, &dto); err != nil || dto.Username == "" || dto.Nickname == "" {
-		return nil, realtime.ErrInvalidCommandResult
+// parseStoredUserID decodes user_id from a stored non-secret reference either
+// directly ({"user_id":"..."}) or inside a disjoint success envelope
+// ({"code":"ok","data":{"user_id":"..."}}).
+func parseStoredUserID(body []byte) (int64, error) {
+	var raw storedUserRef
+	if err := json.Unmarshal(body, &raw); err == nil && raw.UserID != "" {
+		id, err := strconv.ParseInt(raw.UserID, 10, 64)
+		if err != nil || id <= 0 {
+			return 0, realtime.ErrInvalidCommandResult
+		}
+		return id, nil
 	}
-	id, err := strconv.ParseInt(dto.ID, 10, 64)
+	var env struct {
+		Data storedUserRef `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.Data.UserID == "" {
+		return 0, realtime.ErrInvalidCommandResult
+	}
+	id, err := strconv.ParseInt(env.Data.UserID, 10, 64)
 	if err != nil || id <= 0 {
-		return nil, realtime.ErrInvalidCommandResult
+		return 0, realtime.ErrInvalidCommandResult
 	}
-	user := &db.User{ID: id, Username: dto.Username, Nickname: dto.Nickname}
-	if dto.Avatar != nil && *dto.Avatar != "" {
-		user.Avatar = sql.NullString{String: *dto.Avatar, Valid: true}
-	}
-	return user, nil
+	return id, nil
 }
 
 // generateActivationCode returns a random 16-character unpadded base32 code.

@@ -6,7 +6,26 @@ import (
 	"zephyr.vox/server/ce/internal/db"
 )
 
-// Response payloads for the authentication endpoints (Protocol v1).
+// Response payloads for the Protocol v2 authentication and account endpoints.
+
+// UserAccount is the canonical account-level user DTO returned by auth login,
+// /api/v2/me, /api/v2/me/avatar, and /api/v2/me/profile/sync.
+type UserAccount struct {
+	ID         string  `json:"id"`
+	AuthSource string  `json:"auth_source"`
+	Username   string  `json:"username"`
+	Nickname   string  `json:"nickname"`
+	Avatar     *string `json:"avatar"`
+	AvatarHash *string `json:"avatar_hash"`
+}
+
+// ServerSummary is one item returned by GET /api/v2/servers.
+type ServerSummary struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Icon     *string  `json:"icon"`
+	RoleKeys []string `json:"role_keys"`
+}
 
 type tokenResponse struct {
 	AccessToken       string `json:"access_token"`
@@ -16,21 +35,15 @@ type tokenResponse struct {
 	ServerTime        int64  `json:"server_time"`
 }
 
-type userResponse struct {
-	ID       string  `json:"id"`
-	Username string  `json:"username"`
-	Nickname string  `json:"nickname"`
-	Avatar   *string `json:"avatar"`
-}
-
 type loginResponse struct {
 	tokenResponse
-	User userResponse `json:"user"`
+	User UserAccount `json:"user"`
 }
 
 type inviteResponse struct {
 	ID        string `json:"id"`
 	RoleKey   string `json:"role_key"`
+	MaxUses   int64  `json:"max_uses"`
 	UsesLeft  int64  `json:"uses_left"`
 	ExpiresAt *int64 `json:"expires_at"`
 	CreatedAt int64  `json:"created_at"`
@@ -41,22 +54,51 @@ type inviteCreateResponse struct {
 	Invite inviteResponse `json:"invite"`
 }
 
-type meResponse struct {
-	userResponse
-	AuthSource  string   `json:"auth_source"`
-	Permissions []string `json:"permissions"`
-}
-
 type userDetailResponse struct {
-	userResponse
-	AuthSource  string   `json:"auth_source"`
+	UserAccount
 	Roles       []string `json:"roles"`
 	Banned      bool     `json:"banned"`
 	LastLoginAt *int64   `json:"last_login_at"`
 	CreatedAt   int64    `json:"created_at"`
 }
 
-// newUserDetailResponse converts a user and its roles into the admin response.
+// NewUserAccount converts a database user row into the canonical UserAccount DTO.
+func NewUserAccount(u *db.User) UserAccount {
+	var avatar *string
+	if u.Avatar.Valid && u.Avatar.String != "" {
+		v := u.Avatar.String
+		avatar = &v
+	}
+	var avatarHash *string
+	if u.AvatarHash.Valid && u.AvatarHash.String != "" {
+		v := u.AvatarHash.String
+		avatarHash = &v
+	}
+	return UserAccount{
+		ID:         strconv.FormatInt(u.ID, 10),
+		AuthSource: u.AuthSource,
+		Username:   u.Username,
+		Nickname:   u.Nickname,
+		Avatar:     avatar,
+		AvatarHash: avatarHash,
+	}
+}
+
+// newLoginResponse combines a freshly issued token pair and user account.
+func newLoginResponse(pair *TokenPair, u *db.User) loginResponse {
+	return loginResponse{
+		tokenResponse: tokenResponse{
+			AccessToken:       pair.AccessToken,
+			RefreshToken:      pair.RefreshToken,
+			AccessExpiresInMS: pair.AccessExpiresInMS,
+			AccessExpiresAt:   pair.AccessExpiresAt,
+			ServerTime:        pair.ServerTime,
+		},
+		User: NewUserAccount(u),
+	}
+}
+
+// newUserDetailResponse converts a user and its server roles into MemberDetail.
 func newUserDetailResponse(u *UserWithRoles) userDetailResponse {
 	var lastLoginAt *int64
 	if u.User.LastLoginAt.Valid {
@@ -68,31 +110,15 @@ func newUserDetailResponse(u *UserWithRoles) userDetailResponse {
 		roles = []string{}
 	}
 	return userDetailResponse{
-		userResponse: newUserResponse(u.User),
-		AuthSource:   u.User.AuthSource,
-		Roles:        roles,
-		Banned:       u.User.BannedAt.Valid,
-		LastLoginAt:  lastLoginAt,
-		CreatedAt:    u.User.CreatedAt,
+		UserAccount: NewUserAccount(u.User),
+		Roles:       roles,
+		Banned:      u.User.BannedAt.Valid,
+		LastLoginAt: lastLoginAt,
+		CreatedAt:   u.User.CreatedAt,
 	}
 }
 
-// newUserResponse converts a database user into its public response shape.
-func newUserResponse(u *db.User) userResponse {
-	var avatar *string
-	if u.Avatar.Valid && u.Avatar.String != "" {
-		v := u.Avatar.String
-		avatar = &v
-	}
-	return userResponse{
-		ID:       strconv.FormatInt(u.ID, 10),
-		Username: u.Username,
-		Nickname: u.Nickname,
-		Avatar:   avatar,
-	}
-}
-
-// newInviteResponse converts a database invite into its response shape.
+// newInviteResponse converts a database invite into its Protocol v2 wire DTO.
 func newInviteResponse(inv *db.Invite) inviteResponse {
 	var expiresAt *int64
 	if inv.ExpiresAt.Valid {
@@ -102,16 +128,9 @@ func newInviteResponse(inv *db.Invite) inviteResponse {
 	return inviteResponse{
 		ID:        strconv.FormatInt(inv.ID, 10),
 		RoleKey:   inv.RoleKey,
+		MaxUses:   inv.MaxUses,
 		UsesLeft:  inv.UsesLeft,
 		ExpiresAt: expiresAt,
 		CreatedAt: inv.CreatedAt,
 	}
-}
-
-// optionalInt64 returns nil for zero and a pointer for every other value.
-func optionalInt64(v int64) *int64 {
-	if v == 0 {
-		return nil
-	}
-	return &v
 }

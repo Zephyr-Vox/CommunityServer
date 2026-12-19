@@ -2,21 +2,22 @@ package realtime_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/db"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/snowflake"
 	"zephyr.vox/server/ce/internal/store"
 )
 
-func TestDurableIdempotencyCanonicalReplayAndEpochChange(t *testing.T) {
+func TestDurableIdempotencyCanonicalReplayAndRollback(t *testing.T) {
 	stores := newStores(t)
 	ctx := context.Background()
 	user, err := stores.Users.CreateUser(ctx, "alice", "hash", "Alice", nil)
@@ -31,23 +32,30 @@ func TestDurableIdempotencyCanonicalReplayAndEpochChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := realtime.HTTPCommandIdentity{
-		PrincipalID:   user.ID,
-		Method:        "POST",
-		RouteTemplate: "/api/v0/groups",
-		CanonicalDTO:  []byte(`{"position":1,"name":"General"}`),
-		PreconditionHeaders: []realtime.CanonicalField{
-			{Name: "If-Match", Value: `"server:1"`},
-		},
+	identity, err := realtime.NewHTTPCommandIdentity(
+		user.ID,
+		"POST",
+		"/api/v2/servers/:server_id/groups",
+		[]realtime.CanonicalField{{Name: "server_id", Value: testServerID}},
+		[]realtime.CanonicalField{{Name: "If-Match", Value: `"group:10:1"`}},
+		map[string]any{"position": 1, "name": "General"},
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
 	key := "durable-command-1"
+	if _, err := realtime.NewHTTPMutationCommand(identity, key); err != nil {
+		t.Fatalf("NewHTTPMutationCommand = %v", err)
+	}
+	body, err := realtime.CanonicalSuccessBody(map[string]any{"name": "General", "id": "10"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	result := realtime.CanonicalCommandResult{
-		CommandID:   42,
-		Status:      201,
-		Body:        []byte(`{"group":{"name":"General","id":"10"}}`),
-		Headers:     store.IdempotencyHeaders{ETag: `"group:10:1"`, Location: "/api/v0/groups/10", CacheControl: "no-store", Pragma: "no-cache"},
-		Checkpoint:  realtime.Checkpoint{StreamEpoch: testEpoch, GEID: 9},
-		StateCursor: "opaque-cursor",
+		CommandID: 42,
+		Status:    201,
+		Body:      body,
+		Headers:   store.IdempotencyHeaders{ETag: `"group:10:1"`, Location: "/api/v2/servers/" + testServerID + "/groups/10", CacheControl: "no-store", Pragma: "no-cache"},
 	}
 	tx, err := stores.BeginTx(ctx)
 	if err != nil {
@@ -67,24 +75,28 @@ func TestDurableIdempotencyCanonicalReplayAndEpochChange(t *testing.T) {
 	// Field and JSON object order cannot change the identity HMAC.
 	reordered := identity
 	reordered.CanonicalDTO = []byte(`{"name":"General","position":1}`)
-	reordered.PreconditionHeaders = []realtime.CanonicalField{{Name: "if-match", Value: `"server:1"`}}
-	replay, found, err := durable.Lookup(ctx, reordered, key, testEpoch)
+	reordered.PreconditionHeaders = []realtime.CanonicalField{{Name: "if-match", Value: `"group:10:1"`}}
+	replay, found, err := durable.Lookup(ctx, reordered, key)
 	if err != nil || !found {
 		t.Fatalf("lookup found=%t err=%v", found, err)
 	}
-	if replay.CommandID != 42 || replay.Status != 201 || string(replay.Body) != `{"group":{"id":"10","name":"General"}}` || replay.Headers.Location != result.Headers.Location || replay.Checkpoint != result.Checkpoint || replay.StateCursor != result.StateCursor || replay.SyncRequired {
-		t.Fatalf("same epoch replay = %+v", replay)
+	if replay.CommandID != 42 || replay.Status != 201 || string(replay.Body) != `{"code":"ok","data":{"id":"10","name":"General"}}` || replay.Headers.ETag != result.Headers.ETag || replay.Headers.Location != result.Headers.Location {
+		t.Fatalf("canonical replay = %+v", replay)
 	}
 
 	changed := reordered
 	changed.CanonicalDTO = []byte(`{"name":"Other","position":1}`)
-	if _, found, err := durable.Lookup(ctx, changed, key, testEpoch); !found || !errors.Is(err, realtime.ErrIdempotencyMismatch) {
+	if _, found, err := durable.Lookup(ctx, changed, key); !found || !errors.Is(err, realtime.ErrIdempotencyMismatch) {
 		t.Fatalf("identity mismatch found=%t err=%v", found, err)
 	}
-	otherEpoch := "ffeeddccbbaa99887766554433221100"
-	crossEpoch, found, err := durable.Lookup(ctx, reordered, key, otherEpoch)
-	if err != nil || !found || !crossEpoch.SyncRequired || crossEpoch.StateCursor != "" || crossEpoch.Checkpoint != (realtime.Checkpoint{}) || crossEpoch.Status != 201 || crossEpoch.Headers.ETag != result.Headers.ETag {
-		t.Fatalf("cross-epoch replay = %+v found=%t err=%v", crossEpoch, found, err)
+
+	mismatch := realtime.IdempotencyMismatchReplay()
+	var mismatchEnv api.ErrorEnvelope
+	if err := json.Unmarshal(mismatch.Body, &mismatchEnv); err != nil {
+		t.Fatal(err)
+	}
+	if mismatch.Status != 409 || mismatchEnv.Code != api.CodeIdempotencyMismatch || mismatchEnv.Retryable {
+		t.Fatalf("mismatch replay = %+v env = %+v", mismatch, mismatchEnv)
 	}
 
 	rollbackKey := "durable-command-2"
@@ -104,7 +116,7 @@ func TestDurableIdempotencyCanonicalReplayAndEpochChange(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := durable.Lookup(ctx, identity, rollbackKey, testEpoch); err != nil || found {
+	if _, found, err := durable.Lookup(ctx, identity, rollbackKey); err != nil || found {
 		t.Fatalf("rolled back result found=%t err=%v", found, err)
 	}
 
@@ -126,7 +138,7 @@ func TestDurableIdempotencyCanonicalReplayAndEpochChange(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	noContentReplay, found, err := durable.Lookup(ctx, identity, "durable-command-3", testEpoch)
+	noContentReplay, found, err := durable.Lookup(ctx, identity, "durable-command-3")
 	if err != nil || !found || noContentReplay.Status != 204 || string(noContentReplay.Body) != "null" {
 		t.Fatalf("no-content replay=%+v found=%t err=%v", noContentReplay, found, err)
 	}
@@ -151,14 +163,14 @@ func TestActivationIdempotencyUsesInstallationIdentityWithoutPlaintext(t *testin
 		InstallationID:     installation.InstallationID,
 		ActivationCodeHash: strings.Repeat("a", 64),
 		Method:             "POST",
-		RouteTemplate:      "/api/v0/admin/activate",
-		CanonicalDTO:       []byte(`{"username":"boss","password":"secret123","nickname":"Boss"}`),
+		RouteTemplate:      "/api/v2/admin/activate/local",
+		CanonicalDTO:       []byte(`{"username":"boss","password":"secret123","nickname":"Boss","device_id":"dev-1"}`),
 	}
 	key := "activation-key-0001"
 	result := realtime.ActivationCommandResult{
 		CommandID: 77,
-		Status:    200,
-		Body:      []byte(`{"user":{"id":"42","username":"boss","nickname":"Boss","avatar":""}}`),
+		Status:    201,
+		Body:      []byte(`{"user_id":"42","device_id":"dev-1"}`),
 	}
 	tx, err := stores.BeginTx(ctx)
 	if err != nil {
@@ -185,7 +197,7 @@ func TestActivationIdempotencyUsesInstallationIdentityWithoutPlaintext(t *testin
 		t.Fatalf("activation code mismatch found=%t err=%v", found, err)
 	}
 	changedPassword := identity
-	changedPassword.CanonicalDTO = []byte(`{"username":"boss","password":"other123","nickname":"Boss"}`)
+	changedPassword.CanonicalDTO = []byte(`{"username":"boss","password":"other123","nickname":"Boss","device_id":"dev-1"}`)
 	if _, found, err := durable.Lookup(ctx, changedPassword, key); !found || !errors.Is(err, realtime.ErrIdempotencyMismatch) {
 		t.Fatalf("activation request mismatch found=%t err=%v", found, err)
 	}
@@ -215,20 +227,17 @@ func TestRegistrationIdempotencyUsesDedicatedStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, "POST", "/api/v0/auth/register", map[string]string{
-		"username": "alice", "password": "secret123",
+	identity, err := realtime.NewRegistrationHTTPCommandIdentity(installation.InstallationID, "POST", "/api/v2/auth/local/register", map[string]string{
+		"username": "alice", "password": "secret123", "device_id": "dev-1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := "registration-key-01"
 	result := realtime.CanonicalCommandResult{
-		CommandID:   78,
-		Status:      201,
-		Body:        []byte(`{"user":{"username":"alice"}}`),
-		Headers:     store.IdempotencyHeaders{Location: "/api/v0/users/42"},
-		Checkpoint:  realtime.Checkpoint{StreamEpoch: testEpoch, GEID: 10},
-		StateCursor: "registration-cursor",
+		CommandID: 78,
+		Status:    201,
+		Body:      []byte(`{"user_id":"42","device_id":"dev-1"}`),
 	}
 	tx, err := stores.BeginTx(ctx)
 	if err != nil {
@@ -245,13 +254,13 @@ func TestRegistrationIdempotencyUsesDedicatedStore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replay, found, err := durable.Lookup(ctx, identity, key, testEpoch)
-	if err != nil || !found || replay.CommandID != result.CommandID || replay.StateCursor != result.StateCursor {
+	replay, found, err := durable.Lookup(ctx, identity, key)
+	if err != nil || !found || replay.CommandID != result.CommandID || replay.Status != 201 {
 		t.Fatalf("registration replay=%+v found=%t err=%v", replay, found, err)
 	}
 	changed := identity
-	changed.CanonicalDTO = []byte(`{"username":"alice","password":"different"}`)
-	if _, found, err := durable.Lookup(ctx, changed, key, testEpoch); !found || !errors.Is(err, realtime.ErrIdempotencyMismatch) {
+	changed.CanonicalDTO = []byte(`{"username":"alice","password":"different","device_id":"dev-1"}`)
+	if _, found, err := durable.Lookup(ctx, changed, key); !found || !errors.Is(err, realtime.ErrIdempotencyMismatch) {
 		t.Fatalf("registration identity mismatch found=%t err=%v", found, err)
 	}
 	if _, err := stores.ActivationIdempotency.Lookup(ctx, installation.InstallationID, key); !errors.Is(err, store.ErrNotFound) {
@@ -265,13 +274,13 @@ func TestRegistrationHTTPIdentityUsesDedicatedNamespace(t *testing.T) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	first, err := realtime.NewRegistrationHTTPCommandIdentity(installationID, "POST", "/api/v0/auth/register", request{
+	first, err := realtime.NewRegistrationHTTPCommandIdentity(installationID, "POST", "/api/v2/auth/local/register", request{
 		Username: "alice", Password: "secret123",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := realtime.NewRegistrationHTTPCommandIdentity(installationID, "POST", "/api/v0/auth/register", request{
+	second, err := realtime.NewRegistrationHTTPCommandIdentity(installationID, "POST", "/api/v2/auth/local/register", request{
 		Username: "alice", Password: "other123",
 	})
 	if err != nil {
@@ -291,132 +300,6 @@ func TestRegistrationHTTPIdentityUsesDedicatedNamespace(t *testing.T) {
 	}
 	if firstHMAC == secondHMAC {
 		t.Fatal("public request HMAC did not bind the DTO")
-	}
-}
-
-func TestRuntimeIdempotencyCacheCoalescesExpiresAndCapsPerUser(t *testing.T) {
-	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	cache := realtime.NewRuntimeIdempotencyCacheWithClock(func() time.Time { return now })
-	requestHMAC := strings.Repeat("a", 64)
-	key := "runtime-key-0001"
-	owner, err := cache.Claim(1, key, requestHMAC)
-	if err != nil || !owner.Owner() {
-		t.Fatalf("owner claim=%+v err=%v", owner, err)
-	}
-	waiter, err := cache.Claim(1, key, requestHMAC)
-	if err != nil || waiter.Owner() {
-		t.Fatalf("waiter claim=%+v err=%v", waiter, err)
-	}
-	completed := make(chan struct {
-		result realtime.RuntimeCommandResult
-		err    error
-	}, 1)
-	go func() {
-		result, waitErr := waiter.Wait(context.Background())
-		completed <- struct {
-			result realtime.RuntimeCommandResult
-			err    error
-		}{result, waitErr}
-	}()
-	result := runtimeResult(1)
-	if err := owner.Complete(result); err != nil {
-		t.Fatal(err)
-	}
-	got := <-completed
-	if got.err != nil || got.result.CommandID != 1 || string(got.result.Body) != `{"a":1,"b":2}` {
-		t.Fatalf("waiter result=%+v err=%v", got.result, got.err)
-	}
-	if _, err := cache.Claim(1, key, strings.Repeat("b", 64)); !errors.Is(err, realtime.ErrIdempotencyMismatch) {
-		t.Fatalf("mismatched runtime retry = %v", err)
-	}
-	now = now.Add(realtime.RuntimeIdempotencyTTL)
-	if cache.Len() != 0 {
-		t.Fatalf("expired runtime entries = %d", cache.Len())
-	}
-
-	for i := 0; i < realtime.MaxRuntimeIdempotencyRecordsPerUser; i++ {
-		entryKey := fmt.Sprintf("runtime-key-%04d", i)
-		claim, err := cache.Claim(1, entryKey, requestHMAC)
-		if err != nil || !claim.Owner() {
-			t.Fatalf("claim %d owner=%t err=%v", i, claim != nil && claim.Owner(), err)
-		}
-		if err := claim.Complete(runtimeResult(int64(i + 2))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if cache.Len() != realtime.MaxRuntimeIdempotencyRecordsPerUser {
-		t.Fatalf("per-user record count = %d", cache.Len())
-	}
-	if _, err := cache.Claim(1, "runtime-key-9999", requestHMAC); !errors.Is(err, realtime.ErrRuntimeIdempotencyFull) {
-		t.Fatalf("live per-user cap claim = %v, want ErrRuntimeIdempotencyFull", err)
-	}
-	oldest, err := cache.Claim(1, "runtime-key-0000", requestHMAC)
-	if err != nil || oldest.Owner() {
-		t.Fatalf("live oldest result was evicted: owner=%t err=%v", oldest != nil && oldest.Owner(), err)
-	}
-	replayed, err := oldest.Wait(context.Background())
-	if err != nil || replayed.CommandID != 2 {
-		t.Fatalf("oldest replay = %+v, err=%v", replayed, err)
-	}
-}
-
-func TestRuntimeIdempotencyGlobalCapPreservesLiveResults(t *testing.T) {
-	now := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	cache := realtime.NewRuntimeIdempotencyCacheWithClock(func() time.Time { return now })
-	requestHMAC := strings.Repeat("a", 64)
-	for index := 0; index < realtime.MaxRuntimeIdempotencyRecords; index++ {
-		principalID := int64(index/realtime.MaxRuntimeIdempotencyRecordsPerUser + 1)
-		key := fmt.Sprintf("global-key-%08d", index%realtime.MaxRuntimeIdempotencyRecordsPerUser)
-		claim, err := cache.Claim(principalID, key, requestHMAC)
-		if err != nil || !claim.Owner() {
-			t.Fatalf("global claim %d owner=%t err=%v", index, claim != nil && claim.Owner(), err)
-		}
-		if err := claim.Complete(runtimeResult(int64(index + 1))); err != nil {
-			t.Fatalf("complete global claim %d: %v", index, err)
-		}
-	}
-	if _, err := cache.Claim(10_000, "global-key-extra", requestHMAC); !errors.Is(err, realtime.ErrRuntimeIdempotencyFull) {
-		t.Fatalf("global cap claim = %v, want ErrRuntimeIdempotencyFull", err)
-	}
-	oldest, err := cache.Claim(1, "global-key-00000000", requestHMAC)
-	if err != nil || oldest.Owner() {
-		t.Fatalf("oldest global result was evicted: owner=%t err=%v", oldest != nil && oldest.Owner(), err)
-	}
-	result, err := oldest.Wait(context.Background())
-	if err != nil || result.CommandID != 1 {
-		t.Fatalf("oldest global replay=%+v err=%v", result, err)
-	}
-
-	now = now.Add(realtime.RuntimeIdempotencyTTL)
-	claim, err := cache.Claim(10_000, "global-key-extra", requestHMAC)
-	if err != nil || !claim.Owner() {
-		t.Fatalf("post-expiry global claim owner=%t err=%v", claim != nil && claim.Owner(), err)
-	}
-}
-
-func TestRuntimeIdempotencyJanitorReleasesExpiredResults(t *testing.T) {
-	start := time.Date(2026, 8, 19, 12, 0, 0, 0, time.UTC)
-	var now atomic.Int64
-	now.Store(start.UnixNano())
-	cache := realtime.NewRuntimeIdempotencyCacheWithClock(func() time.Time {
-		return time.Unix(0, now.Load())
-	})
-	claim, err := cache.Claim(1, "janitor-key-0001", strings.Repeat("a", 64))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := claim.Complete(runtimeResult(1)); err != nil {
-		t.Fatal(err)
-	}
-	stop := cache.StartJanitor(context.Background(), time.Millisecond)
-	defer stop()
-	now.Store(start.Add(realtime.RuntimeIdempotencyTTL).UnixNano())
-	deadline := time.Now().Add(time.Second)
-	for cache.Len() != 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if cache.Len() != 0 {
-		t.Fatalf("janitor left expired runtime entries = %d", cache.Len())
 	}
 }
 
@@ -449,10 +332,6 @@ func TestSequencerPersistsReservedResultWithDomainTransaction(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	cursorSigner, err := realtime.NewCursorSignerWithKey(testEpoch, []byte(strings.Repeat("c", 32)))
-	if err != nil {
-		t.Fatal(err)
-	}
 	requestSigner, err := realtime.NewRequestIdentitySigner([]byte(strings.Repeat("s", 32)))
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +343,8 @@ func TestSequencerPersistsReservedResultWithDomainTransaction(t *testing.T) {
 	identity := realtime.HTTPCommandIdentity{
 		PrincipalID:   user.ID,
 		Method:        "POST",
-		RouteTemplate: "/api/v0/groups",
+		RouteTemplate: "/api/v2/servers/:server_id/groups",
+		PathIDs:       []realtime.CanonicalField{{Name: "server_id", Value: testServerID}},
 		CanonicalDTO:  []byte(`{"name":"Reserved"}`),
 	}
 	key := "reserved-result-01"
@@ -494,27 +374,41 @@ func TestSequencerPersistsReservedResultWithDomainTransaction(t *testing.T) {
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			reserved, err := execution.Reserve(realtime.PublicationRequest{
-				Candidate: candidate,
-				Events: []realtime.StateEventTemplate{{
-					EventType: "group.created",
-					Scope:     realtime.Scope{Type: "server"},
-					Data:      []byte(fmt.Sprintf(`{"group_id":"%d"}`, group.ID)),
-				}},
-			})
+			etag, err := realtime.NumericEntityETag("group", group.ID, 1)
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			cursor, err := cursorSigner.Issue(user.ID, reserved.Checkpoint, reserved.Version.VisibilityEpoch(user.ID))
+			groupDTO := realtime.SnapshotGroup{
+				ID:         fmt.Sprint(group.ID),
+				Name:       "Reserved",
+				Position:   1,
+				Visibility: "public",
+				Version:    1,
+				ETag:       etag,
+			}
+			flatGroup, err := json.Marshal(groupDTO)
+			if err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			if _, err := execution.Reserve(realtime.PublicationRequest{
+				Candidate: candidate,
+				Events: []realtime.StateEventTemplate{{
+					EventType: "group.created",
+					Scope:     realtime.Scope{Type: "group", ID: group.ID},
+					Data:      flatGroup,
+				}},
+			}); err != nil {
+				return realtime.CommandOutput{}, err
+			}
+			body, err := realtime.CanonicalSuccessBody(groupDTO)
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
 			if err := durable.Save(ctx, txStores, identity, key, realtime.CanonicalCommandResult{
-				CommandID:   commandID,
-				Status:      201,
-				Body:        []byte(fmt.Sprintf(`{"group":{"id":"%d","name":"Reserved"}}`, group.ID)),
-				Checkpoint:  reserved.Checkpoint,
-				StateCursor: cursor,
+				CommandID: commandID,
+				Status:    201,
+				Body:      body,
+				Headers:   store.IdempotencyHeaders{ETag: etag},
 			}); err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -536,11 +430,11 @@ func TestSequencerPersistsReservedResultWithDomainTransaction(t *testing.T) {
 	if completion.CommandID == 0 || completion.Publication.Checkpoint.GEID != 1 {
 		t.Fatalf("completion = %+v", completion)
 	}
-	replay, found, err := durable.Lookup(ctx, identity, key, testEpoch)
+	replay, found, err := durable.Lookup(ctx, identity, key)
 	if err != nil || !found {
 		t.Fatalf("durable lookup found=%t err=%v", found, err)
 	}
-	if replay.CommandID != completion.CommandID || replay.Checkpoint != completion.Publication.Checkpoint || replay.StateCursor == "" {
+	if replay.CommandID != completion.CommandID || replay.Status != 201 || replay.Headers.ETag == "" {
 		t.Fatalf("durable replay = %+v completion=%+v", replay, completion)
 	}
 	if _, exists := publication.Capture().Version.Group(completion.Value.(int64)); !exists {
@@ -579,12 +473,12 @@ WITH RECURSIVE sequence(number) AS (
 )
 INSERT INTO command_idempotency (
     principal_id, idempotency_key, endpoint, request_hmac, command_id, status,
-    result_body, stream_epoch, geid, state_cursor, created_at, expires_at
+    result_body, created_at, expires_at
 )
-SELECT ?, printf('cap-fill-%08d', number), 'POST /cap', ?, number, 200,
-       '{}', ?, number, 'cursor', ?, ?
+SELECT ?, printf('cap-fill-%08d', number), 'POST /api/v2/cap', ?, number, 200,
+       '{"code":"ok","data":{}}', ?, ?
 FROM sequence;
-`, store.MaxCommandIdempotencyRecords, user.ID, strings.Repeat("a", 64), testEpoch, now, now+store.CommandIdempotencyTTL.Milliseconds()); err != nil {
+`, store.MaxCommandIdempotencyRecords, user.ID, strings.Repeat("a", 64), now, now+store.CommandIdempotencyTTL.Milliseconds()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -602,15 +496,5 @@ FROM sequence;
 	record, err := stores.Idempotency.Lookup(ctx, user.ID, "cap-fill-00000001")
 	if err != nil || record.CommandID != 1 {
 		t.Fatalf("oldest live record was evicted: record=%+v err=%v", record, err)
-	}
-}
-
-func runtimeResult(commandID int64) realtime.RuntimeCommandResult {
-	return realtime.RuntimeCommandResult{
-		CommandID:   commandID,
-		Status:      200,
-		Body:        []byte(`{"b":2,"a":1}`),
-		Checkpoint:  realtime.Checkpoint{StreamEpoch: testEpoch, GEID: uint64(commandID)},
-		StateCursor: "runtime-cursor",
 	}
 }

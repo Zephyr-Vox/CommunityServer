@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -98,6 +100,28 @@ func mapTicketErr(err error) error {
 	}
 }
 
+// peekUnverifiedTicketSub decodes the JWT payload segment of rawTicket without
+// verifying its signature to inspect the "sub" claim before invoking remote
+// single-use ticket verification.
+func peekUnverifiedTicketSub(rawTicket string) (string, bool) {
+	parts := strings.Split(rawTicket, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return "", false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+	var payload struct {
+		Sub string `json:"sub"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", false
+	}
+	sub := strings.TrimSpace(payload.Sub)
+	return sub, sub != ""
+}
+
 // resolveDisplayNickname chooses the nickname mirrored into users.nickname.
 func resolveDisplayNickname(profile zephyrpass.Profile) (username, nickname string) {
 	username = strings.TrimSpace(profile.Username)
@@ -131,12 +155,22 @@ func (s *ZephyrPassService) scheduleAvatarMirror(userID int64, cachedHash string
 // first sign-in (honoring registration_mode and invite codes), refreshes cached
 // profile fields on version advance, kicks pre-existing sessions if global
 // auth_version increased, and issues a local session token pair.
+//
+// On an invite_only server when inviteCode is empty, Login inspects the
+// unverified JWT sub claim before calling verifier.Verify so a first-time user
+// receives ErrInviteRequired without burning a single-use remote ticket.
 func (s *ZephyrPassService) Login(ctx context.Context, rawTicket, deviceID, inviteCode string) (*LoginResult, error) {
-	if !s.authMode.AllowsZephyrPass() {
+	if !s.authMode.AllowsZephyrPass() || s.verifier == nil {
 		return nil, ErrMethodDisabled
 	}
-	if s.verifier == nil {
-		return nil, ErrMethodDisabled
+	if s.regMode == RegistrationInviteOnly && normalizeCode(inviteCode) == "" {
+		if sub, ok := peekUnverifiedTicketSub(rawTicket); ok {
+			if _, err := s.stores.ZephyrPass.GetBySub(ctx, sub); errors.Is(err, store.ErrNotFound) {
+				return nil, ErrInviteRequired
+			} else if err != nil {
+				return nil, err
+			}
+		}
 	}
 	inst, err := s.stores.Installation.Get(ctx)
 	if err != nil {
@@ -261,7 +295,7 @@ func (s *ZephyrPassService) loginNewUser(
 ) (*LoginResult, error) {
 	var invite *db.Invite
 	roleKey := memberRole
-	if s.regMode == RegistrationInvite || s.regMode == RegistrationInviteOnly {
+	if s.regMode == RegistrationInviteOnly {
 		code := normalizeCode(inviteCode)
 		if code == "" {
 			return nil, ErrInviteRequired
@@ -366,12 +400,10 @@ func (s *ZephyrPassService) loginNewUser(
 
 // SyncProfile refreshes an online ZephyrPass user's cached profile using a
 // fresh single-use ticket (used silently by clients after profile edits on
-// ZephyrPass so zero-config servers reflect changes immediately).
+// ZephyrPass so zero-config servers reflect changes immediately). Local
+// accounts receive ErrManagedLocally.
 func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTicket string) (*db.User, error) {
-	if !s.authMode.AllowsZephyrPass() {
-		return nil, ErrMethodDisabled
-	}
-	if s.verifier == nil {
+	if !s.authMode.AllowsZephyrPass() || s.verifier == nil {
 		return nil, ErrMethodDisabled
 	}
 	user, err := s.stores.Users.GetUserByID(ctx, userID)
@@ -379,7 +411,7 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 		return nil, err
 	}
 	if user.AuthSource != store.AuthSourceZephyrPass {
-		return nil, ErrManagedExternally
+		return nil, ErrManagedLocally
 	}
 	acct, err := s.stores.ZephyrPass.GetByUserID(ctx, userID)
 	if err != nil {

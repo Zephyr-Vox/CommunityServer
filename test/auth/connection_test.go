@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
+
 	"zephyr.vox/server/ce/internal/auth"
 )
 
@@ -17,13 +19,13 @@ func TestConnectionAuthenticatorReservesVerifiedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claims, err := auth.ParseAccess(e.secret, login.AccessToken)
+	claims, err := auth.ParseAccess(e.secret, e.serverID, login.AccessToken)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	reserved := false
-	got, err := auth.NewConnectionAuthenticator(e.secret, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, login.AccessToken, func(identity auth.ConnectionAuth) error {
+	got, err := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, login.AccessToken, func(identity auth.ConnectionAuth) error {
 		reserved = true
 		if identity.UserID != u.ID || identity.LoginSessionID != claims.LoginSessionID {
 			t.Fatalf("reservation identity = %+v, want user %d session %d", identity, u.ID, claims.LoginSessionID)
@@ -44,10 +46,40 @@ func TestConnectionAuthenticatorReservesVerifiedSession(t *testing.T) {
 	}
 }
 
+func TestConnectionAuthenticatorRejectsStrictExpiryAndWrongIssuer(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.createUser(t, "alice", "secret123", "member")
+	login, err := e.svc.Login(ctx, "alice", "secret123", "desktop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := auth.ParseAccess(e.secret, e.serverID, login.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get)
+
+	// Wrong issuer is rejected immediately.
+	wrongIssToken, err := auth.SignAccess(e.secret, "00000000000000000000000000000000", u.ID, u.AuthVersion, claims.LoginSessionID, time.Hour, time.UnixMilli(e.clock.get()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authenticator.Authenticate(ctx, wrongIssToken, func(auth.ConnectionAuth) error { return nil }); err == nil {
+		t.Fatal("Authenticate must reject token with wrong issuer")
+	}
+
+	// Strict expiry: advancing clock to exact exp (zero leeway) rejects with jwt.ErrTokenExpired.
+	e.clock.set(claims.ExpiresAt.Time.UnixMilli())
+	if _, err := authenticator.Authenticate(ctx, login.AccessToken, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, jwt.ErrTokenExpired) {
+		t.Fatalf("Authenticate at exact exp = %v, want jwt.ErrTokenExpired", err)
+	}
+}
+
 func TestConnectionAuthenticatorRejectsDeletedOrExpiredSession(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	e.createUser(t, "alice", "secret123", "member")
+	u := e.createUser(t, "alice", "secret123", "member")
 	login, err := e.svc.Login(ctx, "alice", "secret123", "desktop")
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +88,7 @@ func TestConnectionAuthenticatorRejectsDeletedOrExpiredSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authenticator := auth.NewConnectionAuthenticator(e.secret, e.principals, e.stores.Sessions, e.clock.get)
+	authenticator := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get)
 	if err := e.stores.Sessions.Delete(ctx, session.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -64,16 +96,20 @@ func TestConnectionAuthenticatorRejectsDeletedOrExpiredSession(t *testing.T) {
 		t.Fatalf("deleted session authentication = %v, want ErrLoginSessionInvalid", err)
 	}
 
-	login, err = e.svc.Login(ctx, "alice", "secret123", "laptop")
+	// Create a session expiring before the access token so ParseAccessStrict passes
+	// while the login session expiry check triggers ErrLoginSessionInvalid.
+	shortExpiry := e.clock.get() + (5 * time.Minute).Milliseconds()
+	shortSession, err := e.stores.Sessions.Upsert(ctx, u.ID, "laptop", sha256Hex("short-refresh"), shortExpiry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err = e.stores.Sessions.GetByTokenHash(ctx, sha256Hex(login.RefreshToken))
+	e.principals.Invalidate(u.ID)
+	longAccess, err := auth.SignAccess(e.secret, e.serverID, u.ID, u.AuthVersion, shortSession.ID, time.Hour, time.UnixMilli(e.clock.get()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.clock.set(session.ExpiresAt)
-	if _, err := authenticator.Authenticate(ctx, login.AccessToken, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, auth.ErrLoginSessionInvalid) {
+	e.clock.set(shortSession.ExpiresAt)
+	if _, err := authenticator.Authenticate(ctx, longAccess, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, auth.ErrLoginSessionInvalid) {
 		t.Fatalf("expired session authentication = %v, want ErrLoginSessionInvalid", err)
 	}
 }
@@ -83,15 +119,15 @@ func TestConnectionAuthenticatorRejectsMismatchedSession(t *testing.T) {
 	ctx := context.Background()
 	alice := e.createUser(t, "alice", "secret123", "member")
 	bob := e.createUser(t, "bob", "secret123", "member")
-	session, err := e.stores.Sessions.Upsert(ctx, bob.ID, "desktop", "token-hash", e.clock.get()+int64(time.Hour/time.Millisecond))
+	session, err := e.stores.Sessions.Upsert(ctx, bob.ID, "desktop", "token-hash", e.clock.get()+time.Hour.Milliseconds())
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := auth.SignAccess(e.secret, alice.ID, alice.AuthVersion, session.ID, time.Hour, time.UnixMilli(e.clock.get()))
+	token, err := auth.SignAccess(e.secret, e.serverID, alice.ID, alice.AuthVersion, session.ID, time.Hour, time.UnixMilli(e.clock.get()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := auth.NewConnectionAuthenticator(e.secret, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, token, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, auth.ErrLoginSessionInvalid) {
+	if _, err := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, token, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, auth.ErrLoginSessionInvalid) {
 		t.Fatalf("mismatched session authentication = %v, want ErrLoginSessionInvalid", err)
 	}
 }
@@ -111,7 +147,7 @@ func TestConnectionAuthenticatorRejectsRevokedAndBannedUsers(t *testing.T) {
 	if err := e.svc.ChangePassword(ctx, u.ID, hash); err != nil {
 		t.Fatal(err)
 	}
-	authenticator := auth.NewConnectionAuthenticator(e.secret, e.principals, e.stores.Sessions, e.clock.get)
+	authenticator := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get)
 	if _, err := authenticator.Authenticate(ctx, login.AccessToken, func(auth.ConnectionAuth) error { return nil }); !errors.Is(err, auth.ErrTokenRevoked) {
 		t.Fatalf("revoked token authentication = %v, want ErrTokenRevoked", err)
 	}
@@ -142,7 +178,7 @@ func TestConnectionAuthenticatorKeepsBarrierThroughReservation(t *testing.T) {
 	release := make(chan struct{})
 	authenticated := make(chan error, 1)
 	go func() {
-		_, err := auth.NewConnectionAuthenticator(e.secret, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, login.AccessToken, func(auth.ConnectionAuth) error {
+		_, err := auth.NewConnectionAuthenticator(e.secret, e.serverID, e.principals, e.stores.Sessions, e.clock.get).Authenticate(ctx, login.AccessToken, func(auth.ConnectionAuth) error {
 			close(reserved)
 			<-release
 			return nil

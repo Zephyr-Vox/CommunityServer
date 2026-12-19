@@ -86,9 +86,9 @@ type Gate interface {
 	AcquireVoiceRelayGate(userID int64) func()
 }
 
-// Sender writes one already validated media payload to a target UDP session.
+// Sender writes one already validated ZVX2 media payload to a target UDP session.
 type Sender interface {
-	Send(id [16]byte, channelType uint8, speakerID int64, channelSeq uint16, payload []byte) error
+	Send(id [16]byte, header protocol.MediaHeader, speakerID int64, payload []byte) error
 }
 
 // CapabilitiesResolver supplies the protocol channel registry without making
@@ -192,7 +192,7 @@ func (r *Relay) Handle(frame protocol.InboundFrame) {
 		r.intervalDroppedNoAuthority.Add(1)
 		return
 	}
-	caps, ok := r.cfg.Capabilities.Lookup(frame.ChannelType)
+	caps, ok := r.cfg.Capabilities.Lookup(frame.Media.StreamType)
 	if !ok || caps.MuteKind == "" {
 		r.droppedInvalidChannel.Add(1)
 		r.intervalDroppedInvalidChannel.Add(1)
@@ -206,8 +206,8 @@ func (r *Relay) Handle(frame protocol.InboundFrame) {
 		}
 		return
 	}
-	shard := ShardFor(source.UserID, frame.ChannelType)
-	if !r.queue.Enqueue(shard, Frame{Source: source, ChannelType: frame.ChannelType, ChannelSeq: frame.ChannelSeq, TransportSeq: frame.TransportSeq, Payload: frame.Payload}) {
+	shard := ShardFor(source.UserID, frame.Media.StreamType)
+	if !r.queue.Enqueue(shard, Frame{Source: source, Media: frame.Media, TransportSeq: frame.TransportSeq, Payload: frame.Payload}) {
 		r.droppedOverload.Add(1)
 		r.intervalDroppedOverload.Add(1)
 		if r.cfg.OnSessionDrop != nil {
@@ -396,7 +396,7 @@ func (r *Relay) process(frame Frame) {
 		r.intervalDroppedStaleAuthority.Add(1)
 		return
 	}
-	if r.cfg.MuteResolver(frame.Source, frame.ChannelType) {
+	if r.cfg.MuteResolver(frame.Source, frame.Media.StreamType) {
 		release()
 		r.droppedMuted.Add(1)
 		r.intervalDroppedMuted.Add(1)
@@ -421,7 +421,7 @@ func (r *Relay) process(frame Frame) {
 			break
 		}
 		fanout++
-		if err := r.cfg.Sender.Send(member.SessionID, frame.ChannelType, frame.Source.UserID, frame.ChannelSeq, frame.Payload); err != nil {
+		if err := r.cfg.Sender.Send(member.SessionID, frame.Media, frame.Source.UserID, frame.Payload); err != nil {
 			r.sendErrors.Add(1)
 			r.intervalSendErrors.Add(1)
 			continue

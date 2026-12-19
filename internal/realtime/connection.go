@@ -177,12 +177,14 @@ type VoiceAuthorityStateStage struct {
 }
 
 // VoiceAuthorityAttachStage is an unpublished same-device voice.attach claim
-// transitioning a detached authority back to attached on owner.
+// transitioning a detached authority back to attached on owner, optionally
+// reconciling voluntary mute/deafen state atomically on reattach.
 type VoiceAuthorityAttachStage struct {
 	coordinator *ConnectionCoordinator
 	owner       ControlConnectionRef
 	expected    VoiceAuthority
 	generation  uint64
+	selfState   *VoiceSelfState
 }
 
 // VoiceAuthorityCommit is the immutable work returned by a successful staged
@@ -516,7 +518,7 @@ func (c *ConnectionCoordinator) ReserveConnectWithOptions(userID, loginSessionID
 	user.mu.Lock()
 	if replacesID != [16]byte{} {
 		if old := user.connections[replacesID]; old != nil && old.ref.UserID == userID && old.ref.LoginSessionID == loginSessionID && old.state != ConnectionClosing {
-			replacePlan, hasReplacePlan = c.beginDisconnectLocked(user, old.ref, websocketCloseLiveness, "replaced", false)
+			replacePlan, hasReplacePlan = c.beginDisconnectLocked(user, old.ref, websocketCloseSync, "replaced", false)
 			if hasReplacePlan {
 				c.releaseAdmissionLocked(user, old)
 			}
@@ -894,8 +896,9 @@ func (s *VoiceAuthorityStateStage) ApplyForPublicationWithGate() (VoiceAuthority
 }
 
 // StageVoiceAttach validates a same-device voice.attach claim for a currently
-// detached authority without mutating runtime state.
-func (c *ConnectionCoordinator) StageVoiceAttach(owner ControlConnectionRef, expected VoiceAuthority) (*VoiceAuthorityAttachStage, error) {
+// detached authority without mutating runtime state. When selfState is non-nil,
+// voluntary mute/deafen preferences are reconciled atomically on reattach.
+func (c *ConnectionCoordinator) StageVoiceAttach(owner ControlConnectionRef, expected VoiceAuthority, selfState *VoiceSelfState) (*VoiceAuthorityAttachStage, error) {
 	if c == nil || !validConnectionRef(owner) || !expected.Valid() || expected.UserID != owner.UserID {
 		return nil, ErrVoiceAuthorityPrecondition
 	}
@@ -909,11 +912,17 @@ func (c *ConnectionCoordinator) StageVoiceAttach(owner ControlConnectionRef, exp
 	if !user.connectionActiveLocked(owner) || !sameVoiceAuthority(user.voice, &expected) {
 		return nil, ErrVoiceAuthorityPrecondition
 	}
+	var clonedState *VoiceSelfState
+	if selfState != nil {
+		n := selfState.Normalized()
+		clonedState = &n
+	}
 	return &VoiceAuthorityAttachStage{
 		coordinator: c,
 		owner:       owner,
 		expected:    expected,
 		generation:  user.nextVoice + 1,
+		selfState:   clonedState,
 	}, nil
 }
 
@@ -932,6 +941,10 @@ func (s *VoiceAuthorityAttachStage) ProposedAuthority() (VoiceAuthority, error) 
 	if s.owner.DeviceID != "" {
 		proposed.DeviceID = s.owner.DeviceID
 	}
+	if s.selfState != nil {
+		proposed.SelfMuted = s.selfState.SelfMuted
+		proposed.SelfDeafened = s.selfState.SelfDeafened
+	}
 	if !proposed.Valid() {
 		return VoiceAuthority{}, ErrVoiceAuthorityPrecondition
 	}
@@ -939,8 +952,8 @@ func (s *VoiceAuthorityAttachStage) ProposedAuthority() (VoiceAuthority, error) 
 }
 
 // ApplyForPublicationWithGate atomically transfers a detached authority back to
-// s.owner while canceling its detach grace timer. Caller holds the per-user
-// relay gate before entering StatePublication.
+// s.owner while canceling its detach grace timer and applying any requested
+// mute/deafen reconciliation.
 func (s *VoiceAuthorityAttachStage) ApplyForPublicationWithGate(manager *protocol.Manager) (VoiceAuthorityCommit, error) {
 	if s == nil || s.coordinator == nil || manager == nil || !validConnectionRef(s.owner) {
 		return VoiceAuthorityCommit{}, ErrVoiceAuthorityPrecondition
@@ -967,6 +980,10 @@ func (s *VoiceAuthorityAttachStage) ApplyForPublicationWithGate(manager *protoco
 	current.DetachExpiresAt = 0
 	if s.owner.DeviceID != "" {
 		current.DeviceID = s.owner.DeviceID
+	}
+	if s.selfState != nil {
+		current.SelfMuted = s.selfState.SelfMuted
+		current.SelfDeafened = s.selfState.SelfDeafened
 	}
 	user.voice = &current
 	user.voiceTombstone = nil
@@ -1022,7 +1039,7 @@ func (s *VoiceAuthorityStage) Apply(manager *protocol.Manager) (VoiceAuthorityCo
 	if commit.Release != nil {
 		commit.Release()
 	}
-	s.coordinator.notifyVoiceAuthority(commit.Previous, &commit.Current, "session_replaced")
+	s.coordinator.notifyVoiceAuthority(commit.Previous, &commit.Current, "replaced")
 	return commit, nil
 }
 
@@ -1251,7 +1268,7 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 		if user.voiceTombstone == nil || user.voiceTombstone.authority != expected {
 			return VoiceAuthority{}, false, nil, nil, nil
 		}
-		drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
+		drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID, VoiceRevocationReason(reason))
 		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 			return VoiceAuthority{}, false, nil, nil, err
 		}
@@ -1271,7 +1288,7 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 		releaseOnReturn = false
 		return removed, true, returnDrain, cleanup, nil
 	}
-	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID)
+	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID, VoiceRevocationReason(reason))
 	if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 		return VoiceAuthority{}, false, nil, nil, err
 	}
@@ -1352,13 +1369,13 @@ func (c *ConnectionCoordinator) expireDetachedVoice(expected VoiceAuthority) {
 	removed := *user.voice
 	user.voice = nil
 	user.voiceDetachTimer = nil
-	user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: "detach_timeout"}
+	user.voiceTombstone = &voiceAuthorityTombstone{authority: removed, reason: "expired"}
 	user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "expired")
 	user.updateVoicePinLocked()
 	plan := connectionClosePlan{
-		reason:         "detach_timeout",
+		reason:         "expired",
 		voiceAuthority: &removed,
-		voiceReason:    "detach_timeout",
+		voiceReason:    "expired",
 	}
 	if stop := c.voiceAuthorityStop.Load(); stop != nil {
 		plan.voiceAuthorityStop = stop.stop
@@ -1623,7 +1640,7 @@ func (c *ConnectionCoordinator) shouldDetachVoice(statusCode int, reason string,
 		return false
 	}
 	switch statusCode {
-	case websocketCloseExpired, websocketCloseSync, websocketCloseSlow, websocketCloseOverloaded, websocketCloseLiveness:
+	case websocketCloseExpired, websocketCloseBackpressure, websocketCloseSync:
 		return reason != "normal_closure"
 	default:
 		return false
@@ -1637,7 +1654,7 @@ func isImmediateOfflineClose(statusCode int, reason string) bool {
 		return true
 	}
 	switch statusCode {
-	case 1000, websocketCloseRevoked, websocketCloseShutdown:
+	case 1000, websocketCloseShutdown, websocketCloseRevoked:
 		return true
 	default:
 		return false
@@ -1649,7 +1666,7 @@ func outcomeForReason(reason string) string {
 	switch reason {
 	case "left":
 		return ""
-	case "udp_timeout", "detach_timeout":
+	case "expired", "udp_timeout", "detach_timeout":
 		return "expired"
 	default:
 		return "revoked"

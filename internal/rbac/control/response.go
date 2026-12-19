@@ -9,9 +9,9 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// Response DTOs for the RBAC control-plane endpoints (Protocol v1).
-// All 63-bit IDs and versions are encoded as decimal JSON strings, and guarded
-// resources embed their strong ETag directly in the DTO.
+// Response DTOs for the Protocol v2 RBAC control-plane endpoints.
+// All 63-bit Snowflake IDs are encoded as decimal JSON strings, bounded
+// entity versions are JSON integers, and guarded resources embed their ETag.
 
 type roleResponse struct {
 	Key         string `json:"key"`
@@ -21,21 +21,16 @@ type roleResponse struct {
 	Immutable   bool   `json:"immutable"`
 	CreatedAt   int64  `json:"created_at"`
 	UpdatedAt   int64  `json:"updated_at"`
-	Version     string `json:"version"`
+	Version     int64  `json:"version"`
 	ETag        string `json:"etag"`
 }
 
-type bindingScopeResponse struct {
-	Type string  `json:"type"`
-	ID   *string `json:"id,omitempty"`
-}
-
 type bindingResponse struct {
-	ID        string               `json:"id"`
-	UserID    string               `json:"user_id"`
-	RoleKey   string               `json:"role_key"`
-	Scope     bindingScopeResponse `json:"scope"`
-	CreatedAt int64                `json:"created_at"`
+	ID        string            `json:"id"`
+	UserID    string            `json:"user_id"`
+	RoleKey   string            `json:"role_key"`
+	Scope     realtime.ScopeDTO `json:"scope"`
+	CreatedAt int64             `json:"created_at"`
 }
 
 type ownerTransferResponse struct {
@@ -43,22 +38,17 @@ type ownerTransferResponse struct {
 	NewOwnerID      string `json:"new_owner_id"`
 }
 
-type configScopeResponse struct {
-	Type string  `json:"type"`
-	ID   *string `json:"id,omitempty"`
-}
-
 type permissionConfigResponse struct {
-	Scope         configScopeResponse `json:"scope"`
+	Scope         realtime.ScopeDTO   `json:"scope"`
 	Local         map[string][]string `json:"local"`
-	LocalVersion  *string             `json:"local_version"`
-	Source        configScopeResponse `json:"source"`
-	SourceVersion string              `json:"source_version"`
+	LocalVersion  *int64              `json:"local_version"`
+	Source        realtime.ScopeDTO   `json:"source"`
+	SourceVersion int64               `json:"source_version"`
 	Effective     map[string][]string `json:"effective"`
 	ETag          string              `json:"etag"`
 }
 
-// newRoleResponse converts a persisted role to its public control-plane DTO.
+// newRoleResponse converts a persisted role to its Protocol v2 control-plane DTO.
 func newRoleResponse(role *db.Role) roleResponse {
 	etag, _ := realtime.EntityETag("role", role.Key, role.Version)
 	return roleResponse{
@@ -69,28 +59,26 @@ func newRoleResponse(role *db.Role) roleResponse {
 		Immutable:   role.Immutable == 1,
 		CreatedAt:   role.CreatedAt,
 		UpdatedAt:   role.UpdatedAt,
-		Version:     strconv.FormatInt(role.Version, 10),
+		Version:     role.Version,
 		ETag:        etag,
 	}
 }
 
-// newBindingResponse converts a persisted binding to its public DTO.
+// newBindingResponse converts a persisted binding to its Protocol v2 DTO.
 func newBindingResponse(binding *db.UserRoleBinding) bindingResponse {
-	var scopeID *string
+	var scopeID string
 	if binding.GroupID.Valid {
-		s := strconv.FormatInt(binding.GroupID.Int64, 10)
-		scopeID = &s
+		scopeID = strconv.FormatInt(binding.GroupID.Int64, 10)
 	}
 	if binding.ChannelID.Valid {
-		s := strconv.FormatInt(binding.ChannelID.Int64, 10)
-		scopeID = &s
+		scopeID = strconv.FormatInt(binding.ChannelID.Int64, 10)
 	}
 	return bindingResponse{
 		ID:      strconv.FormatInt(binding.ID, 10),
 		UserID:  strconv.FormatInt(binding.UserID, 10),
 		RoleKey: binding.RoleKey,
-		Scope: bindingScopeResponse{
-			Type: binding.ScopeType,
+		Scope: realtime.ScopeDTO{
+			Kind: binding.ScopeType,
 			ID:   scopeID,
 		},
 		CreatedAt: binding.CreatedAt,
@@ -98,16 +86,16 @@ func newBindingResponse(binding *db.UserRoleBinding) bindingResponse {
 }
 
 // newPermissionConfigResponse converts local/effective config rows and their
-// computed ETag to the public control-plane shape.
+// computed ETag to the Protocol v2 control-plane shape.
 func newPermissionConfigResponse(config *store.EffectiveConfig, etag string) (permissionConfigResponse, error) {
 	effective, err := decodePermissionConfig(config.Source.Config)
 	if err != nil {
 		return permissionConfigResponse{}, err
 	}
 	response := permissionConfigResponse{
-		Scope:         newConfigScopeResponse(config.Scope.Type, config.Scope.ID),
-		Source:        newConfigScopeResponseFromRow(config.Source),
-		SourceVersion: strconv.FormatInt(config.Source.Version, 10),
+		Scope:         newScopeDTO(config.Scope.Type, config.Scope.ID),
+		Source:        newScopeDTOFromConfigRow(config.Source),
+		SourceVersion: config.Source.Version,
 		Effective:     effective,
 		ETag:          etag,
 	}
@@ -116,34 +104,33 @@ func newPermissionConfigResponse(config *store.EffectiveConfig, etag string) (pe
 		if err != nil {
 			return permissionConfigResponse{}, err
 		}
-		version := strconv.FormatInt(config.Local.Version, 10)
+		version := config.Local.Version
 		response.Local = local
 		response.LocalVersion = &version
 	}
 	return response, nil
 }
 
-// newConfigScopeResponseFromRow converts a persisted config row's scope.
-func newConfigScopeResponseFromRow(config db.ScopePermissionConfig) configScopeResponse {
+// newScopeDTOFromConfigRow converts a persisted config row's scope.
+func newScopeDTOFromConfigRow(config db.ScopePermissionConfig) realtime.ScopeDTO {
 	if config.GroupID.Valid {
 		id := config.GroupID.Int64
-		return newConfigScopeResponse(config.ScopeType, &id)
+		return newScopeDTO(config.ScopeType, &id)
 	}
 	if config.ChannelID.Valid {
 		id := config.ChannelID.Int64
-		return newConfigScopeResponse(config.ScopeType, &id)
+		return newScopeDTO(config.ScopeType, &id)
 	}
-	return newConfigScopeResponse(config.ScopeType, nil)
+	return newScopeDTO(config.ScopeType, nil)
 }
 
-// newConfigScopeResponse converts a scope type and optional ID to its DTO.
-func newConfigScopeResponse(scopeType string, id *int64) configScopeResponse {
-	var wireID *string
-	if id != nil {
-		s := strconv.FormatInt(*id, 10)
-		wireID = &s
+// newScopeDTO converts a scope kind and optional ID into realtime.ScopeDTO.
+func newScopeDTO(scopeKind string, id *int64) realtime.ScopeDTO {
+	dto := realtime.ScopeDTO{Kind: scopeKind}
+	if id != nil && scopeKind != "server" {
+		dto.ID = strconv.FormatInt(*id, 10)
 	}
-	return configScopeResponse{Type: scopeType, ID: wireID}
+	return dto
 }
 
 // decodePermissionConfig decodes canonical persisted JSON for API output.

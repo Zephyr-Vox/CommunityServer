@@ -8,6 +8,7 @@ SELECT
     u.username,
     u.nickname,
     u.avatar,
+    u.avatar_hash,
     u.auth_version,
     u.banned_at,
     u.last_login_at,
@@ -22,8 +23,8 @@ WHERE u.auth_source = 'local' AND u.username = ? COLLATE NOCASE;
 SELECT password_hash FROM local_credentials WHERE user_id = ?;
 
 -- name: CreateUser :one
-INSERT INTO users (id, auth_source, username, nickname, avatar, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO users (id, auth_source, username, nickname, avatar, avatar_hash, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 RETURNING *;
 
 -- name: CreateLocalCredential :exec
@@ -44,7 +45,7 @@ RETURNING *;
 
 -- name: SetUserAvatar :one
 UPDATE users
-SET avatar = ?, updated_at = ?
+SET avatar = ?, avatar_hash = ?, updated_at = ?
 WHERE id = ?
 RETURNING *;
 
@@ -70,8 +71,9 @@ WHERE id = ?;
 
 -- name: ListUsers :many
 SELECT * FROM users
-ORDER BY created_at DESC
-LIMIT ? OFFSET ?;
+WHERE (sqlc.arg(cursor_id) = 0 OR id < sqlc.arg(cursor_id))
+ORDER BY id DESC
+LIMIT sqlc.arg(limit);
 
 -- name: ListAllUsers :many
 SELECT * FROM users

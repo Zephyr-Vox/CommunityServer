@@ -44,7 +44,7 @@ func TestRelayReleasesGateBeforeUDPSend(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = r.Close(context.Background()) })
 
-	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, ChannelType: 1, Payload: []byte{1, 2}})
+	r.Handle(protocol.InboundFrame{UserID: source.UserID, SessionID: source.SessionID, Media: testMediaHeader(1, 1), Payload: []byte{1, 2}})
 
 	select {
 	case <-blocking.started:
@@ -73,7 +73,7 @@ type blockingSendSender struct {
 	release chan struct{}
 }
 
-func (s *blockingSendSender) Send([16]byte, uint8, int64, uint16, []byte) error {
+func (s *blockingSendSender) Send([16]byte, protocol.MediaHeader, int64, []byte) error {
 	close(s.started)
 	<-s.release
 	return nil

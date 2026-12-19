@@ -14,19 +14,25 @@ import (
 )
 
 // TestCursorSignerFromSecretDetectsEpochChangedAcrossRestart proves that a
-// stable HKDF-derived cursor key lets a restarted process authenticate a prior
-// epoch's cursor and return ErrCursorEpoch ("epoch_changed") instead of
-// ErrInvalidCursor.
+// stable Protocol v2 HKDF-derived cursor key lets a restarted process
+// authenticate a prior epoch's cursor and return ErrCursorEpoch
+// ("epoch_changed"), while strictly rejecting cross-server cursors with
+// ErrCursorServer and tampered cursors with ErrInvalidCursor.
 func TestCursorSignerFromSecretDetectsEpochChangedAcrossRestart(t *testing.T) {
 	secret := []byte("super-secret-installation-jwt-key-32b")
 	epoch1 := "11111111111111111111111111111111"
 	epoch2 := "22222222222222222222222222222222"
+	otherServerID := "00000000000000000000000000000099"
 
-	signer1, err := realtime.NewCursorSignerFromSecret(epoch1, secret)
+	signer1, err := realtime.NewCursorSignerFromSecret(testServerID, epoch1, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer2, err := realtime.NewCursorSignerFromSecret(epoch2, secret)
+	signer2, err := realtime.NewCursorSignerFromSecret(testServerID, epoch2, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherServerSigner, err := realtime.NewCursorSignerFromSecret(otherServerID, epoch1, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,14 +41,24 @@ func TestCursorSignerFromSecretDetectsEpochChangedAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := signer2.Parse(42, cursor); !errors.Is(err, realtime.ErrCursorEpoch) {
+	parsed, err := signer1.Parse(42, testServerID, cursor)
+	if err != nil || parsed.ServerID != testServerID || parsed.Checkpoint.GEID != 99 || parsed.VisibilityEpoch != 3 {
+		t.Fatalf("Parse valid cursor = (%+v, %v)", parsed, err)
+	}
+	if _, err := signer2.Parse(42, testServerID, cursor); !errors.Is(err, realtime.ErrCursorEpoch) {
 		t.Fatalf("Parse across restart epoch = %v, want ErrCursorEpoch", err)
+	}
+	if _, err := otherServerSigner.Parse(42, otherServerID, cursor); !errors.Is(err, realtime.ErrCursorServer) {
+		t.Fatalf("Parse across servers = %v, want ErrCursorServer", err)
+	}
+	if _, err := signer1.Parse(42, otherServerID, cursor); !errors.Is(err, realtime.ErrCursorServer) {
+		t.Fatalf("Parse with mismatched expected serverID = %v, want ErrCursorServer", err)
 	}
 	tampered := cursor[:len(cursor)-1] + "A"
 	if tampered == cursor {
 		tampered = cursor[:len(cursor)-1] + "B"
 	}
-	if _, err := signer2.Parse(42, tampered); !errors.Is(err, realtime.ErrInvalidCursor) {
+	if _, err := signer2.Parse(42, testServerID, tampered); !errors.Is(err, realtime.ErrInvalidCursor) {
 		t.Fatalf("Parse tampered cursor = %v, want ErrInvalidCursor", err)
 	}
 }
@@ -68,7 +84,7 @@ func TestPrivateAndInvisiblePresenceUpdatesAreUserTargeted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer, err := realtime.NewCursorSigner(testEpoch)
+	signer, err := realtime.NewCursorSigner(testServerID, testEpoch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,10 +128,10 @@ func TestPrivateAndInvisiblePresenceUpdatesAreUserTargeted(t *testing.T) {
 	}
 	aliceConn := newSyncConnectionRecorder(1, 1)
 	bobConn := newSyncConnectionRecorder(2, 1)
-	if _, err := strategy.OnHello(aliceConn, 1, snapAlice.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(aliceConn, 1, "sub-alice-000001", testServerID, snapAlice.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := strategy.OnHello(bobConn, 1, snapBob.Cursor); err != nil {
+	if _, err := strategy.OnSubscribe(bobConn, 1, "sub-bob-00000001", testServerID, snapBob.Cursor, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Make Alice online before testing private activity & invisible transitions.
@@ -137,16 +153,38 @@ func TestPrivateAndInvisiblePresenceUpdatesAreUserTargeted(t *testing.T) {
 	if len(aliceConn.Batches()) != aliceBaseline+1 {
 		t.Fatalf("alice batches after private activity = %d, want %d", len(aliceConn.Batches()), aliceBaseline+1)
 	}
+	var privateFrame realtime.WSFrame
+	if err := json.Unmarshal(aliceConn.Batches()[aliceBaseline][0], &privateFrame); err != nil {
+		t.Fatal(err)
+	}
+	var privateBody realtime.SnapshotUserPresence
+	if err := json.Unmarshal(privateFrame.Body, &privateBody); err != nil {
+		t.Fatal(err)
+	}
+	if privateFrame.Op != "event" || privateFrame.Name != "presence.updated" || privateFrame.Meta == nil || privateFrame.Meta.ServerID != testServerID || privateBody.ID != "1" || privateBody.Presence.Activity == nil || privateBody.Presence.Activity.Name != "SecretGame" {
+		t.Fatalf("alice private activity frame = %+v body = %+v", privateFrame, privateBody)
+	}
 	if len(bobConn.Batches()) != bobBaseline {
 		t.Fatalf("bob received %d side-channel batches on Alice's private activity", len(bobConn.Batches())-bobBaseline)
 	}
 
-	// 2) Alice switches online -> invisible: Bob sees offline ONCE.
+	// 2) Alice switches online -> invisible: Bob sees offline ONCE as a flat SnapshotUserPresence.
 	if _, err := publisher.SetPresence(context.Background(), refAlice, "invisible", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(bobConn.Batches()) != bobBaseline+1 {
 		t.Fatalf("bob batches after Alice went invisible = %d, want %d", len(bobConn.Batches()), bobBaseline+1)
+	}
+	var bobOfflineFrame realtime.WSFrame
+	if err := json.Unmarshal(bobConn.Batches()[bobBaseline][0], &bobOfflineFrame); err != nil {
+		t.Fatal(err)
+	}
+	var bobOfflineBody realtime.SnapshotUserPresence
+	if err := json.Unmarshal(bobOfflineFrame.Body, &bobOfflineBody); err != nil {
+		t.Fatal(err)
+	}
+	if bobOfflineFrame.Op != "event" || bobOfflineFrame.Name != "presence.updated" || bobOfflineBody.ID != "1" || bobOfflineBody.Presence.Status != "offline" || bobOfflineBody.Presence.Activity != nil {
+		t.Fatalf("bob invisible projection = %+v body = %+v", bobOfflineFrame, bobOfflineBody)
 	}
 	bobAfterInvisible := len(bobConn.Batches())
 	aliceAfterInvisible := len(aliceConn.Batches())

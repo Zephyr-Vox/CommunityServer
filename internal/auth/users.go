@@ -16,9 +16,6 @@ import (
 var (
 	// ErrSelfAction is returned when a user kicks, bans or deletes themselves.
 	ErrSelfAction = errors.New("auth: cannot act on yourself")
-	// ErrInvalidPagination is returned when limit/offset query parameters are
-	// missing, malformed or out of range.
-	ErrInvalidPagination = errors.New("auth: invalid pagination")
 	// ErrOwnerProtected is returned when an operation would mutate the sole
 	// owner through a non-transfer path.
 	ErrOwnerProtected = errors.New("auth: owner is protected")
@@ -31,7 +28,7 @@ type AvatarCleaner interface {
 	DeleteAvatar(ctx context.Context, name string) error
 }
 
-// UserWithRoles is a user row together with its role names.
+// UserWithRoles is a user row together with its server role keys.
 type UserWithRoles struct {
 	User  *db.User
 	Roles []string
@@ -66,8 +63,7 @@ func (s *UserService) SetConnectionRevoker(revoker ConnectionRevoker) {
 }
 
 // NewUserService returns a UserService. avatarCleaner may be nil, in which
-// case account deletion leaves avatar objects behind. Presence is owned by
-// realtime connection lifecycle and is intentionally not injected here.
+// case account deletion leaves avatar objects behind.
 func NewUserService(stores *store.Stores, principals *PrincipalCache, avatarCleaner AvatarCleaner) *UserService {
 	return &UserService{
 		stores:        stores,
@@ -77,45 +73,64 @@ func NewUserService(stores *store.Stores, principals *PrincipalCache, avatarClea
 	}
 }
 
-// List returns users ordered by creation time descending with
-// limit/offset pagination and the total user count.
-func (s *UserService) List(ctx context.Context, limit, offset int64) ([]UserWithRoles, int64, error) {
+// List returns users ordered by ID descending using keyset pagination,
+// returning page items, optional next cursor ID (0 on the final page), and
+// total user count. A zero cursorID starts from the first page.
+func (s *UserService) List(ctx context.Context, cursorID, limit int64) ([]UserWithRoles, int64, int64, error) {
 	total, err := s.users.Count(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	users, err := s.users.ListUsers(ctx, limit, offset)
+	users, err := s.users.ListUsers(ctx, cursorID, limit+1)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
+	}
+	var nextCursorID int64
+	if int64(len(users)) > limit {
+		users = users[:limit]
+		nextCursorID = users[len(users)-1].ID
 	}
 	out := make([]UserWithRoles, 0, len(users))
 	for i := range users {
-		roles, err := s.serverRoles(ctx, users[i].ID)
+		roles, err := s.ServerRoles(ctx, users[i].ID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
 		out = append(out, UserWithRoles{User: &users[i], Roles: roles})
 	}
-	return out, total, nil
+	return out, nextCursorID, total, nil
 }
 
-// Get returns one user with its roles, or ErrNotFound.
+// Get returns one user with its server roles, or ErrNotFound.
 func (s *UserService) Get(ctx context.Context, userID int64) (*UserWithRoles, error) {
 	user, err := s.users.GetUserByID(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
-	roles, err := s.serverRoles(ctx, userID)
+	roles, err := s.ServerRoles(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 	return &UserWithRoles{User: user, Roles: roles}, nil
 }
 
-// UpdateProfile changes a user's nickname. An empty nickname keeps the
-// current one. Avatar changes are out of scope: they go through the avatar
-// endpoints in the image domain, so arbitrary strings can never enter the
-// avatar column here.
+// ServerRoles returns the server-scope role keys bound to userID.
+func (s *UserService) ServerRoles(ctx context.Context, userID int64) ([]string, error) {
+	bindings, err := s.stores.Roles.ListBindings(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	roles := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		if binding.ScopeType == "server" {
+			roles = append(roles, binding.RoleKey)
+		}
+	}
+	return roles, nil
+}
+
+// UpdateProfile changes a local user's nickname. An empty nickname keeps the
+// current one without writing.
 func (s *UserService) UpdateProfile(ctx context.Context, userID int64, nickname string) (*db.User, error) {
 	if nickname == "" {
 		if s.runtime != nil {
@@ -138,8 +153,6 @@ func (s *UserService) UpdateProfile(ctx context.Context, userID int64, nickname 
 			}
 			return user, nil
 		}
-		// An omitted patch field is not a write. Reusing the value read above
-		// would overwrite a nickname committed concurrently by another request.
 		return s.users.GetUserByID(ctx, userID)
 	}
 	if s.runtime != nil {
@@ -184,17 +197,11 @@ func (s *UserService) UpdateProfile(ctx context.Context, userID int64, nickname 
 	if current.AuthSource != store.AuthSourceLocal {
 		return nil, ErrManagedExternally
 	}
-	updated, err := s.users.UpdateNickname(ctx, userID, nickname)
-	if err != nil {
-		return nil, err
-	}
-	return updated, nil
+	return s.users.UpdateNickname(ctx, userID, nickname)
 }
 
-// UpdateManagedProfile changes a user's nickname after verifying that actorID
-// still has user:update within the write transaction. An omitted nickname
-// returns the target row without writing. Self-service callers use
-// UpdateProfile instead and require no management permission.
+// UpdateManagedProfile changes a local user's nickname after verifying that
+// actorID still holds user.update within the write transaction.
 func (s *UserService) UpdateManagedProfile(ctx context.Context, actorID, userID int64, nickname string) (*db.User, error) {
 	if nickname == "" {
 		if s.runtime != nil {
@@ -283,22 +290,6 @@ func (s *UserService) UpdateManagedProfile(ctx context.Context, actorID, userID 
 	return user, nil
 }
 
-// serverRoles returns server-scope role keys for the existing user response
-// DTO. Scoped bindings remain available through the DB-backed RBAC store.
-func (s *UserService) serverRoles(ctx context.Context, userID int64) ([]string, error) {
-	bindings, err := s.stores.Roles.ListBindings(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-	roles := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
-		if binding.ScopeType == "server" {
-			roles = append(roles, binding.RoleKey)
-		}
-	}
-	return roles, nil
-}
-
 // isOwner reports whether userID has the unique server owner binding.
 func isOwner(ctx context.Context, roles *store.RoleStore, userID int64) (bool, error) {
 	bindings, err := roles.ListBindings(ctx, userID)
@@ -315,7 +306,7 @@ func isOwner(ctx context.Context, roles *store.RoleStore, userID int64) (bool, e
 
 // Kick bumps auth_version and deletes every session in one transaction, then
 // disconnects the user's active control connections so all issued tokens die
-// immediately. Presence is derived by realtime connection lifecycle.
+// immediately.
 func (s *UserService) Kick(ctx context.Context, actorID, userID int64) error {
 	if actorID == userID {
 		return ErrSelfAction
@@ -365,9 +356,6 @@ func (s *UserService) Kick(ctx context.Context, actorID, userID int64) error {
 		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserKick); err != nil {
 			return err
 		}
-		// Owner transfer holds this same user barrier. Rechecking after the
-		// lock and inside this transaction prevents a target promoted while a
-		// moderation request was waiting from being kicked.
 		if _, err := tx.Users.GetUserByID(ctx, userID); err != nil {
 			return err
 		}
@@ -390,8 +378,7 @@ func (s *UserService) Kick(ctx context.Context, actorID, userID int64) error {
 	return nil
 }
 
-// Ban soft-bans a user and clears the principal cache; the resolver rejects
-// the next request with 403.
+// Ban soft-bans a user, revokes all sessions, and clears the principal cache.
 func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 	if actorID == userID {
 		return ErrSelfAction
@@ -414,9 +401,6 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 			if err := txStores.Users.Ban(commandCtx, userID); err != nil {
 				return AccountMutationResult{}, err
 			}
-			// Revoke every active login session and bump auth_version atomically
-			// with the ban so pre-ban refresh and access tokens cannot resurrect
-			// if the account is later unbanned.
 			if err := txStores.Users.BumpAuthVersion(commandCtx, userID); err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -447,7 +431,6 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserUpdate); err != nil {
 			return err
 		}
-		// See Kick: transfer and account mutation must serialize on the target.
 		if _, err := tx.Users.GetUserByID(ctx, userID); err != nil {
 			return err
 		}
@@ -473,7 +456,7 @@ func (s *UserService) Ban(ctx context.Context, actorID, userID int64) error {
 	return nil
 }
 
-// Unban lifts the ban after confirming actorID still has user:update, then
+// Unban lifts the ban after confirming actorID still holds user.update, then
 // clears the target's principal cache.
 func (s *UserService) Unban(ctx context.Context, actorID, userID int64) error {
 	if s.runtime != nil {
@@ -524,9 +507,9 @@ func (s *UserService) disconnectUser(userID int64, reason string) {
 	}
 }
 
-// Delete hard-deletes a user. Sessions and role bindings cascade; invites the user
-// created keep their rows with created_by set to NULL. The committed avatar
-// reference is removed best-effort after the deletion transaction succeeds.
+// Delete hard-deletes a user. Sessions and role bindings cascade; invites the
+// user created keep their rows with created_by set to NULL. The committed
+// avatar reference is removed best-effort after the deletion transaction succeeds.
 func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 	if actorID == userID {
 		return ErrSelfAction
@@ -595,7 +578,6 @@ func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 		if err := requireServerPermission(ctx, tx, actorID, rbac.PermUserDelete); err != nil {
 			return err
 		}
-		// See Kick: deletion must observe owner status after any pending transfer.
 		user, err := tx.Users.GetUserByID(ctx, userID)
 		if err != nil {
 			return err
@@ -617,29 +599,9 @@ func (s *UserService) Delete(ctx context.Context, actorID, userID int64) error {
 	s.disconnectUser(userID, "account_deleted")
 	s.principals.Invalidate(userID)
 	if s.avatarCleaner != nil && avatarName != "" {
-		_ = s.avatarCleaner.DeleteAvatar(ctx, avatarName) // best-effort after commit
+		_ = s.avatarCleaner.DeleteAvatar(ctx, avatarName)
 	}
 	return nil
-}
-
-// parsePagination reads limit/offset query parameters with defaults of 50 and
-// 0; limits above 100 are rejected.
-func parsePagination(c *echo.Context) (limit, offset int64, err error) {
-	limit = 50
-	offset = 0
-	if raw := c.QueryParam("limit"); raw != "" {
-		limit, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || limit < 1 || limit > 100 {
-			return 0, 0, ErrInvalidPagination
-		}
-	}
-	if raw := c.QueryParam("offset"); raw != "" {
-		offset, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || offset < 0 {
-			return 0, 0, ErrInvalidPagination
-		}
-	}
-	return limit, offset, nil
 }
 
 // parsePathID reads a positive snowflake id from the :id path parameter.

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/rbac"
 	rbacscope "zephyr.vox/server/ce/internal/rbac/scope"
 	"zephyr.vox/server/ce/internal/realtime"
@@ -30,7 +31,7 @@ var (
 	ErrPreconditionFailed = errors.New("moderation: precondition failed")
 	// ErrMuteExists reports an existing exact scope/user/kind mute.
 	ErrMuteExists = errors.New("moderation: mute already exists")
-	// ErrInvalidMute reports an invalid kind, scope, expiry, or empty patch.
+	// ErrInvalidMute reports an invalid kind, scope, duration, or empty patch.
 	ErrInvalidMute = errors.New("moderation: invalid mute")
 	// ErrResourceLimit reports exhaustion of the fixed active mute hard cap.
 	ErrResourceLimit = errors.New("moderation: active mute limit reached")
@@ -55,30 +56,29 @@ type Scope struct {
 	ID   *int64
 }
 
-// CreateInput contains one new mute's validated management fields.
+// CreateInput contains one new mute's validated management fields. DurationMS
+// is a relative positive duration in milliseconds (nil means permanent).
 type CreateInput struct {
-	Scope     Scope
-	UserID    int64
-	Kind      string
-	ExpiresAt *int64
-	Reason    string
+	Scope      Scope
+	UserID     int64
+	Kind       string
+	DurationMS *int64
+	Reason     string
 }
 
-// UpdateInput contains one mute PATCH. ExpiresAtSet distinguishes an omitted
-// expiry from explicit JSON null, which converts a timed mute to permanent.
+// UpdateInput contains one mute PATCH. DurationMS and ClearExpiry are mutually
+// exclusive: DurationMS sets expires_at = now + DurationMS, ClearExpiry
+// converts a timed mute to permanent.
 type UpdateInput struct {
-	ExpiresAtSet bool
-	ExpiresAt    *int64
-	Reason       *string
+	DurationMS  *int64
+	ClearExpiry bool
+	Reason      *string
 }
 
-// StateCommand identifies the exact StatePublication completed for one mute
-// mutation. Cursor is empty only in focused service tests without a signer.
+// StateCommand identifies the command metadata for one sequenced mute mutation.
 type StateCommand struct {
-	CommandID  int64
-	Cursor     string
-	Checkpoint realtime.Checkpoint
-	Replay     *realtime.DurableReplay
+	CommandID int64
+	Replay    *realtime.DurableReplay
 }
 
 // Service owns scope-aware moderation mutations and immutable read views.
@@ -90,14 +90,13 @@ type Service struct {
 	sequencer  *realtime.PostCommitSequencer
 	visibility *realtime.VisibilityResolver
 	authorizer *rbacscope.Authorizer
-	cursors    realtime.StateCursorIssuer
 	scheduler  *realtime.DeadlineScheduler
 	durable    *realtime.DurableIdempotency
 	voiceRelay *realtime.ConnectionCoordinator
 }
 
 // NewService creates a moderation service. Server assembly installs its command
-// runtime, mutation gate, and cursor issuer before accepting requests.
+// runtime and mutation gate before accepting requests.
 func NewService(stores *store.Stores, principals PrincipalMutations) *Service {
 	return &Service{
 		stores:     stores,
@@ -116,9 +115,6 @@ func (s *Service) SetStateCommandRuntime(state *realtime.StateStore, sequencer *
 // SetStateMutationGate installs the shared persistent publication gate.
 func (s *Service) SetStateMutationGate(gate MutationGate) { s.gate = gate }
 
-// SetStateCursorIssuer installs the process-local state cursor signer.
-func (s *Service) SetStateCursorIssuer(cursors realtime.StateCursorIssuer) { s.cursors = cursors }
-
 // SetDurableIdempotency installs restart-safe completed HTTP command storage.
 func (s *Service) SetDurableIdempotency(durable *realtime.DurableIdempotency) {
 	s.durable = durable
@@ -136,11 +132,7 @@ func (s *Service) PrepareHTTPMutation(ctx context.Context, command realtime.HTTP
 	if s == nil || s.durable == nil {
 		return nil, realtime.DurableReplay{}, false, ErrRealtimeUnavailable
 	}
-	version, err := s.currentState()
-	if err != nil {
-		return nil, realtime.DurableReplay{}, false, err
-	}
-	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+	replay, found, err := s.durable.Lookup(ctx, command.Identity, command.IdempotencyKey)
 	if err != nil || found {
 		return nil, replay, found, err
 	}
@@ -153,22 +145,21 @@ func (s *Service) SetDeadlineScheduler(scheduler *realtime.DeadlineScheduler) {
 }
 
 // List returns the actor-manageable active mutes at one exact scope from a
-// single immutable StateVersion. Expired persistent rows are excluded because
-// enforcement ends at their deadline even before timer cleanup runs.
-func (s *Service) List(actorID int64, scope Scope, userID *int64, kind string, limit, offset int64) (pageResponse, error) {
+// single immutable StateVersion using keyset pagination ordered by ID ascending.
+func (s *Service) List(actorID int64, scope Scope, userID *int64, kind string, cursorID, limit int64) (api.Page[MuteResponse], error) {
 	version, err := s.currentState()
 	if err != nil {
-		return pageResponse{}, err
+		return api.Page[MuteResponse]{}, err
 	}
 	target, err := scopeToRealtime(scope)
 	if err != nil {
-		return pageResponse{}, ErrInvalidMute
+		return api.Page[MuteResponse]{}, ErrInvalidMute
 	}
 	if _, err := s.authorize(actorID, target, version); err != nil {
-		return pageResponse{}, err
+		return api.Page[MuteResponse]{}, err
 	}
 	now := s.stores.Mutes.Now()
-	items := make([]muteResponse, 0)
+	matching := make([]realtime.Mute, 0)
 	for _, mute := range version.Mutes() {
 		if mute.Scope != target || (userID != nil && mute.UserID != *userID) || (kind != "" && mute.Kind != kind) {
 			continue
@@ -176,18 +167,32 @@ func (s *Service) List(actorID int64, scope Scope, userID *int64, kind string, l
 		if mute.ExpiresAt != nil && *mute.ExpiresAt <= now {
 			continue
 		}
+		matching = append(matching, mute)
+	}
+	total := int64(len(matching))
+	items := make([]MuteResponse, 0)
+	var nextCursor string
+	for _, mute := range matching {
+		if cursorID > 0 && mute.ID <= cursorID {
+			continue
+		}
+		if int64(len(items)) == limit {
+			lastID, _ := strconv.ParseInt(items[len(items)-1].ID, 10, 64)
+			nextCursor = api.EncodeIDCursor(lastID)
+			break
+		}
 		items = append(items, muteResponseFromState(mute))
 	}
-	return pageResponse{Items: page(items, limit, offset), Limit: limit, Offset: offset, Total: int64(len(items))}, nil
+	return api.NewPage(items, nextCursor, total), nil
 }
 
 // Create persists one new exact scope/user/kind mute after scope permission and
-// rank validation in the sequencer. A successful publication increments the
-// global moderation epoch before media adapters can observe the new state.
-func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) (muteResponse, StateCommand, error) {
+// rank validation in the sequencer. Authoritative expires_at is computed from
+// the server clock plus relative duration_ms.
+func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) (MuteResponse, StateCommand, error) {
 	target, err := scopeToRealtime(input.Scope)
-	if err != nil || input.UserID <= 0 || !validKind(input.Kind) {
-		return muteResponse{}, StateCommand{}, ErrInvalidMute
+	if err != nil || input.UserID <= 0 || !validKind(input.Kind) || (input.DurationMS != nil && *input.DurationMS <= 0) {
+		return MuteResponse{}, StateCommand{}, ErrInvalidMute
 	}
 	result, err := s.runMutation(ctx, actorID, input.UserID, func(value mutationValue) (int, any, store.IdempotencyHeaders) {
 		return http.StatusCreated, value.mute, store.IdempotencyHeaders{ETag: value.mute.ETag}
@@ -203,9 +208,10 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 		if err := s.protectTarget(actorID, input.UserID, target, decision.Authority, version); err != nil {
 			return mutationValue{}, err
 		}
-		now := txStores.Mutes.Now()
-		if input.ExpiresAt != nil && *input.ExpiresAt <= now {
-			return mutationValue{}, ErrInvalidMute
+		var expiresAt *int64
+		if input.DurationMS != nil {
+			exp := txStores.Mutes.Now() + *input.DurationMS
+			expiresAt = &exp
 		}
 		if matchingMute(version, target, input.UserID, input.Kind) != nil {
 			return mutationValue{}, ErrMuteExists
@@ -223,7 +229,7 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 			ChannelID: scopeChannelID(target),
 			UserID:    input.UserID,
 			Kind:      input.Kind,
-			ExpiresAt: input.ExpiresAt,
+			ExpiresAt: expiresAt,
 			CreatedBy: &actorID,
 			Reason:    input.Reason,
 		})
@@ -238,8 +244,8 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 			return mutationValue{}, err
 		}
 		var schedule *realtime.ExpirySchedule
-		if input.ExpiresAt != nil {
-			created, err := candidate.ScheduleMuteExpiry(mute.ID, *input.ExpiresAt)
+		if expiresAt != nil {
+			created, err := candidate.ScheduleMuteExpiry(mute.ID, *expiresAt)
 			if err != nil {
 				return mutationValue{}, err
 			}
@@ -249,7 +255,7 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 		if !exists {
 			return mutationValue{}, ErrRealtimeUnavailable
 		}
-		events, err := muteUpdatedEvents(target, input.UserID, candidate.Version())
+		events, err := moderationUpdatedEvents(target, input.UserID, candidate.Version(), s.stores.Mutes.Now())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -259,25 +265,27 @@ func (s *Service) Create(ctx context.Context, actorID int64, input CreateInput) 
 		return mutationValue{mute: muteResponseFromState(updated), muteID: mute.ID, schedule: schedule}, nil
 	})
 	if err != nil {
-		return muteResponse{}, StateCommand{}, err
+		return MuteResponse{}, StateCommand{}, err
 	}
 	s.scheduleResult(result.value.muteID, result.value.schedule)
 	return result.value.mute, result.state, nil
 }
 
-// Update changes a mute's expiry and/or reason after exact ETag and rank
-// revalidation. An identical patch is a command no-op and emits no GEID.
-func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETag string, input UpdateInput) (muteResponse, StateCommand, error) {
-	if !input.ExpiresAtSet && input.Reason == nil {
-		return muteResponse{}, StateCommand{}, ErrInvalidMute
+// Update changes a mute's expiry (via relative duration_ms or clear_expiry)
+// and/or reason after exact ETag and rank revalidation.
+func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETag string, input UpdateInput) (MuteResponse, StateCommand, error) {
+	if (input.DurationMS == nil && !input.ClearExpiry && input.Reason == nil) ||
+		(input.DurationMS != nil && input.ClearExpiry) ||
+		(input.DurationMS != nil && *input.DurationMS <= 0) {
+		return MuteResponse{}, StateCommand{}, ErrInvalidMute
 	}
 	targetID, err := s.muteTargetID(muteID)
 	if err != nil {
 		if !errors.Is(err, ErrTargetNotFound) {
-			return muteResponse{}, StateCommand{}, err
+			return MuteResponse{}, StateCommand{}, err
 		}
 		if _, durable := realtime.HTTPMutationCommandFromContext(ctx); !durable {
-			return muteResponse{}, StateCommand{}, err
+			return MuteResponse{}, StateCommand{}, err
 		}
 		targetID = 0
 	}
@@ -303,11 +311,11 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 			return mutationValue{}, err
 		}
 		expiresAt := mute.ExpiresAt
-		if input.ExpiresAtSet {
-			expiresAt = input.ExpiresAt
-		}
-		if expiresAt != nil && *expiresAt <= txStores.Mutes.Now() {
-			return mutationValue{}, ErrInvalidMute
+		if input.ClearExpiry {
+			expiresAt = nil
+		} else if input.DurationMS != nil {
+			exp := txStores.Mutes.Now() + *input.DurationMS
+			expiresAt = &exp
 		}
 		reason := mute.Reason
 		if input.Reason != nil {
@@ -349,7 +357,7 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 		if !exists {
 			return mutationValue{}, ErrRealtimeUnavailable
 		}
-		events, err := muteUpdatedEvents(mute.Scope, mute.UserID, candidate.Version())
+		events, err := moderationUpdatedEvents(mute.Scope, mute.UserID, candidate.Version(), s.stores.Mutes.Now())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -365,7 +373,7 @@ func (s *Service) Update(ctx context.Context, actorID, muteID int64, expectedETa
 		}, nil
 	})
 	if err != nil {
-		return muteResponse{}, StateCommand{}, err
+		return MuteResponse{}, StateCommand{}, err
 	}
 	if result.value.cancelSchedule {
 		s.cancelSchedule(result.value.muteID, result.value.cancelGeneration)
@@ -419,7 +427,7 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 			return mutationValue{}, err
 		}
 		candidate.ClearMuteExpiry(muteID)
-		events, err := muteRemovedEvents(mute.Scope, mute.UserID, candidate.Version())
+		events, err := moderationUpdatedEvents(mute.Scope, mute.UserID, candidate.Version(), s.stores.Mutes.Now())
 		if err != nil {
 			return mutationValue{}, err
 		}
@@ -439,7 +447,7 @@ func (s *Service) Delete(ctx context.Context, actorID, muteID int64, expectedETa
 
 // mutationValue carries one command-owned mute DTO or no-op marker.
 type mutationValue struct {
-	mute             muteResponse
+	mute             MuteResponse
 	muteID           int64
 	schedule         *realtime.ExpirySchedule
 	cancelSchedule   bool
@@ -460,8 +468,7 @@ type mutationCallback func(context.Context, *store.Stores, *realtime.CommandExec
 type mutationResponse func(mutationValue) (int, any, store.IdempotencyHeaders)
 
 // runMutation holds actor/target barriers and the shared publication gate from
-// sequencer dequeue through StatePublication. The target is included for create
-// while update/delete re-read the mute target from immutable state.
+// sequencer dequeue through StatePublication.
 func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, response mutationResponse, mutate mutationCallback) (mutationResult, error) {
 	if s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || mutate == nil || actorID <= 0 {
 		return mutationResult{}, ErrRealtimeUnavailable
@@ -498,11 +505,7 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 		},
 		Execute: func(commandCtx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
 			if durableCommand {
-				version, err := s.currentState()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey, version.Checkpoint().StreamEpoch)
+				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey)
 				if err != nil {
 					if errors.Is(err, realtime.ErrIdempotencyMismatch) {
 						if markErr := execution.MarkNoop(); markErr != nil {
@@ -537,30 +540,17 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 			}
 			if result.noop {
 				if durableCommand {
-					version, err := s.currentState()
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if s.cursors == nil {
-						return realtime.CommandOutput{}, ErrRealtimeUnavailable
-					}
-					state := StateCommand{CommandID: commandID, Checkpoint: version.Checkpoint()}
-					state.Cursor, err = s.cursors.IssueStateCursor(actorID, version)
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
+					state := StateCommand{CommandID: commandID}
 					status, data, headers := response(result)
 					body, err := durableBody(status, data)
 					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
 					if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-						CommandID:   commandID,
-						Status:      status,
-						Body:        body,
-						Headers:     headers,
-						Checkpoint:  state.Checkpoint,
-						StateCursor: state.Cursor,
+						CommandID: commandID,
+						Status:    status,
+						Body:      body,
+						Headers:   headers,
 					}); err != nil {
 						return realtime.CommandOutput{}, err
 					}
@@ -576,30 +566,16 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 			}
 			state := StateCommand{CommandID: commandID}
 			if durableCommand {
-				reserved, err := execution.ReservedResult()
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				if s.cursors == nil || reserved.Version == nil {
-					return realtime.CommandOutput{}, ErrRealtimeUnavailable
-				}
-				state.Checkpoint = reserved.Checkpoint
-				state.Cursor, err = s.cursors.IssueStateCursor(actorID, reserved.Version)
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
 				status, data, headers := response(result)
 				body, err := durableBody(status, data)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
 				if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-					CommandID:   commandID,
-					Status:      status,
-					Body:        body,
-					Headers:     headers,
-					Checkpoint:  state.Checkpoint,
-					StateCursor: state.Cursor,
+					CommandID: commandID,
+					Status:    status,
+					Body:      body,
+					Headers:   headers,
 				}); err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -617,23 +593,11 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 	if !ok {
 		return mutationResult{}, ErrRealtimeUnavailable
 	}
-	if result.state.Checkpoint.StreamEpoch != "" || completion.Publication.Version == nil {
-		return result, nil
-	}
-	result.state.Checkpoint = completion.Publication.Checkpoint
-	if s.cursors == nil {
-		return result, nil
-	}
-	cursor, err := s.cursors.IssueStateCursor(actorID, completion.Publication.Version)
-	if err != nil {
-		return mutationResult{}, err
-	}
-	result.state.Cursor = cursor
 	return result, nil
 }
 
 // durableBody preserves the empty HTTP 204 response while encoding every other
-// successful result in the standard API envelope.
+// successful result in the Protocol v2 disjoint success envelope.
 func durableBody(status int, data any) ([]byte, error) {
 	if status == http.StatusNoContent {
 		return nil, nil
@@ -653,9 +617,7 @@ func (s *Service) currentState() (*realtime.StateVersion, error) {
 	return version, nil
 }
 
-// muteTargetID captures the immutable mute target before sequencer admission so
-// its principal mutation barrier is held during an update or delete. The mute
-// is read again in the command callback, so a stale deletion remains harmless.
+// muteTargetID captures the immutable mute target before sequencer admission.
 func (s *Service) muteTargetID(muteID int64) (int64, error) {
 	version, err := s.currentState()
 	if err != nil {
@@ -684,8 +646,7 @@ func (s *Service) cancelSchedule(muteID int64, generation uint64) {
 }
 
 // RestoreExpiries reconstructs runtime expiry generations for every persisted
-// timed mute after process startup. Each schedule is a runtime-only publication
-// before the wall-clock timer is armed.
+// timed mute after process startup.
 func (s *Service) RestoreExpiries(ctx context.Context) error {
 	version, err := s.currentState()
 	if err != nil {
@@ -724,9 +685,6 @@ func (s *Service) RestoreExpiries(ctx context.Context) error {
 			return ErrRealtimeUnavailable
 		}
 		if *mute.ExpiresAt <= s.stores.Mutes.Now() {
-			// Expire already-past mutes sequentially during startup so a large
-			// backlog of overdue timers cannot burst into the fixed control
-			// reserve and crash the sequencer immediately on boot.
 			if err := s.Expire(ctx, mute.ID, schedule.Generation, schedule.Deadline); err != nil {
 				return err
 			}
@@ -745,8 +703,7 @@ type muteExpiryReschedule struct {
 }
 
 // Expire removes one timed mute only when its expected generation, deadline,
-// persisted expiry, and wall clock all still agree. Timer callbacks use the
-// control reserve so ordinary command load cannot strand expired enforcement.
+// persisted expiry, and wall clock all still agree.
 func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, deadline int64) error {
 	targetID, err := s.muteTargetID(muteID)
 	if err != nil {
@@ -808,7 +765,7 @@ func (s *Service) Expire(ctx context.Context, muteID int64, generation uint64, d
 			if err := candidate.IncrementModerationEpoch(); err != nil {
 				return realtime.CommandOutput{}, err
 			}
-			events, err := muteRemovedEvents(mute.Scope, mute.UserID, candidate.Version())
+			events, err := moderationUpdatedEvents(mute.Scope, mute.UserID, candidate.Version(), s.stores.Mutes.Now())
 			if err != nil {
 				return realtime.CommandOutput{}, err
 			}
@@ -905,7 +862,7 @@ func scopeChannelID(scope realtime.Scope) *int64 {
 	return &id
 }
 
-// validKind accepts the fixed v1 mute kind vocabulary.
+// validKind accepts the fixed mute kind vocabulary.
 func validKind(kind string) bool {
 	return kind == "text" || kind == "voice" || kind == "desktop_audio"
 }
@@ -941,50 +898,25 @@ func sameOptionalInt64(left, right *int64) bool {
 	return *left == *right
 }
 
-// reserveAllUsers reserves one moderation publication. Mutes never change
-// group or channel visibility, so no per-user visibility diff is needed.
+// reserveAllUsers reserves one moderation publication.
 func reserveAllUsers(execution *realtime.CommandExecution, candidate *realtime.StateCandidate, events []realtime.StateEventTemplate) (realtime.PublicationResult, error) {
 	return execution.Reserve(realtime.PublicationRequest{Candidate: candidate, Events: events})
 }
 
-// muteUpdatedEvents emits a management invalidation plus a targeted self.updated
-// event so the muted user immediately sees their updated active_mutes projection.
-func muteUpdatedEvents(scope realtime.Scope, targetUserID int64, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
-	data, err := json.Marshal(muteInvalidation{Scope: scopeResponseFromRealtime(scope), ModerationEpoch: strconv.FormatUint(version.ModerationEpoch(), 10)})
+// moderationUpdatedEvents emits the consolidated Protocol v2 moderation.updated
+// invalidation plus a flat targeted self.updated event so the muted user
+// immediately sees their updated active_mutes projection.
+func moderationUpdatedEvents(scope realtime.Scope, targetUserID int64, version *realtime.StateVersion, nowMillis int64) ([]realtime.StateEventTemplate, error) {
+	data, err := json.Marshal(moderationInvalidation{
+		Scope:           realtime.ScopeToDTO(scope),
+		ModerationEpoch: version.ModerationEpoch(),
+	})
 	if err != nil {
 		return nil, err
 	}
-	events := []realtime.StateEventTemplate{{EventType: "moderation.mute.updated", Scope: scope, Data: data}}
+	events := []realtime.StateEventTemplate{{EventType: "moderation.updated", Scope: scope, Data: data}}
 	if _, exists := version.User(targetUserID); exists {
-		selfData, err := json.Marshal(struct {
-			Self realtime.SnapshotSelf `json:"self"`
-		}{Self: realtime.SnapshotSelfFor(targetUserID, version)})
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, realtime.StateEventTemplate{
-			EventType:       "self.updated",
-			Scope:           realtime.Scope{Type: "server"},
-			Data:            selfData,
-			DeliveryPolicy:  realtime.StateDeliveryUserTargeted,
-			RecipientUserID: targetUserID,
-		})
-	}
-	return events, nil
-}
-
-// muteRemovedEvents emits a management invalidation plus a targeted self.updated
-// event after a mute deletion or expiry.
-func muteRemovedEvents(scope realtime.Scope, targetUserID int64, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
-	data, err := json.Marshal(muteInvalidation{Scope: scopeResponseFromRealtime(scope), ModerationEpoch: strconv.FormatUint(version.ModerationEpoch(), 10)})
-	if err != nil {
-		return nil, err
-	}
-	events := []realtime.StateEventTemplate{{EventType: "moderation.mute.removed", Scope: scope, Data: data}}
-	if _, exists := version.User(targetUserID); exists {
-		selfData, err := json.Marshal(struct {
-			Self realtime.SnapshotSelf `json:"self"`
-		}{Self: realtime.SnapshotSelfFor(targetUserID, version)})
+		selfData, err := json.Marshal(realtime.SnapshotSelfForAt(targetUserID, version, nowMillis))
 		if err != nil {
 			return nil, err
 		}

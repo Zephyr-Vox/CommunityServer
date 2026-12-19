@@ -125,7 +125,11 @@ func (v *voiceRuntime) Start(ctx context.Context, host string, port int, supervi
 						if !ok || authority.VoiceSessionID != expiry.sessionID {
 							continue
 						}
-						if _, _, err := v.connections.BeginVoiceDisconnectReason(authority, nil, "udp_timeout"); err != nil {
+						reason := expiry.reason
+						if reason == "" {
+							reason = "expired"
+						}
+						if _, _, err := v.connections.BeginVoiceDisconnectReason(authority, nil, reason); err != nil {
 							return err
 						}
 					}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,10 +32,11 @@ import (
 	"zephyr.vox/server/ce/internal/zephyrpass"
 )
 
-// App is the fully assembled HTTP application: database, stores, services,
-// middleware and every route.
+// App is the fully assembled HTTP/WS/UDP application: database, stores,
+// services, middleware, and every Protocol v2 route.
 type App struct {
 	cfg            *config.App
+	serverID       string
 	conn           *sql.DB
 	stores         *store.Stores
 	principals     *auth.PrincipalCache
@@ -89,9 +91,25 @@ type App struct {
 	logger *slog.Logger
 }
 
+// serverErrorMapper maps infrastructure and upstream sentinel errors onto
+// structured Protocol v2 503 API errors without leaking Echo or internal/api
+// into transport/store/realtime packages.
+func serverErrorMapper(err error) *api.Error {
+	switch {
+	case errors.Is(err, store.ErrCommandIdempotencyFull),
+		errors.Is(err, realtime.ErrCommandQueueFull):
+		return api.NewRetryableError(api.CodeOverloaded, http.StatusServiceUnavailable, "server overloaded", 2)
+	case errors.Is(err, realtime.ErrSequencerClosed),
+		errors.Is(err, zephyrpass.ErrRemoteUnavailable):
+		return api.NewRetryableError(api.CodeUnavailable, http.StatusServiceUnavailable, "service unavailable", 2)
+	default:
+		return nil
+	}
+}
+
 // New assembles the application from validated configuration: it opens the
 // database, applies the embedded schema, seeds DB-backed RBAC, wires every
-// service and mounts all routes. Call Close when done.
+// service and mounts all Protocol v2 routes. Call Close when done.
 func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	if logger == nil {
 		return nil, errors.New("server: logger must not be nil")
@@ -119,13 +137,23 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		conn.Close()
 		return nil, fmt.Errorf("server: seed installation: %w", err)
 	}
+	inst, err := stores.Installation.Get(context.Background())
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("server: load installation state: %w", err)
+	}
+	serverID := inst.InstallationID
 
 	authModeStr := cfg.AuthMode
 	if authModeStr == "" {
 		authModeStr = config.AuthModeHybrid
 	}
 	authMode := auth.AuthMode(authModeStr)
-	regMode := auth.RegistrationMode(cfg.RegistrationMode)
+	regModeStr := cfg.RegistrationMode
+	if regModeStr == "" {
+		regModeStr = config.RegistrationModeInviteOnly
+	}
+	regMode := auth.RegistrationMode(regModeStr)
 
 	var zpClient *zephyrpass.Client
 	var zpVerifier zephyrpass.TicketVerifier
@@ -145,7 +173,6 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 			conn.Close()
 			return nil, fmt.Errorf("server: zephyrpass client: %w", err)
 		}
-		// Fail fast on startup when ZephyrPass discovery or JWKS cannot be loaded.
 		bootstrapTimeout := cfg.ZephyrPass.RequestTimeout
 		if bootstrapTimeout <= 0 {
 			bootstrapTimeout = 10 * time.Second
@@ -169,6 +196,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	secret := []byte(cfg.JWTSecret)
 	authSvc := auth.NewAuthService(stores, principals, secret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL, now)
 	authSvc.SetAuthMode(authMode)
+	authSvc.SetIssuer(serverID)
 	zpSvc := auth.NewZephyrPassService(stores, authSvc, principals, zpVerifier, authMode, regMode)
 	register := auth.NewRegisterService(stores, regMode)
 	register.SetAuthMode(authMode)
@@ -180,7 +208,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	avatarSvc := image.NewAvatarService(stores.Users, objects, idGen, cfg.Avatar)
 	users := auth.NewUserService(stores, principals, avatarSvc)
 	connections := realtime.NewConnectionCoordinator()
-	voice, err := newVoiceRuntime(cfg.Voice, connections, time.Now)
+	voice, err := newVoiceRuntime(cfg.Voice, connections, serverID, time.Now)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("server: voice runtime: %w", err)
@@ -188,7 +216,7 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	authSvc.SetConnectionRevoker(connections)
 	zpSvc.SetConnectionRevoker(connections)
 	users.SetConnectionRevoker(connections)
-	connectionAuth := auth.NewConnectionAuthenticator(secret, principals, stores.Sessions, now)
+	connectionAuth := auth.NewConnectionAuthenticator(secret, serverID, principals, stores.Sessions, now)
 	upgrades := realtime.NewUpgradeLimiter(time.Now)
 	invites := auth.NewInviteService(stores, principals, now)
 	activate, err := auth.NewActivationManager(stores, secret)
@@ -216,39 +244,37 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	channels := channel.NewService(stores, principals)
 	moderationSvc := moderation.NewService(stores, principals)
 
-	// Do not let groups claim unmatched paths: an unknown route must surface
-	// as a plain 404, not run the group's JWT middleware and return 401.
-	// Echo itself logs rarely (one internal error path); tag those lines
-	// with the [echo] module so they are identifiable like everything else.
+	voiceEndpoint, err := realtime.ValidateVoiceEndpoint(metadataHost(cfg.Server), cfg.Server.VoicePort)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("server: voice endpoint: %w", err)
+	}
+
 	e := echo.NewWithConfig(echo.Config{Logger: logger.With("module", "echo"), NoGroupAutoRegister404Routes: true})
 	e.Validator = validation.New()
-	e.HTTPErrorHandler = api.NewErrorHandler(logger)
+	e.HTTPErrorHandler = api.NewErrorHandler(logger, serverErrorMapper)
 
-	metadata, err := realtime.NewMetadataFromRegistry(metadataHost(cfg.Server), cfg.Server.VoicePort, voice.registry)
+	metadata, err := realtime.NewMetadataFromRegistry(serverID, voice.registry)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("server: realtime metadata: %w", err)
 	}
-	// Metadata advertises only application surfaces that are mounted and
-	// usable. The UDP transport is paired with channel join/leave below.
 	metadata.Auth.Mode = string(authMode)
-	metadata.Auth.RegistrationMode = auth.WireRegistrationMode(cfg.RegistrationMode)
+	metadata.Auth.RegistrationMode = string(regMode)
 	if authMode.AllowsZephyrPass() {
-		inst, err := stores.Installation.Get(context.Background())
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("server: load installation metadata: %w", err)
-		}
 		metadata.Auth.ZephyrPass = &realtime.MetadataAuthZephyrPass{
-			Issuer:         cfg.ZephyrPass.Issuer,
-			InstallationID: inst.InstallationID,
-			VerifiedClient: cfg.ZephyrPass.Verified(),
+			Issuer:          cfg.ZephyrPass.Issuer,
+			Audience:        serverID,
+			VerifiedClient:  cfg.ZephyrPass.Verified(),
+			RequireServerFP: cfg.Server.TLSMode != config.TLSModeOff,
 		}
 	}
 	metadata.Features = []string{"voice", "temporary_channels"}
+
 	avatarCtx, avatarCancel := context.WithCancel(context.Background())
 	app := &App{
 		cfg:             cfg,
+		serverID:        serverID,
 		conn:            conn,
 		stores:          stores,
 		principals:      principals,
@@ -326,10 +352,6 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	accountRuntime.SetVoiceRelayCoordinator(connections)
 	accountRuntime.SetDurableIdempotency(durableCommands)
 	accountRuntime.SetRegistrationDurableIdempotency(registrationDurableCommands)
-	if cursors, ok := app.syncStrategy.(realtime.StateCursorIssuer); ok {
-		accountRuntime.SetStateCursorIssuer(cursors)
-		activate.SetStateCursorIssuer(cursors)
-	}
 	activate.SetStateMutationGate(app.mutationGate)
 	activate.SetStateCommandRuntime(accountRuntime)
 	users.SetStateMutationGate(app.mutationGate)
@@ -341,9 +363,10 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	zpSvc.SetStateCommandRuntime(accountRuntime)
 	avatarSvc.SetStateMutationGate(app.mutationGate)
 	avatarSvc.SetStateMutationPreparer(accountRuntime.PrepareHTTPMutation)
-	avatarSvc.SetStateMutationExecutor(func(ctx context.Context, userID int64, mutate image.StateMutationFunc, value any) error {
-		_, err := accountRuntime.Run(ctx, []int64{userID}, func(commandCtx context.Context, txStores *store.Stores) (auth.AccountMutationResult, error) {
-			if err := mutate(commandCtx, txStores); err != nil {
+	avatarSvc.SetStateMutationExecutor(func(ctx context.Context, userID int64, mutate image.StateMutationFunc) (any, error) {
+		return accountRuntime.Run(ctx, []int64{userID}, func(commandCtx context.Context, txStores *store.Stores) (auth.AccountMutationResult, error) {
+			value, err := mutate(commandCtx, txStores)
+			if err != nil {
 				return auth.AccountMutationResult{}, err
 			}
 			return auth.AccountMutationResult{
@@ -351,23 +374,18 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 				Change: auth.StateChange{EventType: "user.updated", UserID: userID},
 			}, nil
 		})
-		return err
 	})
 	channels.SetStateMutationGate(app.mutationGate)
 	channels.SetDurableIdempotency(durableCommands)
 	channels.SetStateCommandRuntime(app.state, app.sequencer)
 	channels.SetDeadlineScheduler(app.deadlines)
-	channels.SetVoiceRuntime(voice.Manager(), connections, cfg.Server.TLSMode != "off")
+	channels.SetVoiceRuntime(voice.Manager(), connections, voiceEndpoint, cfg.Server.TLSMode != config.TLSModeOff)
 	app.connectionState.SetVoiceAuthorityProjection(channels.VoiceAuthorityProjection())
 	moderationSvc.SetStateMutationGate(app.mutationGate)
 	moderationSvc.SetVoiceRelayCoordinator(connections)
 	moderationSvc.SetDurableIdempotency(durableCommands)
 	moderationSvc.SetStateCommandRuntime(app.state, app.sequencer)
 	moderationSvc.SetDeadlineScheduler(app.deadlines)
-	if cursors, ok := app.syncStrategy.(realtime.StateCursorIssuer); ok {
-		channels.SetStateCursorIssuer(cursors)
-		moderationSvc.SetStateCursorIssuer(cursors)
-	}
 	if err := moderationSvc.RestoreExpiries(context.Background()); err != nil {
 		_ = app.stopRealtime(context.Background())
 		conn.Close()
@@ -428,6 +446,15 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 	return app, nil
 }
 
+// ServerID returns the community server's unique identifier (its persisted
+// installation_id).
+func (a *App) ServerID() string {
+	if a == nil {
+		return ""
+	}
+	return a.serverID
+}
+
 // Echo returns the assembled HTTP handler, used by tests and by the cmd
 // entry point to serve requests.
 func (a *App) Echo() *echo.Echo {
@@ -466,10 +493,7 @@ func (a *App) Close() error {
 	return a.closeDatabase()
 }
 
-// EnsureActivationCode makes sure a first-owner activation code exists. ok
-// reports whether a code is pending; the plaintext is non-empty only on the
-// first call, because the manager keeps only the SHA-256 digest afterwards.
-// The caller must log the plaintext when it first appears.
+// EnsureActivationCode makes sure a first-owner activation code exists.
 func (a *App) EnsureActivationCode(ctx context.Context) (code string, ok bool, err error) {
 	return a.activate.EnsureCode(ctx)
 }

@@ -14,7 +14,7 @@ const consumeInvite = `-- name: ConsumeInvite :one
 UPDATE invites
 SET uses_left = uses_left - 1
 WHERE id = ? AND uses_left > 0 AND (expires_at IS NULL OR expires_at > CAST(?2 AS INTEGER))
-RETURNING id, code_hash, role_key, uses_left, expires_at, created_by, created_at
+RETURNING id, code_hash, role_key, max_uses, uses_left, expires_at, created_by, created_at
 `
 
 type ConsumeInviteParams struct {
@@ -29,6 +29,7 @@ func (q *Queries) ConsumeInvite(ctx context.Context, arg ConsumeInviteParams) (I
 		&i.ID,
 		&i.CodeHash,
 		&i.RoleKey,
+		&i.MaxUses,
 		&i.UsesLeft,
 		&i.ExpiresAt,
 		&i.CreatedBy,
@@ -49,15 +50,16 @@ func (q *Queries) CountInvites(ctx context.Context) (int64, error) {
 }
 
 const createInvite = `-- name: CreateInvite :one
-INSERT INTO invites (id, code_hash, role_key, uses_left, expires_at, created_by, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-RETURNING id, code_hash, role_key, uses_left, expires_at, created_by, created_at
+INSERT INTO invites (id, code_hash, role_key, max_uses, uses_left, expires_at, created_by, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, code_hash, role_key, max_uses, uses_left, expires_at, created_by, created_at
 `
 
 type CreateInviteParams struct {
 	ID        int64         `json:"id"`
 	CodeHash  string        `json:"code_hash"`
 	RoleKey   string        `json:"role_key"`
+	MaxUses   int64         `json:"max_uses"`
 	UsesLeft  int64         `json:"uses_left"`
 	ExpiresAt sql.NullInt64 `json:"expires_at"`
 	CreatedBy sql.NullInt64 `json:"created_by"`
@@ -69,6 +71,7 @@ func (q *Queries) CreateInvite(ctx context.Context, arg CreateInviteParams) (Inv
 		arg.ID,
 		arg.CodeHash,
 		arg.RoleKey,
+		arg.MaxUses,
 		arg.UsesLeft,
 		arg.ExpiresAt,
 		arg.CreatedBy,
@@ -79,6 +82,7 @@ func (q *Queries) CreateInvite(ctx context.Context, arg CreateInviteParams) (Inv
 		&i.ID,
 		&i.CodeHash,
 		&i.RoleKey,
+		&i.MaxUses,
 		&i.UsesLeft,
 		&i.ExpiresAt,
 		&i.CreatedBy,
@@ -99,7 +103,7 @@ func (q *Queries) DeleteInvite(ctx context.Context, id int64) (int64, error) {
 }
 
 const getInviteByCodeHash = `-- name: GetInviteByCodeHash :one
-SELECT id, code_hash, role_key, uses_left, expires_at, created_by, created_at FROM invites WHERE code_hash = ? AND (expires_at IS NULL OR expires_at > CAST(?2 AS INTEGER))
+SELECT id, code_hash, role_key, max_uses, uses_left, expires_at, created_by, created_at FROM invites WHERE code_hash = ? AND (expires_at IS NULL OR expires_at > CAST(?2 AS INTEGER))
 `
 
 type GetInviteByCodeHashParams struct {
@@ -114,6 +118,7 @@ func (q *Queries) GetInviteByCodeHash(ctx context.Context, arg GetInviteByCodeHa
 		&i.ID,
 		&i.CodeHash,
 		&i.RoleKey,
+		&i.MaxUses,
 		&i.UsesLeft,
 		&i.ExpiresAt,
 		&i.CreatedBy,
@@ -123,18 +128,19 @@ func (q *Queries) GetInviteByCodeHash(ctx context.Context, arg GetInviteByCodeHa
 }
 
 const listInvites = `-- name: ListInvites :many
-SELECT id, code_hash, role_key, uses_left, expires_at, created_by, created_at FROM invites
-ORDER BY created_at DESC
-LIMIT ? OFFSET ?
+SELECT id, code_hash, role_key, max_uses, uses_left, expires_at, created_by, created_at FROM invites
+WHERE (?1 = 0 OR id < ?1)
+ORDER BY id DESC
+LIMIT ?2
 `
 
 type ListInvitesParams struct {
-	Limit  int64 `json:"limit"`
-	Offset int64 `json:"offset"`
+	CursorID int64 `json:"cursor_id"`
+	Limit    int64 `json:"limit"`
 }
 
 func (q *Queries) ListInvites(ctx context.Context, arg ListInvitesParams) ([]Invite, error) {
-	rows, err := q.db.QueryContext(ctx, listInvites, arg.Limit, arg.Offset)
+	rows, err := q.db.QueryContext(ctx, listInvites, arg.CursorID, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +152,7 @@ func (q *Queries) ListInvites(ctx context.Context, arg ListInvitesParams) ([]Inv
 			&i.ID,
 			&i.CodeHash,
 			&i.RoleKey,
+			&i.MaxUses,
 			&i.UsesLeft,
 			&i.ExpiresAt,
 			&i.CreatedBy,

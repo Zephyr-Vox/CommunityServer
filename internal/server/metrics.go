@@ -274,9 +274,6 @@ func newLoadMetricsResponse(snapshot relay.LoadSnapshot) loadMetricsResponse {
 
 // metricsHandler returns the guarded metrics document. Authorization is
 // mounted by router.go with the server.metrics RBAC permission.
-// Errors:
-//   - 1003 forbidden: server.metrics permission is required
-//   - 1009 internal: metrics are unavailable
 func (a *App) metricsHandler() echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		if a == nil || a.metrics == nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"runtime"
 	"strings"
@@ -68,7 +69,7 @@ func TestStatePublicationCommitsVersionRingAndVisibilityTogether(t *testing.T) {
 			Events: []realtime.StateEventTemplate{{
 				EventType: "group.updated",
 				Scope:     realtime.Scope{Type: "server"},
-				Data:      []byte(`{"group_id":"10"}`),
+				Data:      []byte(`{"id":"10","name":"Private","position":0,"visibility":"private","version":1,"etag":"\"group:10:1\""}`),
 			}},
 		})
 		committed <- struct {
@@ -172,7 +173,7 @@ func TestStateRingEnforcesByteRetentionAndSingleEventLimit(t *testing.T) {
 }
 
 func TestStateRingReservesCursorEnvelopeSpace(t *testing.T) {
-	signer, err := realtime.NewCursorSignerWithKey(testEpoch, bytes.Repeat([]byte{0x5a}, 32))
+	signer, err := realtime.NewCursorSignerWithKey(testServerID, testEpoch, bytes.Repeat([]byte{0x5a}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,12 +207,19 @@ func TestStateRingReservesCursorEnvelopeSpace(t *testing.T) {
 	if largest.Size() == 0 {
 		t.Fatal("did not find a cursor-safe state event")
 	}
-	encoded, err := largest.EncodedWithCursor(cursor)
+	encoded, err := largest.EncodedWithCursor(testServerID, cursor)
 	if err != nil || len(encoded) > realtime.MaxStateEventBytes {
 		t.Fatalf("final cursor envelope bytes=%d err=%v", len(encoded), err)
 	}
 	if largest.Size() >= realtime.MaxStateEventBytes {
 		t.Fatalf("ring failed to reserve cursor bytes: %d", largest.Size())
+	}
+	var frame realtime.WSFrame
+	if err := json.Unmarshal(encoded, &frame); err != nil {
+		t.Fatal(err)
+	}
+	if frame.Op != "event" || frame.ID != "" || frame.Name != "server.updated" || frame.Meta == nil || frame.Meta.ServerID != testServerID || frame.Meta.Cursor != cursor || frame.Meta.GEID != "1" || frame.Meta.Scope == nil || frame.Meta.Scope.Kind != "server" {
+		t.Fatalf("encoded v2 state frame = %+v", frame)
 	}
 }
 
@@ -594,4 +602,210 @@ func TestConsumePublishLatencyAndCaptureVersion(t *testing.T) {
 	if got := publication.CaptureVersion(); got != res.Version {
 		t.Fatalf("CaptureVersion = %p, want %p", got, res.Version)
 	}
+}
+
+// TestTimedMuteExpiryConsistencyChannelMemberUpdatedVsSnapshot verifies that
+// mergeDerivedVoiceMemberUpdates evaluates `before` at before.publishedAt and
+// `after` at nowMillis, keeping flat channel.member.updated events strictly
+// consistent with HTTP snapshots across timed mute expiry boundaries.
+func TestTimedMuteExpiryConsistencyChannelMemberUpdatedVsSnapshot(t *testing.T) {
+	const muteExpiresAt int64 = 5000
+	baseProjection := func(withMute bool) *store.StateProjection {
+		proj := &store.StateProjection{
+			Users: []db.User{{ID: 1, AuthSource: store.AuthSourceLocal, Username: "alice", Nickname: "Alice"}},
+			Channels: []db.Channel{{
+				ID: 10, Name: "Voice", Mode: "voice", Visibility: "public", Capacity: 16, Version: 1,
+			}},
+		}
+		if withMute {
+			proj.Mutes = []db.ModerationMute{{
+				ID:        200,
+				ScopeType: "channel",
+				ChannelID: sqlNullInt64(10),
+				UserID:    1,
+				Kind:      "voice",
+				ExpiresAt: sqlNullInt64(muteExpiresAt),
+				Reason:    "cooldown",
+				CreatedAt: 1000,
+				Version:   1,
+			}}
+		}
+		return proj
+	}
+
+	setup := func(t *testing.T, selfMuted bool) (*staticProjectionLoader, *realtime.StateStore, *realtime.StatePublication, *realtime.FullSnapshotSyncStrategy, *int64) {
+		t.Helper()
+		nowMS := int64(1000)
+		loader := &staticProjectionLoader{projection: baseProjection(true)}
+		state, err := realtime.NewStateStoreWithEpoch(context.Background(), loader, testEpoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		visibility := realtime.NewVisibilityResolver()
+		publication, err := realtime.NewStatePublication(state, realtime.NewStateRing(), visibility, func() int64 { return nowMS })
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := realtime.NewCursorSignerWithKey(testServerID, testEpoch, bytes.Repeat([]byte{0x42}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bus, err := realtime.NewEventBus(signer, visibility)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(bus.Close)
+		strategy, err := realtime.NewFullSnapshotSyncStrategy(publication, signer, visibility, bus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Install active voice authority at nowMS = 1000 (publishedAt = 1000).
+		cand, err := state.BuildRuntimeCandidate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth := &realtime.VoiceAuthority{
+			UserID:                   1,
+			ChannelID:                10,
+			LoginSessionID:           1,
+			DeviceID:                 "desktop",
+			State:                    realtime.VoiceAuthorityAttached,
+			ControlConnectionID:      [16]byte{1},
+			ConnectionGeneration:     1,
+			VoiceSessionID:           [16]byte{2},
+			VoiceAuthorityGeneration: 1,
+			JoinedAt:                 1000,
+			SelfMuted:                selfMuted,
+		}
+		if err := cand.SetVoiceAuthority(1, auth); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := publication.Commit(realtime.PublicationRequest{Candidate: cand}); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := strategy.CaptureSnapshot(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.State.VoiceMemberships) != 1 || !snap.State.VoiceMemberships[0].Muted || len(snap.State.Self.ActiveMutes) != 1 {
+			t.Fatalf("t=1000 snapshot = %+v, want muted=true and 1 active mute", snap.State)
+		}
+		return loader, state, publication, strategy, &nowMS
+	}
+
+	t.Run("MuteExpiryCleanupPublication", func(t *testing.T) {
+		loader, state, publication, strategy, nowMS := setup(t, false)
+		// Advance clock to exact expiry boundary and delete expired mute row.
+		*nowMS = muteExpiresAt
+		loader.projection = baseProjection(false)
+		cand, err := state.BuildPersistentCandidate(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := publication.Commit(realtime.PublicationRequest{
+			Candidate: cand,
+			Events: []realtime.StateEventTemplate{{
+				EventType: "moderation.updated",
+				Scope:     realtime.Scope{Type: "channel", ID: 10},
+				Data:      []byte(`{"scope":{"kind":"channel","id":"10"},"moderation_epoch":1}`),
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var memberUpdated *realtime.SnapshotVoiceMembership
+		for _, ev := range res.Events {
+			if ev.EventType == "channel.member.updated" {
+				var m realtime.SnapshotVoiceMembership
+				if err := json.Unmarshal(ev.Data, &m); err != nil {
+					t.Fatal(err)
+				}
+				memberUpdated = &m
+			}
+		}
+		if memberUpdated == nil {
+			t.Fatalf("expected derived channel.member.updated when timed mute expired, got events=%+v", res.Events)
+		}
+		snap, err := strategy.CaptureSnapshot(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.State.VoiceMemberships) != 1 || len(snap.State.Self.ActiveMutes) != 0 {
+			t.Fatalf("t=5000 snapshot = %+v", snap.State)
+		}
+		if *memberUpdated != snap.State.VoiceMemberships[0] || memberUpdated.Muted {
+			t.Fatalf("channel.member.updated=%+v differs from snapshot=%+v (want Muted=false)", *memberUpdated, snap.State.VoiceMemberships[0])
+		}
+	})
+
+	t.Run("UnrelatedPublicationAfterExpiryBoundaryBeforeRowDeleted", func(t *testing.T) {
+		_, state, publication, strategy, nowMS := setup(t, false)
+		// Advance clock to expiry boundary WITHOUT deleting the mute row yet.
+		*nowMS = muteExpiresAt
+		cand, err := state.BuildRuntimeCandidate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cand.SetPresence(1, realtime.Presence{Status: "online"}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := publication.Commit(realtime.PublicationRequest{Candidate: cand})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Events) != 1 || res.Events[0].EventType != "channel.member.updated" {
+			t.Fatalf("events across expiry boundary = %+v, want single derived channel.member.updated", res.Events)
+		}
+		var m realtime.SnapshotVoiceMembership
+		if err := json.Unmarshal(res.Events[0].Data, &m); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := strategy.CaptureSnapshot(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.State.VoiceMemberships) != 1 || len(snap.State.Self.ActiveMutes) != 0 || m != snap.State.VoiceMemberships[0] || m.Muted {
+			t.Fatalf("derived event %+v != snapshot %+v (active_mutes=%+v)", m, snap.State.VoiceMemberships, snap.State.Self.ActiveMutes)
+		}
+
+		// Subsequent publication at t=6000 must NOT re-emit a duplicate channel.member.updated.
+		*nowMS = muteExpiresAt + 1000
+		cand2, err := state.BuildRuntimeCandidate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		res2, err := publication.Commit(realtime.PublicationRequest{Candidate: cand2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res2.Events) != 0 {
+			t.Fatalf("post-expiry follow-up emitted unexpected events: %+v", res2.Events)
+		}
+	})
+
+	t.Run("SelfMutedRemainsMutedAcrossTimedMuteExpiry", func(t *testing.T) {
+		loader, state, publication, strategy, nowMS := setup(t, true)
+		*nowMS = muteExpiresAt
+		loader.projection = baseProjection(false)
+		cand, err := state.BuildPersistentCandidate(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := publication.Commit(realtime.PublicationRequest{Candidate: cand})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range res.Events {
+			if ev.EventType == "channel.member.updated" {
+				t.Fatalf("unexpected channel.member.updated when self_muted kept effective muted=true: %+v", ev)
+			}
+		}
+		snap, err := strategy.CaptureSnapshot(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.State.VoiceMemberships) != 1 || !snap.State.VoiceMemberships[0].Muted {
+			t.Fatalf("snapshot should still be muted via self_muted: %+v", snap.State.VoiceMemberships)
+		}
+	})
 }

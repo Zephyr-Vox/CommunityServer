@@ -52,7 +52,10 @@ WHERE user_id = ?
 ORDER BY scope_type, group_id, channel_id, role_key;
 
 -- name: ListRoleBindings :many
-SELECT * FROM user_role_bindings ORDER BY id LIMIT ? OFFSET ?;
+SELECT * FROM user_role_bindings
+WHERE (sqlc.arg(cursor_id) = 0 OR id > sqlc.arg(cursor_id))
+ORDER BY id ASC
+LIMIT sqlc.arg(limit);
 
 -- name: ListAllRoleBindings :many
 SELECT * FROM user_role_bindings ORDER BY id;

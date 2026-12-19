@@ -14,9 +14,9 @@ import (
 
 // TestLeaveVoiceFoldsPendingTombstoneIntoPublication proves that if the
 // coordinator already removed voice authority (leaving a pending teardown
-// tombstone) before LeaveVoice executes, LeaveVoice folds that teardown into
-// its own StatePublication rather than returning a 204 cursor with stale voice
-// authority still present in StateStore.
+// tombstone) before LeaveVoiceWS executes, LeaveVoiceWS folds that teardown
+// into its own StatePublication using the unified "expired" reason rather than
+// leaving stale voice authority in StateStore.
 func TestLeaveVoiceFoldsPendingTombstoneIntoPublication(t *testing.T) {
 	fixture := newFixture(t)
 	ctx := context.Background()
@@ -42,7 +42,7 @@ func TestLeaveVoiceFoldsPendingTombstoneIntoPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fixture.service.SetVoiceRuntime(manager, coordinator, true)
+	fixture.service.SetVoiceRuntime(manager, coordinator, testVoiceEndpoint, true)
 	fixture.service.SetVoiceClock(func() int64 { return 1_000 })
 
 	if _, err := fixture.service.JoinVoiceWS(ctx, ref, "127.0.0.1", realtime.VoiceJoinRequest{ChannelID: channelID}); err != nil {
@@ -54,30 +54,41 @@ func TestLeaveVoiceFoldsPendingTombstoneIntoPublication(t *testing.T) {
 	}
 
 	// Simulate UDP timeout clearing coordinator authority (creating a pending
-	// tombstone) while no async voice observer has published to StateStore yet.
-	if _, removed, err := coordinator.BeginVoiceDisconnectReason(authority, manager, "udp_timeout"); err != nil || !removed {
+	// tombstone with unified reason "expired") before any async voice observer
+	// publishes to StateStore.
+	if _, removed, err := coordinator.BeginVoiceDisconnectReason(authority, manager, "expired"); err != nil || !removed {
 		t.Fatalf("BeginVoiceDisconnectReason = (%v, %v)", removed, err)
 	}
 	if _, _, hasTombstone := coordinator.PendingVoiceAuthorityTombstone(fixture.adminID); !hasTombstone {
-		t.Fatal("expected pending voice tombstone before LeaveVoice")
+		t.Fatal("expected pending voice tombstone before LeaveVoiceWS")
 	}
 	if _, stillInState := fixture.state.Current().VoiceAuthority(fixture.adminID); !stillInState {
-		t.Fatal("expected stale StateStore voice authority before LeaveVoice")
+		t.Fatal("expected stale StateStore voice authority before LeaveVoiceWS")
 	}
 
-	if err := fixture.service.LeaveVoiceWS(ctx, ref, realtime.VoiceLeaveRequest{
+	beforeEvents := len(fixture.publication.Capture().Events)
+	cmdID, err := fixture.service.LeaveVoiceWS(ctx, ref, realtime.VoiceLeaveRequest{
 		VoiceSessionID: fmt.Sprintf("%x", authority.VoiceSessionID),
-	}); err != nil {
-		t.Fatalf("LeaveVoiceWS = %v", err)
+	})
+	if err != nil || cmdID <= 0 {
+		t.Fatalf("LeaveVoiceWS = (%d, %v)", cmdID, err)
 	}
 	if _, stillInState := fixture.state.Current().VoiceAuthority(fixture.adminID); stillInState {
-		t.Fatal("LeaveVoice left stale voice authority in StateStore")
+		t.Fatal("LeaveVoiceWS left stale voice authority in StateStore")
 	}
 	if _, _, hasTombstone := coordinator.PendingVoiceAuthorityTombstone(fixture.adminID); hasTombstone {
-		t.Fatal("LeaveVoice did not clear folded pending tombstone")
+		t.Fatal("LeaveVoiceWS did not clear folded pending tombstone")
 	}
 	if _, scheduled := fixture.state.Current().TemporaryExpiry(channelID); !scheduled {
-		t.Fatal("LeaveVoice did not arm temporary expiry for emptied channel")
+		t.Fatal("LeaveVoiceWS did not arm temporary expiry for emptied channel")
+	}
+	afterEvents := fixture.publication.Capture().Events[beforeEvents:]
+	if len(afterEvents) != 2 || afterEvents[0].EventType != "channel.member.left" || afterEvents[1].EventType != "voice.authority.updated" {
+		t.Fatalf("folded tombstone events = %v, want [channel.member.left, voice.authority.updated]", eventTypes(afterEvents))
+	}
+	authPayload := decodeVoiceAuthorityEvent(t, afterEvents[1])
+	if authPayload.Reason != "expired" || authPayload.Authority != nil {
+		t.Fatalf("folded tombstone authority payload = %+v, want reason=expired authority=nil", authPayload)
 	}
 }
 

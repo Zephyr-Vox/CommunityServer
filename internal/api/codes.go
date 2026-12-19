@@ -1,14 +1,14 @@
 package api
 
 // Uniform messages for global request errors; per-field messages live in
-// data.fields using bare field names.
+// details.fields using bare field names.
 const (
 	MessageInvalidRequest   = "invalid request parameters"
 	MessageMalformedRequest = "malformed request"
 )
 
-// Global Protocol v1 error codes using strict two-part <domain>.<reason> naming.
-// HTTP responses and WebSocket command.error frames share this single registry.
+// Global Protocol v2 error codes using strict two-part <domain>.<reason> naming.
+// HTTP error envelopes and WebSocket op:"err" frames share this single registry.
 const (
 	// request.*
 	CodeInvalidParameters    = "request.invalid_parameters"
@@ -22,30 +22,31 @@ const (
 	CodeIdempotencyMismatch  = "request.idempotency_mismatch"
 
 	// server.*
-	CodeRateLimited = "server.rate_limited"
-	CodeUnavailable = "server.unavailable"
-	CodeOverloaded  = "server.overloaded"
-	CodeInternal    = "server.internal_error"
+	CodeServerNotFound = "server.not_found"
+	CodeRateLimited    = "server.rate_limited"
+	CodeOverloaded     = "server.overloaded"
+	CodeUnavailable    = "server.unavailable"
+	CodeInternal       = "server.internal_error"
 
 	// auth.*
 	CodeUnauthorized             = "auth.unauthorized"
+	CodeForbidden                = "auth.forbidden"
 	CodeTokenExpired             = "auth.token_expired"
 	CodeInvalidCredentials       = "auth.invalid_credentials"
 	CodeRefreshInvalid           = "auth.refresh_invalid"
 	CodeRefreshReused            = "auth.refresh_reused"
 	CodeAccountBanned            = "auth.account_banned"
+	CodeRemoteAccountUnavailable = "auth.remote_account_unavailable"
+	CodeMethodDisabled           = "auth.method_disabled"
+	CodeManagedExternally        = "auth.managed_externally"
+	CodeManagedLocally           = "auth.managed_locally"
 	CodeUsernameTaken            = "auth.username_taken"
+	CodeInviteRequired           = "auth.invite_required"
 	CodeInviteInvalid            = "auth.invite_invalid"
 	CodeInviteNotFound           = "auth.invite_not_found"
-	CodeInviteExpired            = "auth.invite_expired"
 	CodeActivationInvalid        = "auth.activation_invalid"
 	CodeOwnerAlreadyExists       = "auth.owner_already_exists"
-	CodeRegistrationDisabled     = "auth.registration_disabled"
 	CodeInvalidPassword          = "auth.invalid_password"
-	CodeMethodDisabled           = "auth.method_disabled"
-	CodeInviteRequired           = "auth.invite_required"
-	CodeManagedExternally        = "auth.managed_externally"
-	CodeRemoteAccountUnavailable = "auth.remote_account_unavailable"
 	CodeTicketInvalid            = "auth.ticket_invalid"
 	CodeTicketExpired            = "auth.ticket_expired"
 
@@ -55,7 +56,6 @@ const (
 	CodeAvatarTooLarge = "user.avatar_too_large"
 
 	// rbac.*
-	CodeForbidden          = "rbac.forbidden"
 	CodeProtectedTarget    = "rbac.protected_target"
 	CodeLastOwnerProtected = "rbac.last_owner_protected"
 	CodeRoleProtected      = "rbac.role_protected"
@@ -71,6 +71,7 @@ const (
 
 	// channel.*
 	CodeChannelNotFound              = "channel.not_found"
+	CodeChannelInUse                 = "channel.in_use"
 	CodeChannelFull                  = "channel.full"
 	CodeChannelNotVoice              = "channel.not_voice"
 	CodeChannelPrivateParentRequired = "channel.private_parent_required"
@@ -79,17 +80,16 @@ const (
 	// moderation.*
 	CodeMuteNotFound     = "moderation.mute_not_found"
 	CodeMuteConflict     = "moderation.mute_conflict"
-	CodeMuteLimitReached = "moderation.limit_reached"
+	CodeMuteLimitReached = "moderation.mute_limit_reached"
 
 	// sync.*
-	CodeSyncIncomplete      = "sync.incomplete"
+	CodeSyncResyncRequired  = "sync.resync_required"
 	CodeSyncTooManyInflight = "sync.too_many_inflight"
 
 	// voice.*
-	CodeVoiceControlUnavailable = "voice.control_unavailable"
-	CodeVoiceTakeoverRequired   = "voice.takeover_required"
-	CodeVoiceSessionStale       = "voice.session_stale"
-	CodeVoiceSessionExpired     = "voice.session_expired"
-	CodeVoiceSessionRevoked     = "voice.session_revoked"
-	CodeVoiceNotInChannel       = "voice.not_in_channel"
+	CodeVoiceTakeoverRequired = "voice.takeover_required"
+	CodeVoiceSessionStale     = "voice.session_stale"
+	CodeVoiceSessionExpired   = "voice.session_expired"
+	CodeVoiceSessionRevoked   = "voice.session_revoked"
+	CodeVoiceNotInChannel     = "voice.not_in_channel"
 )

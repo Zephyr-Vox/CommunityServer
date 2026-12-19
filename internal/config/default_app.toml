@@ -1,44 +1,45 @@
-# ZephyrVox server configuration, generated on first startup.
+# ZephyrVox CommunityServer configuration, generated on first startup.
 # The jwt_secret is filled with a fresh random value when this file is created.
 jwt_secret = ""
 
 [auth]
-mode = "hybrid"              # local_only | hybrid | zephyrpass_only
+mode = "hybrid"                    # local_only | hybrid | zephyrpass_only
 access_token_ttl = "15m"
 refresh_token_ttl = "720h"
 login_rate_limit = 10
-registration_mode = "invite"
+registration_mode = "invite_only"  # open | invite_only
 
 [zephyrpass]
 issuer = "https://pass.zephyrvox.top"
-client_id = ""               # optional; set together with client_secret for verified mode (/tokens/verify + /users/batch)
-client_secret = ""           # optional
+client_id = ""                     # optional; set together with client_secret for verified mode (/tokens/verify + /users/batch)
+client_secret = ""                 # optional
 jwks_refresh_interval = "5m"
 profile_sync_interval = "15m"
 request_timeout = "10s"
 
 [server]
-host = "0.0.0.0"   # 监听地址；wildcard 会公布 localhost/loopback join URL，公网部署请配置实际可达地址
-advertised_host = "localhost" # metadata 中返回给客户端的语音端点主机名/IP，不能是 0.0.0.0 或 ::
+host = "0.0.0.0"                   # listener address
+advertised_host = "localhost"      # client-reachable hostname/IP for join URLs and UDP voice endpoints (never 0.0.0.0 or ::)
 http_port = 8745
 voice_port = 8746
 db_path = "./data/zephyr.db"
-tls_mode = "required"          # off | required
-tls_cert = ""                  # PEM 证书路径；空 = 自动生成自签证书
-tls_key = ""                   # PEM 私钥路径；空 = 自动生成
-tls_cert_path = "./data/tls"   # 自动模式证书存储路径；与 db_path 同步调整
-tls_cert_valid_years = 10      # 自动生成证书有效期（1-100）
-tls_cert_extra_sans = []       # 追加 SAN（域名/IP），默认 localhost/127.0.0.1/::1
+tls_mode = "required"              # off | required (CommunityServer uses pinned self-signed SPKI certificates)
+tls_cert = ""                      # PEM certificate path; empty = auto-generate self-signed certificate
+tls_key = ""                       # PEM private key path; empty = auto-generate
+tls_cert_path = "./data/tls"       # auto-mode certificate store directory
+tls_cert_valid_years = 10          # auto-generated certificate validity (1-100)
+tls_cert_extra_sans = []           # extra SANs (DNS names/IPs) appended to defaults
+ws_allowed_origins = []            # optional WebSocket Origin allowlist; empty allows native (no Origin) and same-origin requests
 
 [storage]
 base_dir = "./data/objects"
 
 [avatar]
-max_upload_size = 10485760  # avatar upload size limit in bytes (default 10 MiB)
-max_dimension = 2048        # source image max side in pixels; rejects decompression bombs
-target_size = 256           # output avatar side in pixels (square)
-quality = 85                # JPEG quality, 0-100
-max_concurrent_transcodes = 2 # concurrent decode/encode pipelines
+max_upload_size = 10485760         # avatar upload size limit in bytes (default 10 MiB)
+max_dimension = 2048               # source image max side in pixels; rejects decompression bombs
+target_size = 256                  # output avatar side in pixels (square)
+quality = 85                       # JPEG quality, 0-100
+max_concurrent_transcodes = 2      # concurrent decode/encode pipelines
 
 [voice.limits]
 global_ingress_packets_per_sec = 20000

@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"zephyr.vox/server/ce/internal/protocol"
 )
 
 var (
@@ -66,6 +68,7 @@ type RuntimeMutationAdmission interface {
 type onlineIntent struct {
 	presence Presence
 	explicit bool
+	seq      uint64
 }
 
 type presenceGraceEntry struct {
@@ -89,6 +92,7 @@ type ConnectionStatePublisher struct {
 	rates         map[int64]presenceRateState
 	graceTimers   map[int64]*presenceGraceEntry
 	graceGen      uint64
+	presenceSeq   map[int64]uint64
 	onlinePending map[int64]onlineIntent
 	onlineSignal  chan struct{}
 	offlineDirty  map[int64]struct{}
@@ -176,6 +180,7 @@ func NewConnectionStatePublisher(state *StateStore, sequencer *PostCommitSequenc
 		coordinator:   coordinator,
 		rates:         make(map[int64]presenceRateState),
 		graceTimers:   make(map[int64]*presenceGraceEntry),
+		presenceSeq:   make(map[int64]uint64),
 		onlinePending: make(map[int64]onlineIntent),
 		onlineSignal:  make(chan struct{}, 1),
 		offlineDirty:  make(map[int64]struct{}),
@@ -384,19 +389,48 @@ func previousVoiceSessionIDPtr(previous *VoiceAuthority) *string {
 	return &v
 }
 
+// VoiceRevocationReason maps any Protocol v2 voice lifecycle reason string to
+// its 1:1 UDP ZVX2 0x05 REVOCATION enum byte.
+func VoiceRevocationReason(reason string) protocol.RevocationReason {
+	switch authorityReason(nil, nil, reason) {
+	case "replaced":
+		return protocol.RevocationReplaced
+	case "left":
+		return protocol.RevocationLeft
+	case "channel_deleted":
+		return protocol.RevocationChannelDeleted
+	case "access_lost":
+		return protocol.RevocationAccessLost
+	case "kicked":
+		return protocol.RevocationKicked
+	case "banned":
+		return protocol.RevocationBanned
+	case "auth_revoked":
+		return protocol.RevocationAuthRevoked
+	case "expired":
+		return protocol.RevocationExpired
+	case "server_shutdown":
+		return protocol.RevocationServerShutdown
+	default:
+		return protocol.RevocationAuthRevoked
+	}
+}
+
 // authorityReason normalizes the reason carried by voice.authority.updated to
-// the fixed Protocol v1 vocabulary.
+// the unified Protocol v2 vocabulary shared 1:1 with UDP ZVX2 REVOCATION.
 func authorityReason(previous, current *VoiceAuthority, reason string) string {
 	switch reason {
-	case "joined", "channel_moved", "attached", "left", "detached", "detach_timeout",
-		"udp_timeout", "session_replaced", "kicked", "banned", "channel_deleted",
-		"channel_access_lost", "logged_out", "account_deleted":
+	case "joined", "moved", "attached", "detached",
+		"replaced", "left", "channel_deleted", "access_lost",
+		"kicked", "banned", "auth_revoked", "expired", "server_shutdown":
 		return reason
-	case "refresh_reused", "password_changed", "password_reset":
-		return "logged_out"
+	case "remote_account_unavailable":
+		return "banned"
+	case "logged_out", "refresh_reused", "password_changed", "password_reset", "account_deleted", "method_disabled":
+		return "auth_revoked"
 	case "":
 		if previous != nil && current != nil && previous.VoiceSessionID != current.VoiceSessionID {
-			return "session_replaced"
+			return "replaced"
 		}
 		if previous == nil && current != nil {
 			return "joined"
@@ -449,6 +483,7 @@ func (p *ConnectionStatePublisher) OnSyncLive(ref ControlConnectionRef, initialP
 	p.rateMu.Lock()
 	p.cancelPresenceGraceLocked(ref.UserID)
 	delete(p.offlineDirty, ref.UserID)
+	intent.seq = p.presenceSeq[ref.UserID]
 	existing, hasExisting := p.onlinePending[ref.UserID]
 	if !hasExisting || intent.explicit || !existing.explicit {
 		p.onlinePending[ref.UserID] = intent
@@ -559,6 +594,15 @@ func (p *ConnectionStatePublisher) SetPresence(ctx context.Context, ref ControlC
 	if !p.allowPresence(ref.UserID, time.Now()) {
 		return PresenceSetResult{}, ErrPresenceRateLimited
 	}
+	// Advance per-user presence sequence and cancel any queued initial_presence
+	// coalesce so a delayed onlineCommand can never overwrite this newer explicit
+	// presence.set command.
+	p.rateMu.Lock()
+	p.presenceSeq[ref.UserID]++
+	delete(p.onlinePending, ref.UserID)
+	p.cancelPresenceGraceLocked(ref.UserID)
+	delete(p.offlineDirty, ref.UserID)
+	p.rateMu.Unlock()
 	completion, err := p.sequencer.Submit(ctx, PostCommitCommand{
 		QueueBytes: 1,
 		Acquire: func(commandCtx context.Context) (func(), error) {
@@ -697,6 +741,15 @@ func (p *ConnectionStatePublisher) onlineCommand(userID int64, intent onlineInte
 				return CommandOutput{}, err
 			}
 			if _, exists := candidate.Version().User(userID); exists && p.coordinator.UserActiveCount(userID) > 0 {
+				p.rateMu.Lock()
+				staleIntent := p.presenceSeq[userID] != intent.seq
+				p.rateMu.Unlock()
+				if staleIntent {
+					if _, err := execution.Reserve(PublicationRequest{Candidate: candidate}); err != nil {
+						return CommandOutput{}, err
+					}
+					return CommandOutput{}, execution.MarkRuntimeReady()
+				}
 				previous := candidate.Version().Presence(userID)
 				next := previous
 				if previous.Status == "offline" {

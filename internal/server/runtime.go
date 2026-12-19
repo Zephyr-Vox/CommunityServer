@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v5"
 
 	"zephyr.vox/server/ce/internal/api"
@@ -213,7 +214,7 @@ func (a *App) ShutdownConnections(ctx context.Context) error {
 	commandsErr := a.commands.wait(ctx)
 	a.connections.SetCloseObserver(nil)
 	a.connections.SetVoiceAuthorityObserver(nil)
-	a.connections.DisconnectAll(4005, "server shutdown")
+	a.connections.DisconnectAll(websocket.CloseGoingAway, "server shutdown")
 	if err := a.connections.Wait(ctx); err == nil {
 		return errors.Join(commandsErr, voiceErr)
 	} else {
@@ -246,9 +247,9 @@ func (a *App) startRealtime(ctx context.Context) error {
 	}
 	var signer *realtime.CursorSigner
 	if a.cfg != nil && a.cfg.JWTSecret != "" {
-		signer, err = realtime.NewCursorSignerFromSecret(state.Current().Checkpoint().StreamEpoch, []byte(a.cfg.JWTSecret))
+		signer, err = realtime.NewCursorSignerFromSecret(a.serverID, state.Current().Checkpoint().StreamEpoch, []byte(a.cfg.JWTSecret))
 	} else {
-		signer, err = realtime.NewCursorSigner(state.Current().Checkpoint().StreamEpoch)
+		signer, err = realtime.NewCursorSigner(a.serverID, state.Current().Checkpoint().StreamEpoch)
 	}
 	if err != nil {
 		return fmt.Errorf("server: create state cursor signer: %w", err)
@@ -277,7 +278,11 @@ func (a *App) startRealtime(ctx context.Context) error {
 	}
 	connectionState.SetConnectionLeaseValidator(func(ctx context.Context, ref realtime.ControlConnectionRef) (func(), error) {
 		release, err := a.connectionAuth.AcquireCurrent(ctx, ref.UserID, ref.LoginSessionID)
-		if errors.Is(err, auth.ErrUserBanned) || errors.Is(err, auth.ErrLoginSessionInvalid) || errors.Is(err, auth.ErrTokenRevoked) {
+		if errors.Is(err, auth.ErrUserBanned) ||
+			errors.Is(err, auth.ErrLoginSessionInvalid) ||
+			errors.Is(err, auth.ErrTokenRevoked) ||
+			errors.Is(err, auth.ErrMethodDisabled) ||
+			errors.Is(err, auth.ErrRemoteAccountUnavailable) {
 			return nil, fmt.Errorf("%w: %v", realtime.ErrConnectionUnauthorized, err)
 		}
 		return release, err
@@ -437,6 +442,7 @@ func (a *App) closeDatabase() error {
 // voiceRuntime owns transport-only voice dependencies assembled at the
 // application boundary. Channel authority remains outside protocol.Manager.
 type voiceRuntime struct {
+	serverID             string
 	manager              *protocol.Manager
 	registry             *protocol.ChannelTypeRegistry
 	server               *protocol.UDPServer
@@ -466,6 +472,27 @@ type voiceExpiry struct {
 	userID    int64
 	sessionID [16]byte
 	drain     protocol.SessionSendDrain
+	reason    string
+}
+
+// enqueueVoiceTermination records one UDP-originated session termination
+// (natural expiry or voluntary client BYE) for control-plane teardown.
+func (v *voiceRuntime) enqueueVoiceTermination(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain, reason string) {
+	if v == nil {
+		return
+	}
+	v.expiryMu.Lock()
+	v.pendingExpiries[sessionID] = voiceExpiry{
+		userID:    userID,
+		sessionID: sessionID,
+		drain:     drain,
+		reason:    reason,
+	}
+	v.expiryMu.Unlock()
+	select {
+	case v.expirySignal <- struct{}{}:
+	default:
+	}
 }
 
 // beginStopping marks the voice runtime as intentionally shutting down. After
@@ -511,8 +538,8 @@ func (v *voiceRuntime) fail(err error) {
 // owns listener startup once channel authority has been assembled. clock must
 // preserve Go's monotonic reading (typically time.Now) so session TTLs and
 // token buckets remain immune to wall-clock jumps.
-func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoordinator, clock func() time.Time) (*voiceRuntime, error) {
-	if connections == nil || clock == nil {
+func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoordinator, serverID string, clock func() time.Time) (*voiceRuntime, error) {
+	if connections == nil || clock == nil || serverID == "" {
 		return nil, errors.New("nil voice runtime dependency")
 	}
 	limits := cfg.Limits
@@ -556,6 +583,7 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 	}
 	manager.SetRevocationHandler(server.HandleRevocation)
 	runtime := &voiceRuntime{
+		serverID:             serverID,
 		manager:              manager,
 		registry:             registry,
 		server:               server,
@@ -566,8 +594,8 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		globalPacketsPerSec:  limits.GlobalIngressPacketsPerSec,
 		sessionPacketsPerSec: limits.SessionPacketsPerSec,
 	}
-	connections.SetVoiceAuthorityDeactivator(func(authority realtime.VoiceAuthority, _ string) {
-		drain, cleanup, err := manager.RevokeStagedForPublication(authority.VoiceSessionID, authority.UserID)
+	connections.SetVoiceAuthorityDeactivator(func(authority realtime.VoiceAuthority, reason string) {
+		drain, cleanup, err := manager.RevokeStagedForPublication(authority.VoiceSessionID, authority.UserID, realtime.VoiceRevocationReason(reason))
 		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 			runtime.fail(fmt.Errorf("voice revoke: %w", err))
 			return
@@ -587,13 +615,10 @@ func newVoiceRuntime(cfg config.VoiceConfig, connections *realtime.ConnectionCoo
 		}
 	})
 	manager.SetExpiryBarrierHandler(func(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain) {
-		runtime.expiryMu.Lock()
-		runtime.pendingExpiries[sessionID] = voiceExpiry{userID: userID, sessionID: sessionID, drain: drain}
-		runtime.expiryMu.Unlock()
-		select {
-		case runtime.expirySignal <- struct{}{}:
-		default:
-		}
+		runtime.enqueueVoiceTermination(userID, sessionID, drain, "expired")
+	})
+	manager.SetByeBarrierHandler(func(userID int64, sessionID [16]byte, drain protocol.SessionSendDrain) {
+		runtime.enqueueVoiceTermination(userID, sessionID, drain, "left")
 	})
 	return runtime, nil
 }
@@ -660,11 +685,16 @@ func mapWSAuthError(err error) error {
 		return err
 	case errors.Is(err, auth.ErrUserBanned):
 		return fmt.Errorf("%w: %v", realtime.ErrWSAccountBanned, err)
+	case errors.Is(err, auth.ErrRemoteAccountUnavailable):
+		return fmt.Errorf("%w: %v", realtime.ErrWSRemoteAccountUnavailable, err)
+	case errors.Is(err, auth.ErrMethodDisabled):
+		return fmt.Errorf("%w: %v", realtime.ErrWSMethodDisabled, err)
 	case errors.Is(err, jwt.ErrTokenExpired):
 		return fmt.Errorf("%w: %v", realtime.ErrWSTokenExpired, err)
 	case errors.Is(err, auth.ErrTokenRevoked), errors.Is(err, auth.ErrLoginSessionInvalid):
 		return fmt.Errorf("%w: %v", realtime.ErrWSAuthRevoked, err)
-	case errors.Is(err, auth.ErrConnectionIdentityMismatch),
+	case errors.Is(err, auth.ErrInvalidAccessClaims),
+		errors.Is(err, auth.ErrConnectionIdentityMismatch),
 		errors.Is(err, auth.ErrInvalidConnectionAuthenticator),
 		errors.Is(err, jwt.ErrTokenMalformed),
 		errors.Is(err, jwt.ErrTokenSignatureInvalid),

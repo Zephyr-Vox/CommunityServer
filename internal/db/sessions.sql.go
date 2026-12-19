@@ -62,7 +62,7 @@ func (q *Queries) DeleteUserSessions(ctx context.Context, userID int64) error {
 }
 
 const getSessionByAnyTokenHash = `-- name: GetSessionByAnyTokenHash :one
-SELECT id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at FROM sessions WHERE token_hash = ?1 OR prev_token_hash = ?1
+SELECT id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at FROM sessions WHERE token_hash = ?1 OR prev_token_hash = ?1
 `
 
 func (q *Queries) GetSessionByAnyTokenHash(ctx context.Context, tokenHash string) (Session, error) {
@@ -74,6 +74,8 @@ func (q *Queries) GetSessionByAnyTokenHash(ctx context.Context, tokenHash string
 		&i.DeviceID,
 		&i.TokenHash,
 		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.CreatedAt,
@@ -82,7 +84,7 @@ func (q *Queries) GetSessionByAnyTokenHash(ctx context.Context, tokenHash string
 }
 
 const getSessionByID = `-- name: GetSessionByID :one
-SELECT id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at FROM sessions WHERE id = ?
+SELECT id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at FROM sessions WHERE id = ?
 `
 
 func (q *Queries) GetSessionByID(ctx context.Context, id int64) (Session, error) {
@@ -94,6 +96,8 @@ func (q *Queries) GetSessionByID(ctx context.Context, id int64) (Session, error)
 		&i.DeviceID,
 		&i.TokenHash,
 		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.CreatedAt,
@@ -102,7 +106,7 @@ func (q *Queries) GetSessionByID(ctx context.Context, id int64) (Session, error)
 }
 
 const getSessionByTokenHash = `-- name: GetSessionByTokenHash :one
-SELECT id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at FROM sessions WHERE token_hash = ?
+SELECT id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at FROM sessions WHERE token_hash = ?
 `
 
 func (q *Queries) GetSessionByTokenHash(ctx context.Context, tokenHash string) (Session, error) {
@@ -114,6 +118,8 @@ func (q *Queries) GetSessionByTokenHash(ctx context.Context, tokenHash string) (
 		&i.DeviceID,
 		&i.TokenHash,
 		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.CreatedAt,
@@ -122,7 +128,7 @@ func (q *Queries) GetSessionByTokenHash(ctx context.Context, tokenHash string) (
 }
 
 const listSessionsByUser = `-- name: ListSessionsByUser :many
-SELECT id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at FROM sessions
+SELECT id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at FROM sessions
 WHERE user_id = ?
 ORDER BY last_used_at DESC
 `
@@ -142,6 +148,8 @@ func (q *Queries) ListSessionsByUser(ctx context.Context, userID int64) ([]Sessi
 			&i.DeviceID,
 			&i.TokenHash,
 			&i.PrevTokenHash,
+			&i.GraceIdempotencyKey,
+			&i.GraceExpiresAt,
 			&i.ExpiresAt,
 			&i.LastUsedAt,
 			&i.CreatedAt,
@@ -161,22 +169,31 @@ func (q *Queries) ListSessionsByUser(ctx context.Context, userID int64) ([]Sessi
 
 const rotateSession = `-- name: RotateSession :one
 UPDATE sessions
-SET token_hash = ?1, prev_token_hash = token_hash, last_used_at = ?2, expires_at = ?3
-WHERE token_hash = ?4 AND expires_at > ?5
-RETURNING id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at
+SET token_hash = ?1,
+    prev_token_hash = token_hash,
+    grace_idempotency_key = ?2,
+    grace_expires_at = ?3,
+    last_used_at = ?4,
+    expires_at = ?5
+WHERE token_hash = ?6 AND expires_at > ?7
+RETURNING id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at
 `
 
 type RotateSessionParams struct {
-	NewTokenHash string `json:"new_token_hash"`
-	LastUsedAt   int64  `json:"last_used_at"`
-	ExpiresAt    int64  `json:"expires_at"`
-	OldTokenHash string `json:"old_token_hash"`
-	Now          int64  `json:"now"`
+	NewTokenHash        string         `json:"new_token_hash"`
+	GraceIdempotencyKey sql.NullString `json:"grace_idempotency_key"`
+	GraceExpiresAt      sql.NullInt64  `json:"grace_expires_at"`
+	LastUsedAt          int64          `json:"last_used_at"`
+	ExpiresAt           int64          `json:"expires_at"`
+	OldTokenHash        string         `json:"old_token_hash"`
+	Now                 int64          `json:"now"`
 }
 
 func (q *Queries) RotateSession(ctx context.Context, arg RotateSessionParams) (Session, error) {
 	row := q.db.QueryRowContext(ctx, rotateSession,
 		arg.NewTokenHash,
+		arg.GraceIdempotencyKey,
+		arg.GraceExpiresAt,
 		arg.LastUsedAt,
 		arg.ExpiresAt,
 		arg.OldTokenHash,
@@ -189,6 +206,56 @@ func (q *Queries) RotateSession(ctx context.Context, arg RotateSessionParams) (S
 		&i.DeviceID,
 		&i.TokenHash,
 		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
+		&i.ExpiresAt,
+		&i.LastUsedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const rotateSessionGrace = `-- name: RotateSessionGrace :one
+UPDATE sessions
+SET token_hash = ?1,
+    last_used_at = ?2,
+    expires_at = ?3
+WHERE prev_token_hash = ?4
+  AND grace_idempotency_key IS NOT NULL
+  AND grace_idempotency_key = ?5
+  AND grace_expires_at IS NOT NULL
+  AND grace_expires_at > ?6
+  AND expires_at > ?6
+RETURNING id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at
+`
+
+type RotateSessionGraceParams struct {
+	NewTokenHash        string `json:"new_token_hash"`
+	LastUsedAt          int64  `json:"last_used_at"`
+	ExpiresAt           int64  `json:"expires_at"`
+	OldTokenHash        string `json:"old_token_hash"`
+	GraceIdempotencyKey string `json:"grace_idempotency_key"`
+	Now                 int64  `json:"now"`
+}
+
+func (q *Queries) RotateSessionGrace(ctx context.Context, arg RotateSessionGraceParams) (Session, error) {
+	row := q.db.QueryRowContext(ctx, rotateSessionGrace,
+		arg.NewTokenHash,
+		arg.LastUsedAt,
+		arg.ExpiresAt,
+		arg.OldTokenHash,
+		arg.GraceIdempotencyKey,
+		arg.Now,
+	)
+	var i Session
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.DeviceID,
+		&i.TokenHash,
+		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.CreatedAt,
@@ -197,25 +264,29 @@ func (q *Queries) RotateSession(ctx context.Context, arg RotateSessionParams) (S
 }
 
 const upsertSession = `-- name: UpsertSession :one
-INSERT INTO sessions (id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO sessions (id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (user_id, device_id) DO UPDATE SET
     token_hash = excluded.token_hash,
     prev_token_hash = NULL,
+    grace_idempotency_key = NULL,
+    grace_expires_at = NULL,
     expires_at = excluded.expires_at,
     last_used_at = excluded.last_used_at
-RETURNING id, user_id, device_id, token_hash, prev_token_hash, expires_at, last_used_at, created_at
+RETURNING id, user_id, device_id, token_hash, prev_token_hash, grace_idempotency_key, grace_expires_at, expires_at, last_used_at, created_at
 `
 
 type UpsertSessionParams struct {
-	ID            int64          `json:"id"`
-	UserID        int64          `json:"user_id"`
-	DeviceID      string         `json:"device_id"`
-	TokenHash     string         `json:"token_hash"`
-	PrevTokenHash sql.NullString `json:"prev_token_hash"`
-	ExpiresAt     int64          `json:"expires_at"`
-	LastUsedAt    int64          `json:"last_used_at"`
-	CreatedAt     int64          `json:"created_at"`
+	ID                  int64          `json:"id"`
+	UserID              int64          `json:"user_id"`
+	DeviceID            string         `json:"device_id"`
+	TokenHash           string         `json:"token_hash"`
+	PrevTokenHash       sql.NullString `json:"prev_token_hash"`
+	GraceIdempotencyKey sql.NullString `json:"grace_idempotency_key"`
+	GraceExpiresAt      sql.NullInt64  `json:"grace_expires_at"`
+	ExpiresAt           int64          `json:"expires_at"`
+	LastUsedAt          int64          `json:"last_used_at"`
+	CreatedAt           int64          `json:"created_at"`
 }
 
 func (q *Queries) UpsertSession(ctx context.Context, arg UpsertSessionParams) (Session, error) {
@@ -225,6 +296,8 @@ func (q *Queries) UpsertSession(ctx context.Context, arg UpsertSessionParams) (S
 		arg.DeviceID,
 		arg.TokenHash,
 		arg.PrevTokenHash,
+		arg.GraceIdempotencyKey,
+		arg.GraceExpiresAt,
 		arg.ExpiresAt,
 		arg.LastUsedAt,
 		arg.CreatedAt,
@@ -236,6 +309,8 @@ func (q *Queries) UpsertSession(ctx context.Context, arg UpsertSessionParams) (S
 		&i.DeviceID,
 		&i.TokenHash,
 		&i.PrevTokenHash,
+		&i.GraceIdempotencyKey,
+		&i.GraceExpiresAt,
 		&i.ExpiresAt,
 		&i.LastUsedAt,
 		&i.CreatedAt,

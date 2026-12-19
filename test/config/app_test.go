@@ -71,8 +71,8 @@ func TestLoadAppGeneratesDefault(t *testing.T) {
 	if app.LoginRateLimit != 10 {
 		t.Fatalf("login_rate_limit = %v, want 10", app.LoginRateLimit)
 	}
-	if app.RegistrationMode != "invite" {
-		t.Fatalf("registration_mode = %q, want invite", app.RegistrationMode)
+	if app.RegistrationMode != "invite_only" {
+		t.Fatalf("registration_mode = %q, want invite_only", app.RegistrationMode)
 	}
 	if app.Storage.BaseDir != "./data/objects" {
 		t.Fatalf("storage.base_dir = %q, want ./data/objects", app.Storage.BaseDir)
@@ -389,14 +389,16 @@ base_dir = "./data/objects"
 }
 
 func TestLoadAppRejectsBadRegistrationMode(t *testing.T) {
-	path := writeApp(t, `
+	for _, bad := range []string{"closed", "invite"} {
+		t.Run(bad, func(t *testing.T) {
+			path := writeApp(t, fmt.Sprintf(`
 jwt_secret = "0123456789abcdef0123456789abcdef0123456789abcdef"
 
 [auth]
 access_token_ttl = "15m"
 refresh_token_ttl = "720h"
 login_rate_limit = 10
-registration_mode = "closed"
+registration_mode = %q
 
 [server]
 host = "0.0.0.0"
@@ -406,10 +408,12 @@ db_path = "./data/zephyr.db"
 
 [storage]
 base_dir = "./data/objects"
-`)
-	_, err := config.LoadApp(path)
-	if err == nil || !strings.Contains(err.Error(), "registration_mode") {
-		t.Fatalf("want registration_mode error, got %v", err)
+`, bad))
+			_, err := config.LoadApp(path)
+			if err == nil || !strings.Contains(err.Error(), "registration_mode") {
+				t.Fatalf("mode %q: want registration_mode error, got %v", bad, err)
+			}
+		})
 	}
 }
 

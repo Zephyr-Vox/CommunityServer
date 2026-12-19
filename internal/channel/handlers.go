@@ -15,15 +15,18 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 )
 
-// ListGroupsHandler handles GET /api/v1/groups. The route must be mounted
-// behind AuthN.
+// ListGroupsHandler handles GET /api/v2/servers/:server_id/groups.
 func ListGroupsHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
-		limit, offset, err := pagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
+			return err
 		}
-		response, err := svc.ListGroups(principal.UserID, limit, offset)
+		cursorPos, cursorID, hasCursor, err := api.DecodePositionCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
+		}
+		response, err := svc.ListGroups(principal.UserID, cursorPos, cursorID, hasCursor, limit)
 		if errors.Is(err, ErrPermissionRequired) {
 			return echo.ErrForbidden
 		}
@@ -34,8 +37,7 @@ func ListGroupsHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateGroupHandler handles POST /api/v1/groups. The route must be mounted
-// behind AuthN; server-scoped group.create is rechecked by Service at dequeue.
+// CreateGroupHandler handles POST /api/v2/servers/:server_id/groups.
 func CreateGroupHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -51,7 +53,14 @@ func CreateGroupHandler(svc *Service) echo.HandlerFunc {
 			Position:   *req.Position,
 			Visibility: req.Visibility,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/groups", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/groups",
+			serverPathFields(c),
+			nil,
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -75,13 +84,11 @@ func CreateGroupHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		c.Response().Header().Set("ETag", group.ETag)
-		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusCreated, group)
 	})
 }
 
-// GetGroupHandler handles GET /api/v1/groups/:id. The route must be mounted
-// behind AuthN.
+// GetGroupHandler handles GET /api/v2/servers/:server_id/groups/:id.
 func GetGroupHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		groupID, err := pathID(c.Param("id"))
@@ -102,9 +109,7 @@ func GetGroupHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// UpdateGroupHandler handles PATCH /api/v1/groups/:id. The route must be
-// mounted behind AuthN; Service reauthorizes group.manage at the exact group
-// scope at sequencer dequeue.
+// UpdateGroupHandler handles PATCH /api/v2/servers/:server_id/groups/:id.
 func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -124,14 +129,21 @@ func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		if req.Name == nil && req.Position == nil && req.Visibility == nil {
-			return api.InvalidField("name", "at least one mutable field is required")
+			return api.InvalidField("body", "at least one mutable field is required")
 		}
 		input := UpdateGroupInput{
 			Name:       req.Name,
 			Position:   req.Position,
 			Visibility: req.Visibility,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPatch,
+			"/api/v2/servers/:server_id/groups/:id",
+			serverAndIDPathFields(c, groupID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -157,14 +169,11 @@ func UpdateGroupHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		c.Response().Header().Set("ETag", group.ETag)
-		setStateHeaders(c, state)
 		return commandhttp.OK(c, http.StatusOK, group)
 	})
 }
 
-// DeleteGroupHandler handles DELETE /api/v1/groups/:id. The route must be
-// mounted behind AuthN; Service reauthorizes group.manage at the exact group
-// scope at sequencer dequeue.
+// DeleteGroupHandler handles DELETE /api/v2/servers/:server_id/groups/:id.
 func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -179,7 +188,14 @@ func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/groups/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/groups/:id",
+			serverAndIDPathFields(c, groupID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -206,24 +222,26 @@ func DeleteGroupHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		setStateHeaders(c, state)
 		return commandhttp.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// ListChannelsHandler handles GET /api/v1/channels. The route must be mounted
-// behind AuthN.
+// ListChannelsHandler handles GET /api/v2/servers/:server_id/channels.
 func ListChannelsHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
-		limit, offset, err := pagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
+			return err
+		}
+		cursorPos, cursorID, hasCursor, err := api.DecodePositionCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
 		}
 		groupID, err := optionalID(c.QueryParam("group_id"))
 		if err != nil {
 			return api.InvalidField("group_id", "must be a positive decimal snowflake ID")
 		}
-		response, err := svc.ListChannels(principal.UserID, groupID, limit, offset)
+		response, err := svc.ListChannels(principal.UserID, groupID, cursorPos, cursorID, hasCursor, limit)
 		switch {
 		case errors.Is(err, ErrParentNotFound):
 			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "parent group not found")
@@ -236,9 +254,7 @@ func ListChannelsHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// CreateChannelHandler handles POST /api/v1/channels. The route must be
-// mounted behind AuthN; Service rechecks channel.create or
-// channel.create_temporary at server or parent-group scope at dequeue.
+// CreateChannelHandler handles POST /api/v2/servers/:server_id/channels.
 func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -263,7 +279,14 @@ func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 			Position:   *req.Position,
 			Pinned:     *req.Pinned,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/channels", nil, nil, input)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/channels",
+			serverPathFields(c),
+			nil,
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -274,7 +297,7 @@ func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		channel, state, err := svc.CreateChannel(ctx, principal.UserID, input)
+		ch, state, err := svc.CreateChannel(ctx, principal.UserID, input)
 		if state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
@@ -290,21 +313,19 @@ func CreateChannelHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		c.Response().Header().Set("ETag", channel.ETag)
-		setStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusCreated, channel)
+		c.Response().Header().Set("ETag", ch.ETag)
+		return commandhttp.OK(c, http.StatusCreated, ch)
 	})
 }
 
-// GetChannelHandler handles GET /api/v1/channels/:id. The route must be
-// mounted behind AuthN.
+// GetChannelHandler handles GET /api/v2/servers/:server_id/channels/:id.
 func GetChannelHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
 			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
-		channel, etag, err := svc.GetChannel(principal.UserID, channelID)
+		ch, etag, err := svc.GetChannel(principal.UserID, channelID)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
 			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
@@ -314,13 +335,11 @@ func GetChannelHandler(svc *Service) echo.HandlerFunc {
 			return err
 		}
 		c.Response().Header().Set("ETag", etag)
-		return api.OK(c, http.StatusOK, channel)
+		return api.OK(c, http.StatusOK, ch)
 	})
 }
 
-// UpdateChannelHandler handles PATCH /api/v1/channels/:id. The route must be
-// mounted behind AuthN; Service reauthorizes channel.manage at the exact
-// channel scope and validates any destination group at sequencer dequeue.
+// UpdateChannelHandler handles PATCH /api/v2/servers/:server_id/channels/:id.
 func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -339,11 +358,17 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		if req.Mode != nil || req.Temporary != nil || req.CreatedBy != nil {
-			return api.InvalidField("mode", "mode, temporary, and created_by are immutable")
+		if req.Mode != nil {
+			return api.InvalidField("mode", "mode is immutable")
+		}
+		if req.Temporary != nil {
+			return api.InvalidField("temporary", "temporary is immutable")
+		}
+		if req.CreatedBy != nil {
+			return api.InvalidField("created_by", "created_by is immutable")
 		}
 		if !req.GroupID.Set && req.Name == nil && req.Visibility == nil && req.Capacity == nil && req.Position == nil && req.Pinned == nil {
-			return api.InvalidField("name", "at least one mutable field is required")
+			return api.InvalidField("body", "at least one mutable field is required")
 		}
 		groupID, err := optionalIDValue(req.GroupID.Value)
 		if err != nil {
@@ -358,7 +383,14 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 			Position:   req.Position,
 			Pinned:     req.Pinned,
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPatch, "/api/v1/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, input)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPatch,
+			"/api/v2/servers/:server_id/channels/:id",
+			serverAndIDPathFields(c, channelID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			input,
+		)
 		if err != nil {
 			return err
 		}
@@ -369,7 +401,7 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		channel, state, err := svc.UpdateChannel(ctx, principal.UserID, channelID, expectedETag, input)
+		ch, state, err := svc.UpdateChannel(ctx, principal.UserID, channelID, expectedETag, input)
 		if state.Replay != nil {
 			return commandhttp.ReplayDurable(c, *state.Replay)
 		}
@@ -387,15 +419,12 @@ func UpdateChannelHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		c.Response().Header().Set("ETag", channel.ETag)
-		setStateHeaders(c, state)
-		return commandhttp.OK(c, http.StatusOK, channel)
+		c.Response().Header().Set("ETag", ch.ETag)
+		return commandhttp.OK(c, http.StatusOK, ch)
 	})
 }
 
-// DeleteChannelHandler handles DELETE /api/v1/channels/:id. The route must be
-// mounted behind AuthN; Service reauthorizes channel.manage at the exact
-// channel scope at sequencer dequeue.
+// DeleteChannelHandler handles DELETE /api/v2/servers/:server_id/channels/:id.
 func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -410,7 +439,14 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/channels/:id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/channels/:id",
+			serverAndIDPathFields(c, channelID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -431,31 +467,32 @@ func DeleteChannelHandler(svc *Service) echo.HandlerFunc {
 		case errors.Is(err, ErrPreconditionFailed):
 			return api.NewError(api.CodePreconditionFailed, http.StatusPreconditionFailed, "precondition failed")
 		case errors.Is(err, ErrChannelActive):
-			return api.NewError(api.CodeVoiceControlUnavailable, http.StatusConflict, "channel has active voice authority")
+			return api.NewError(api.CodeChannelInUse, http.StatusConflict, "channel has active voice members")
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case err != nil:
 			return err
 		}
-		setStateHeaders(c, state)
 		return commandhttp.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// ListGroupAccessHandler handles GET /api/v1/groups/:id/access. The route must
-// be mounted behind AuthN; Service checks visibility and group.manage at the
-// exact group scope.
+// ListGroupAccessHandler handles GET /api/v2/servers/:server_id/groups/:id/access.
 func ListGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		groupID, err := pathID(c.Param("id"))
 		if err != nil {
 			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
-		limit, offset, err := pagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
+			return err
 		}
-		response, etag, err := svc.ListGroupAccess(c.Request().Context(), principal.UserID, groupID, limit, offset)
+		cursorID, _, err := api.DecodeIDCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
+		}
+		response, etag, err := svc.ListGroupAccess(c.Request().Context(), principal.UserID, groupID, cursorID, limit)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
 			return api.NewError(api.CodeGroupNotFound, http.StatusNotFound, "group not found")
@@ -469,9 +506,7 @@ func ListGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// AddGroupAccessHandler handles POST /api/v1/groups/:id/access. The route must
-// be mounted behind AuthN; Service reauthorizes group.manage and compares the
-// exact group ETag inside its sequenced transaction.
+// AddGroupAccessHandler handles POST /api/v2/servers/:server_id/groups/:id/access.
 func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -493,14 +528,18 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		if req.GrantParent {
 			return api.InvalidField("grant_parent", "is only valid for channel access")
 		}
-		if req.ParentETag != "" {
-			return api.InvalidField("parent_etag", "is only valid for channel access")
-		}
-		accessPrincipal, err := accessPrincipalFromRequest(req)
+		accessPrincipal, err := accessPrincipalFromRequest(req.Principal)
 		if err != nil {
-			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
+			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodPost, "/api/v1/groups/:id/access", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, accessPrincipal)
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodPost,
+			"/api/v2/servers/:server_id/groups/:id/access",
+			serverAndIDPathFields(c, groupID),
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			accessPrincipal,
+		)
 		if err != nil {
 			return err
 		}
@@ -527,11 +566,11 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case errors.Is(err, ErrInvalidAccessPrincipal):
-			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
+			return api.InvalidField("principal", "must contain exactly one valid principal matching kind")
 		case err != nil:
 			return err
 		}
-		setAccessMutationHeaders(c, result)
+		c.Response().Header().Set("ETag", result.ETag)
 		status := http.StatusOK
 		if result.Created {
 			status = http.StatusCreated
@@ -540,9 +579,7 @@ func AddGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// DeleteGroupAccessHandler handles DELETE /api/v1/groups/:id/access/:access_id.
-// The route must be mounted behind AuthN; Service reauthorizes group.manage and
-// compares the exact group ETag inside its sequenced transaction.
+// DeleteGroupAccessHandler handles DELETE /api/v2/servers/:server_id/groups/:id/access/:access_id.
 func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -561,7 +598,15 @@ func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/groups/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(groupID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		pathFields := append(serverAndIDPathFields(c, groupID), realtime.CanonicalField{Name: "access_id", Value: strconv.FormatInt(accessID, 10)})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/groups/:id/access/:access_id",
+			pathFields,
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -586,25 +631,27 @@ func DeleteGroupAccessHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		setAccessMutationHeaders(c, result)
+		c.Response().Header().Set("ETag", result.ETag)
 		return commandhttp.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// ListChannelAccessHandler handles GET /api/v1/channels/:id/access. The route
-// must be mounted behind AuthN; Service checks visibility and channel.manage at
-// the exact channel scope.
+// ListChannelAccessHandler handles GET /api/v2/servers/:server_id/channels/:id/access.
 func ListChannelAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		channelID, err := pathID(c.Param("id"))
 		if err != nil {
 			return api.InvalidField("id", "must be a positive decimal snowflake ID")
 		}
-		limit, offset, err := pagination(c)
+		limit, err := api.ParseLimit(c.QueryParam("limit"))
 		if err != nil {
-			return api.InvalidField("limit", "limit must be 1-100 and offset must be non-negative")
+			return err
 		}
-		response, etag, err := svc.ListChannelAccess(c.Request().Context(), principal.UserID, channelID, limit, offset)
+		cursorID, _, err := api.DecodeIDCursor(c.QueryParam("cursor"))
+		if err != nil {
+			return err
+		}
+		response, etag, err := svc.ListChannelAccess(c.Request().Context(), principal.UserID, channelID, cursorID, limit)
 		switch {
 		case errors.Is(err, ErrTargetNotFound):
 			return api.NewError(api.CodeChannelNotFound, http.StatusNotFound, "channel not found")
@@ -618,10 +665,8 @@ func ListChannelAccessHandler(svc *Service) echo.HandlerFunc {
 	})
 }
 
-// AddChannelAccessHandler handles POST /api/v1/channels/:id/access. The route
-// must be mounted behind AuthN; Service reauthorizes channel.invite, compares
-// the channel ETag, and when grant_parent is true compares parent_etag from the
-// JSON body and returns the updated parent_etag in the JSON response.
+// AddChannelAccessHandler handles POST /api/v2/servers/:server_id/channels/:id/access.
+// grant_parent executes atomically under the channel's single If-Match header.
 func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -640,30 +685,19 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		if err := api.Bind(c, &req); err != nil {
 			return err
 		}
-		accessPrincipal, err := accessPrincipalFromRequest(req)
+		accessPrincipal, err := accessPrincipalFromRequest(req.Principal)
 		if err != nil {
-			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
-		}
-		expectedParentETag := ""
-		if req.GrantParent {
-			if req.ParentETag == "" {
-				return api.NewError(api.CodePreconditionRequired, http.StatusPreconditionRequired, "parent_etag is required when grant_parent is true")
-			}
-			if !realtime.StrongETagValid(req.ParentETag) {
-				return api.InvalidField("parent_etag", "must contain exactly one strong ETag")
-			}
-			expectedParentETag = req.ParentETag
+			return err
 		}
 		input := ChannelAccessInput{
 			Principal:   accessPrincipal,
 			GrantParent: req.GrantParent,
-			ParentETag:  expectedParentETag,
 		}
 		identity, err := realtime.NewHTTPCommandIdentity(
 			principal.UserID,
 			http.MethodPost,
-			"/api/v1/channels/:id/access",
-			[]realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}},
+			"/api/v2/servers/:server_id/channels/:id/access",
+			serverAndIDPathFields(c, channelID),
 			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
 			input,
 		)
@@ -677,7 +711,7 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		if replayed {
 			return nil
 		}
-		result, err := svc.AddChannelAccess(ctx, principal.UserID, channelID, expectedETag, expectedParentETag, input)
+		result, err := svc.AddChannelAccess(ctx, principal.UserID, channelID, expectedETag, input)
 		if result.State.Replay != nil {
 			return commandhttp.ReplayDurable(c, *result.State.Replay)
 		}
@@ -695,22 +729,20 @@ func AddChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		case errors.Is(err, ErrPermissionRequired):
 			return echo.ErrForbidden
 		case errors.Is(err, ErrInvalidAccessPrincipal):
-			return api.InvalidField("principal_type", "must contain exactly one valid principal matching principal_type")
+			return api.InvalidField("principal", "must contain exactly one valid principal matching kind")
 		case err != nil:
 			return err
 		}
-		setAccessMutationHeaders(c, result)
+		c.Response().Header().Set("ETag", result.ETag)
 		status := http.StatusOK
 		if result.Created {
 			status = http.StatusCreated
 		}
-		return commandhttp.OK(c, status, snapshotChannelAccessResponse(result.Entry, result.ParentETag))
+		return commandhttp.OK(c, status, snapshotAccessResponse(result.Entry))
 	})
 }
 
-// DeleteChannelAccessHandler handles DELETE /api/v1/channels/:id/access/:access_id.
-// The route must be mounted behind AuthN; Service reauthorizes channel.invite
-// and compares the exact channel ETag inside its sequenced transaction.
+// DeleteChannelAccessHandler handles DELETE /api/v2/servers/:server_id/channels/:id/access/:access_id.
 func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, principal *rbac.Principal) error {
 		key, err := idempotencyKey(c)
@@ -729,7 +761,15 @@ func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		identity, err := realtime.NewHTTPCommandIdentity(principal.UserID, http.MethodDelete, "/api/v1/channels/:id/access/:access_id", []realtime.CanonicalField{{Name: "id", Value: strconv.FormatInt(channelID, 10)}, {Name: "access_id", Value: strconv.FormatInt(accessID, 10)}}, []realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}}, struct{}{})
+		pathFields := append(serverAndIDPathFields(c, channelID), realtime.CanonicalField{Name: "access_id", Value: strconv.FormatInt(accessID, 10)})
+		identity, err := realtime.NewHTTPCommandIdentity(
+			principal.UserID,
+			http.MethodDelete,
+			"/api/v2/servers/:server_id/channels/:id/access/:access_id",
+			pathFields,
+			[]realtime.CanonicalField{{Name: "If-Match", Value: expectedETag}},
+			struct{}{},
+		)
 		if err != nil {
 			return err
 		}
@@ -754,27 +794,23 @@ func DeleteChannelAccessHandler(svc *Service) echo.HandlerFunc {
 		case err != nil:
 			return err
 		}
-		setAccessMutationHeaders(c, result)
+		c.Response().Header().Set("ETag", result.ETag)
 		return commandhttp.NoContent(c, http.StatusNoContent)
 	})
 }
 
-// pagination parses the shared bounded list query shape.
-func pagination(c *echo.Context) (limit, offset int64, err error) {
-	limit = 50
-	if raw := c.QueryParam("limit"); raw != "" {
-		limit, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || limit < 1 || limit > 100 {
-			return 0, 0, errors.New("invalid limit")
-		}
+// serverPathFields extracts the server_id path field when present.
+func serverPathFields(c *echo.Context) []realtime.CanonicalField {
+	if sid := c.Param("server_id"); sid != "" {
+		return []realtime.CanonicalField{{Name: "server_id", Value: sid}}
 	}
-	if raw := c.QueryParam("offset"); raw != "" {
-		offset, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || offset < 0 {
-			return 0, 0, errors.New("invalid offset")
-		}
-	}
-	return limit, offset, nil
+	return nil
+}
+
+// serverAndIDPathFields returns canonical path fields for server-scoped :id routes.
+func serverAndIDPathFields(c *echo.Context, id int64) []realtime.CanonicalField {
+	fields := serverPathFields(c)
+	return append(fields, realtime.CanonicalField{Name: "id", Value: strconv.FormatInt(id, 10)})
 }
 
 // optionalID parses an optional query snowflake.
@@ -822,40 +858,30 @@ func exactIfMatch(c *echo.Context) (string, error) {
 	return values[0], nil
 }
 
-// accessPrincipalFromRequest parses a JSON ACL request into the exact-one
-// service principal shape while preserving decimal snowflake precision.
-func accessPrincipalFromRequest(req accessRequest) (AccessPrincipalInput, error) {
-	switch req.PrincipalType {
+// accessPrincipalFromRequest parses a Protocol v2 tagged principal object into
+// the exact-one service principal shape with accurate field error attribution.
+func accessPrincipalFromRequest(req accessPrincipalRequest) (AccessPrincipalInput, error) {
+	switch req.Kind {
 	case "user":
 		if req.RoleKey != nil {
-			return AccessPrincipalInput{}, errors.New("role key supplied for user principal")
+			return AccessPrincipalInput{}, api.InvalidField("principal.role_key", "must be omitted for user principal")
 		}
-		userID, err := optionalIDValue(req.UserID)
+		userID, err := optionalIDValue(req.ID)
 		if err != nil || userID == nil {
-			return AccessPrincipalInput{}, errors.New("invalid user principal")
+			return AccessPrincipalInput{}, api.InvalidField("principal.id", "must be a positive decimal snowflake ID")
 		}
 		return AccessPrincipalInput{Type: "user", UserID: userID}, nil
 	case "role":
-		if req.UserID != nil || req.RoleKey == nil || *req.RoleKey == "" {
-			return AccessPrincipalInput{}, errors.New("invalid role principal")
+		if req.ID != nil {
+			return AccessPrincipalInput{}, api.InvalidField("principal.id", "must be omitted for role principal")
+		}
+		if req.RoleKey == nil || *req.RoleKey == "" {
+			return AccessPrincipalInput{}, api.InvalidField("principal.role_key", "must be a non-empty role key")
 		}
 		return AccessPrincipalInput{Type: "role", RoleKey: req.RoleKey}, nil
 	default:
-		return AccessPrincipalInput{}, errors.New("invalid principal type")
+		return AccessPrincipalInput{}, api.InvalidField("principal.kind", "must be user or role")
 	}
-}
-
-// setStateHeaders exposes the exact post-publication checkpoint for a
-// successful mutation.
-func setStateHeaders(c *echo.Context, state StateCommand) {
-	commandhttp.SetStateCommandHeaders(c, state.CommandID, state.Checkpoint, state.Cursor)
-}
-
-// setAccessMutationHeaders exposes the post-command resource ETag along with
-// normal state headers.
-func setAccessMutationHeaders(c *echo.Context, result AccessMutation) {
-	c.Response().Header().Set("ETag", result.ETag)
-	setStateHeaders(c, result.State)
 }
 
 // idempotencyKey validates the one required retry key field for HTTP mutations.

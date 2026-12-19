@@ -1,6 +1,6 @@
 package auth
 
-// Request payloads for the authentication endpoints.
+// Request payloads for the Protocol v2 authentication and account endpoints.
 
 type loginRequest struct {
 	Username string `json:"username" validate:"required,username"`
@@ -21,6 +21,7 @@ type registerRequest struct {
 	Password string `json:"password" validate:"required,password"`
 	Nickname string `json:"nickname" validate:"omitempty,max=32"`
 	Invite   string `json:"invite" validate:"omitempty,invite_code"`
+	DeviceID string `json:"device_id" validate:"required,device_id"`
 }
 
 type zephyrPassLoginRequest struct {
@@ -38,6 +39,7 @@ type activateRequest struct {
 	Username string `json:"username" validate:"required,username"`
 	Password string `json:"password" validate:"required,password"`
 	Nickname string `json:"nickname" validate:"omitempty,max=32"`
+	DeviceID string `json:"device_id" validate:"required,device_id"`
 }
 
 type activateZephyrPassRequest struct {
@@ -53,12 +55,13 @@ type activationIdentityRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	Nickname string `json:"nickname"`
+	DeviceID string `json:"device_id"`
 }
 
 type inviteCreateRequest struct {
-	Role      string `json:"role" validate:"omitempty,max=64"`
-	Uses      int64  `json:"uses" validate:"omitempty,min=1"`
-	ExpiresAt int64  `json:"expires_at" validate:"omitempty,min=1"`
+	RoleKey    string `json:"role_key" validate:"omitempty,max=64"`
+	MaxUses    *int64 `json:"max_uses" validate:"omitempty,min=1"`
+	DurationMS *int64 `json:"duration_ms" validate:"omitempty,min=1"`
 }
 
 type updateProfileRequest struct {
@@ -66,10 +69,10 @@ type updateProfileRequest struct {
 }
 
 type resetPasswordRequest struct {
-	Password string `json:"password" validate:"required,password"`
+	NewPassword string `json:"new_password" validate:"required,password"`
 }
 
 type changeOwnPasswordRequest struct {
-	OldPassword string `json:"old_password" validate:"required"`
-	NewPassword string `json:"new_password" validate:"required,password"`
+	CurrentPassword string `json:"current_password" validate:"required"`
+	NewPassword     string `json:"new_password" validate:"required,password"`
 }

@@ -2,7 +2,9 @@ package auth_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"zephyr.vox/server/ce/internal/auth"
@@ -48,10 +50,10 @@ func TestLogoutImmediatelyRevokesLoggedOutDeviceAccessTokenWithoutAffectingOther
 	}
 }
 
-// TestDeleteUserEmitsCascadeModerationMuteRemoved proves that deleting a user
-// who has active persisted mutes emits moderation.mute.removed alongside
-// user.deleted and increments ModerationEpoch.
-func TestDeleteUserEmitsCascadeModerationMuteRemoved(t *testing.T) {
+// TestDeleteUserEmitsCascadeModerationUpdated proves that deleting a user who
+// has active persisted mutes emits the Protocol v2 consolidated
+// moderation.updated event alongside user.deleted and increments ModerationEpoch.
+func TestDeleteUserEmitsCascadeModerationUpdated(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	admin := e.createUser(t, "admin", "secret123", "admin")
@@ -95,16 +97,29 @@ func TestDeleteUserEmitsCascadeModerationMuteRemoved(t *testing.T) {
 	if state.Current().ModerationEpoch() != 1 {
 		t.Fatalf("ModerationEpoch after DeleteUser with mute = %d, want 1", state.Current().ModerationEpoch())
 	}
-	var sawDeleted, sawMuteRemoved bool
+	var sawDeleted, sawModerationUpdated bool
 	for _, event := range publication.Capture().Events {
 		switch event.EventType {
 		case "user.deleted":
+			var body struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(event.Data, &body); err != nil || body.ID != strconv.FormatInt(target.ID, 10) {
+				t.Fatalf("user.deleted body = %s, err = %v", string(event.Data), err)
+			}
 			sawDeleted = true
-		case "moderation.mute.removed":
-			sawMuteRemoved = true
+		case "moderation.updated":
+			var body struct {
+				Scope           realtime.ScopeDTO `json:"scope"`
+				ModerationEpoch uint64            `json:"moderation_epoch"`
+			}
+			if err := json.Unmarshal(event.Data, &body); err != nil || body.Scope.Kind != "server" || body.ModerationEpoch != 1 {
+				t.Fatalf("moderation.updated body = %s, err = %v", string(event.Data), err)
+			}
+			sawModerationUpdated = true
 		}
 	}
-	if !sawDeleted || !sawMuteRemoved {
-		t.Fatalf("events after DeleteUser: sawDeleted=%v sawMuteRemoved=%v", sawDeleted, sawMuteRemoved)
+	if !sawDeleted || !sawModerationUpdated {
+		t.Fatalf("events after DeleteUser: sawDeleted=%v sawModerationUpdated=%v", sawDeleted, sawModerationUpdated)
 	}
 }

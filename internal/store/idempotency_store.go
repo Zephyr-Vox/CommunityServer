@@ -15,7 +15,7 @@ import (
 
 const (
 	// CommandIdempotencyTTL is the durable retry window for completed HTTP
-	// commands. Runtime-only secrets stay in the shorter realtime cache instead.
+	// commands.
 	CommandIdempotencyTTL = 24 * time.Hour
 	// MaxCommandIdempotencyRecords bounds durable records across the one server.
 	MaxCommandIdempotencyRecords = 100_000
@@ -37,11 +37,9 @@ var (
 )
 
 // IdempotencyHeaders contains the only resource response headers retained for
-// durable HTTP replay. State checkpoint headers are stored separately because
-// they must be suppressed after a process epoch change.
+// durable HTTP replay.
 type IdempotencyHeaders struct {
 	ETag         string
-	ParentETag   string
 	Location     string
 	CacheControl string
 	Pragma       string
@@ -59,9 +57,6 @@ type CommandIdempotencyRecord struct {
 	Status         int64
 	ResultBody     json.RawMessage
 	Headers        IdempotencyHeaders
-	StreamEpoch    string
-	GEID           uint64
-	StateCursor    string
 	CreatedAt      int64
 	ExpiresAt      int64
 }
@@ -133,9 +128,7 @@ func admitDurableIdempotency(ctx context.Context, q *db.Queries, now func() int6
 	return nil
 }
 
-// Save stores record in a transaction previously admitted by Admit. The caller
-// must persist the exact final checkpoint and cursor returned by a publication
-// reservation before committing the transaction that contains its mutation.
+// Save stores record in a transaction previously admitted by Admit.
 func (s *IdempotencyStore) Save(ctx context.Context, record CommandIdempotencyRecord) error {
 	if !s.transactional || !s.admitted || s.saved {
 		return ErrCommandIdempotencyAdmission
@@ -159,13 +152,9 @@ func (s *IdempotencyStore) Save(ctx context.Context, record CommandIdempotencyRe
 		Status:         record.Status,
 		ResultBody:     string(record.ResultBody),
 		Etag:           nullString(optionalNonEmpty(record.Headers.ETag)),
-		ParentEtag:     nullString(optionalNonEmpty(record.Headers.ParentETag)),
 		Location:       nullString(optionalNonEmpty(record.Headers.Location)),
 		CacheControl:   nullString(optionalNonEmpty(record.Headers.CacheControl)),
 		Pragma:         nullString(optionalNonEmpty(record.Headers.Pragma)),
-		StreamEpoch:    record.StreamEpoch,
-		Geid:           int64(record.GEID),
-		StateCursor:    record.StateCursor,
 		CreatedAt:      record.CreatedAt,
 		ExpiresAt:      record.ExpiresAt,
 	}); err != nil {
@@ -176,8 +165,7 @@ func (s *IdempotencyStore) Save(ctx context.Context, record CommandIdempotencyRe
 }
 
 // Prune removes all principal and installation-scoped records whose durable
-// retry window has expired and returns the combined number removed. It may be
-// called by bounded maintenance work.
+// retry window has expired and returns the combined number removed.
 func (s *IdempotencyStore) Prune(ctx context.Context) (int64, error) {
 	now := s.now()
 	commands, err := s.q.DeleteExpiredCommandIdempotency(ctx, now)
@@ -198,9 +186,6 @@ func (s *IdempotencyStore) Prune(ctx context.Context) (int64, error) {
 // commandIdempotencyRecordFromDB converts generated nullable resource headers
 // and preserves the canonical JSON result as an independent byte slice.
 func commandIdempotencyRecordFromDB(row db.CommandIdempotency) (*CommandIdempotencyRecord, error) {
-	if row.Geid < 0 {
-		return nil, ErrInvalidIdempotencyRecord
-	}
 	return &CommandIdempotencyRecord{
 		PrincipalID:    row.PrincipalID,
 		IdempotencyKey: row.IdempotencyKey,
@@ -211,24 +196,19 @@ func commandIdempotencyRecordFromDB(row db.CommandIdempotency) (*CommandIdempote
 		ResultBody:     append(json.RawMessage(nil), row.ResultBody...),
 		Headers: IdempotencyHeaders{
 			ETag:         optionalStringValue(row.Etag),
-			ParentETag:   optionalStringValue(row.ParentEtag),
 			Location:     optionalStringValue(row.Location),
 			CacheControl: optionalStringValue(row.CacheControl),
 			Pragma:       optionalStringValue(row.Pragma),
 		},
-		StreamEpoch: row.StreamEpoch,
-		GEID:        uint64(row.Geid),
-		StateCursor: row.StateCursor,
-		CreatedAt:   row.CreatedAt,
-		ExpiresAt:   row.ExpiresAt,
+		CreatedAt: row.CreatedAt,
+		ExpiresAt: row.ExpiresAt,
 	}, nil
 }
 
 // validCommandIdempotencyRecord rejects malformed stable identities and replay
-// data before SQLite sees it. Full stream-epoch validation belongs to realtime,
-// but the store still enforces the fixed persisted representation length.
+// data before SQLite sees it.
 func validCommandIdempotencyRecord(record CommandIdempotencyRecord) bool {
-	if record.PrincipalID <= 0 || !idempotencyKeyRE.MatchString(record.IdempotencyKey) || len(record.Endpoint) == 0 || len(record.Endpoint) > 256 || hasHeaderLineBreak(record.Endpoint) || record.CommandID <= 0 || record.Status < 100 || record.Status > 599 || !streamEpochRE.MatchString(record.StreamEpoch) || record.StateCursor == "" || record.CreatedAt < 0 || record.ExpiresAt != record.CreatedAt+CommandIdempotencyTTL.Milliseconds() {
+	if record.PrincipalID <= 0 || !idempotencyKeyRE.MatchString(record.IdempotencyKey) || len(record.Endpoint) == 0 || len(record.Endpoint) > 256 || hasHeaderLineBreak(record.Endpoint) || record.CommandID <= 0 || record.Status < 100 || record.Status > 599 || record.CreatedAt < 0 || record.ExpiresAt != record.CreatedAt+CommandIdempotencyTTL.Milliseconds() {
 		return false
 	}
 	if len(record.RequestHMAC) != 64 {
@@ -237,14 +217,12 @@ func validCommandIdempotencyRecord(record CommandIdempotencyRecord) bool {
 	if _, err := hex.DecodeString(record.RequestHMAC); err != nil {
 		return false
 	}
-	if !json.Valid(record.ResultBody) || hasInvalidHeaderValue(record.Headers.ETag) || hasInvalidHeaderValue(record.Headers.ParentETag) || hasInvalidHeaderValue(record.Headers.Location) || hasInvalidHeaderValue(record.Headers.CacheControl) || hasInvalidHeaderValue(record.Headers.Pragma) {
-		return false
-	}
-	return record.GEID <= uint64(^uint64(0)>>1)
+	return json.Valid(record.ResultBody) &&
+		!hasInvalidHeaderValue(record.Headers.ETag) &&
+		!hasInvalidHeaderValue(record.Headers.Location) &&
+		!hasInvalidHeaderValue(record.Headers.CacheControl) &&
+		!hasInvalidHeaderValue(record.Headers.Pragma)
 }
-
-// streamEpochRE matches the persisted lower-case 128-bit process epoch form.
-var streamEpochRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // optionalNonEmpty maps an optional header value to the store's SQL helper.
 func optionalNonEmpty(value string) *string {

@@ -8,8 +8,9 @@ import (
 )
 
 // RegistrationIdempotencyRecord is a completed public registration result.
-// It has no principal or activation-code identity because registration is its
-// own installation-scoped durable command contract.
+// Plaintext tokens are never persisted here; ResultBody stores only the
+// non-secret account reference needed to re-issue a fresh login session on
+// idempotent replay.
 type RegistrationIdempotencyRecord struct {
 	InstallationID string
 	IdempotencyKey string
@@ -18,9 +19,6 @@ type RegistrationIdempotencyRecord struct {
 	Status         int64
 	ResultBody     json.RawMessage
 	Headers        IdempotencyHeaders
-	StreamEpoch    string
-	GEID           uint64
-	StateCursor    string
 	CreatedAt      int64
 	ExpiresAt      int64
 }
@@ -85,13 +83,9 @@ func (s *RegistrationIdempotencyStore) Save(ctx context.Context, record Registra
 		Status:         record.Status,
 		ResultBody:     string(record.ResultBody),
 		Etag:           nullString(optionalNonEmpty(record.Headers.ETag)),
-		ParentEtag:     nullString(optionalNonEmpty(record.Headers.ParentETag)),
 		Location:       nullString(optionalNonEmpty(record.Headers.Location)),
 		CacheControl:   nullString(optionalNonEmpty(record.Headers.CacheControl)),
 		Pragma:         nullString(optionalNonEmpty(record.Headers.Pragma)),
-		StreamEpoch:    record.StreamEpoch,
-		Geid:           int64(record.GEID),
-		StateCursor:    record.StateCursor,
 		CreatedAt:      record.CreatedAt,
 		ExpiresAt:      record.ExpiresAt,
 	}); err != nil {
@@ -104,9 +98,6 @@ func (s *RegistrationIdempotencyStore) Save(ctx context.Context, record Registra
 // registrationIdempotencyRecordFromDB converts one generated row and rejects
 // malformed persisted replay data before it reaches the HTTP adapter.
 func registrationIdempotencyRecordFromDB(row db.RegistrationIdempotency) (*RegistrationIdempotencyRecord, error) {
-	if row.Geid < 0 {
-		return nil, ErrInvalidIdempotencyRecord
-	}
 	record := &RegistrationIdempotencyRecord{
 		InstallationID: row.InstallationID,
 		IdempotencyKey: row.IdempotencyKey,
@@ -116,16 +107,12 @@ func registrationIdempotencyRecordFromDB(row db.RegistrationIdempotency) (*Regis
 		ResultBody:     append(json.RawMessage(nil), row.ResultBody...),
 		Headers: IdempotencyHeaders{
 			ETag:         optionalStringValue(row.Etag),
-			ParentETag:   optionalStringValue(row.ParentEtag),
 			Location:     optionalStringValue(row.Location),
 			CacheControl: optionalStringValue(row.CacheControl),
 			Pragma:       optionalStringValue(row.Pragma),
 		},
-		StreamEpoch: row.StreamEpoch,
-		GEID:        uint64(row.Geid),
-		StateCursor: row.StateCursor,
-		CreatedAt:   row.CreatedAt,
-		ExpiresAt:   row.ExpiresAt,
+		CreatedAt: row.CreatedAt,
+		ExpiresAt: row.ExpiresAt,
 	}
 	if !validRegistrationRecord(*record) {
 		return nil, ErrInvalidIdempotencyRecord
@@ -136,8 +123,11 @@ func registrationIdempotencyRecordFromDB(row db.RegistrationIdempotency) (*Regis
 // validRegistrationRecord rejects malformed installation identities and
 // replay data before it reaches SQLite or an HTTP response.
 func validRegistrationRecord(record RegistrationIdempotencyRecord) bool {
-	if !validActivationIdentity(record.InstallationID) || !idempotencyKeyRE.MatchString(record.IdempotencyKey) || !validHex(record.RequestHMAC, 32) || record.CommandID <= 0 || record.Status < 100 || record.Status > 599 || !streamEpochRE.MatchString(record.StreamEpoch) || record.StateCursor == "" || record.CreatedAt < 0 || record.ExpiresAt != record.CreatedAt+CommandIdempotencyTTL.Milliseconds() || !json.Valid(record.ResultBody) || record.GEID > uint64(^uint64(0)>>1) {
+	if !validActivationIdentity(record.InstallationID) || !idempotencyKeyRE.MatchString(record.IdempotencyKey) || !validHex(record.RequestHMAC, 32) || record.CommandID <= 0 || record.Status < 100 || record.Status > 599 || record.CreatedAt < 0 || record.ExpiresAt != record.CreatedAt+CommandIdempotencyTTL.Milliseconds() || !json.Valid(record.ResultBody) {
 		return false
 	}
-	return !hasInvalidHeaderValue(record.Headers.ETag) && !hasInvalidHeaderValue(record.Headers.ParentETag) && !hasInvalidHeaderValue(record.Headers.Location) && !hasInvalidHeaderValue(record.Headers.CacheControl) && !hasInvalidHeaderValue(record.Headers.Pragma)
+	return !hasInvalidHeaderValue(record.Headers.ETag) &&
+		!hasInvalidHeaderValue(record.Headers.Location) &&
+		!hasInvalidHeaderValue(record.Headers.CacheControl) &&
+		!hasInvalidHeaderValue(record.Headers.Pragma)
 }

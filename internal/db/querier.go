@@ -108,6 +108,7 @@ type Querier interface {
 	ListUsersWithRoleBindings(ctx context.Context) ([]int64, error)
 	ListZephyrPassAccounts(ctx context.Context) ([]ZephyrpassAccount, error)
 	RotateSession(ctx context.Context, arg RotateSessionParams) (Session, error)
+	RotateSessionGrace(ctx context.Context, arg RotateSessionGraceParams) (Session, error)
 	SeedInstallationState(ctx context.Context, installationID string) (int64, error)
 	SeedRole(ctx context.Context, arg SeedRoleParams) error
 	SeedServerPermissionConfig(ctx context.Context, arg SeedServerPermissionConfigParams) error

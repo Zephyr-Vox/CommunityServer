@@ -1,6 +1,6 @@
 package api
 
-// Error is a structured Protocol v1 business or transport error. It carries the
+// Error is a structured Protocol v2 business or transport error. It carries the
 // HTTP status for transport semantics, the global <domain>.<reason> code,
 // whether the client may safely retry, optional structured details, and an
 // optional Retry-After delay in seconds.
@@ -9,7 +9,7 @@ type Error struct {
 	HTTPCode   int
 	Message    string
 	Retryable  bool
-	Data       any
+	Details    any
 	RetryAfter int
 	err        error
 }
@@ -32,9 +32,9 @@ func NewRetryableError(code string, httpCode int, message string, retryAfterSeco
 	}
 }
 
-// WithData attaches optional structured error details and returns the error.
-func (e *Error) WithData(data any) *Error {
-	e.Data = data
+// WithDetails attaches optional structured error details and returns the error.
+func (e *Error) WithDetails(details any) *Error {
+	e.Details = details
 	return e
 }
 
@@ -70,7 +70,11 @@ func (e *Error) StatusCode() int {
 }
 
 // FieldErrors is implemented by validation errors that carry one message per
-// request field; the central error handler folds them into data.fields.
+// request field; the central error handler folds them into details.fields.
 type FieldErrors interface {
 	Fields() map[string]string
 }
+
+// ErrorMapper translates domain or infrastructure sentinel errors into a
+// structured Protocol v2 Error without coupling package api to domain packages.
+type ErrorMapper func(err error) *Error

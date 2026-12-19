@@ -31,12 +31,17 @@ func newAvatarEcho(t *testing.T, e *env) *echo.Echo {
 	app.Validator = validation.New()
 	app.HTTPErrorHandler = api.NewErrorHandler(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	app.Use(echojwt.WithConfig(echojwt.Config{
-		SigningKey:    e.secret,
-		NewClaimsFunc: func(c *echo.Context) jwt.Claims { return &auth.Claims{} },
+		ParseTokenFunc: func(_ *echo.Context, tokenString string) (any, error) {
+			claims, err := auth.ParseAccess(e.secret, "", tokenString)
+			if err != nil {
+				return nil, err
+			}
+			return &jwt.Token{Claims: claims, Valid: true}, nil
+		},
 	}))
-	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals)))
-	app.POST("/api/v1/me/avatar", img.UploadAvatarHandler(e.svc))
-	app.DELETE("/api/v1/me/avatar", img.DeleteAvatarHandler(e.svc))
+	app.Use(rbacecho.AuthN(auth.NewPrincipalResolver(e.principals, "")))
+	app.POST("/api/v2/me/avatar", img.UploadAvatarHandler(e.svc))
+	app.DELETE("/api/v2/me/avatar", img.DeleteAvatarHandler(e.svc))
 	return app
 }
 
@@ -88,8 +93,8 @@ func TestUploadAvatarHandlerSuccess(t *testing.T) {
 	createUser(t, e, "alice")
 	token := loginToken(t, e, "alice")
 
-	body, ctype := multipartBody(t, "file", pngBytes(t, 100, 50, nrgba(10, 20, 30)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
+	body, ctype := multipartBody(t, "avatar", pngBytes(t, 100, 50, nrgba(10, 20, 30)))
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -105,13 +110,19 @@ func TestUploadAvatarHandlerSuccess(t *testing.T) {
 	if !ok || !managedNameRE.MatchString(name) {
 		t.Fatalf("avatar = %v, want managed name", data["avatar"])
 	}
+	if hash, ok := data["avatar_hash"].(string); !ok || len(hash) != 64 {
+		t.Fatalf("avatar_hash = %v, want 64-hex sha256", data["avatar_hash"])
+	}
+	if data["username"] != "alice" || data["auth_source"] != "local" {
+		t.Fatalf("expected full UserAccount response, got %+v", data)
+	}
 }
 
 func TestUploadAvatarHandlerUnauthorized(t *testing.T) {
 	e := newEnv(t, defaultCfg())
 	app := newAvatarEcho(t, e)
-	body, ctype := multipartBody(t, "file", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", "", ctype, body)
+	body, ctype := multipartBody(t, "avatar", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", "", ctype, body)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401", rec.Code)
 	}
@@ -130,7 +141,7 @@ func TestUploadAvatarHandlerMissingFile(t *testing.T) {
 	}
 	w.Close()
 
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, w.FormDataContentType(), &buf)
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", token, w.FormDataContentType(), &buf)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -149,8 +160,8 @@ func TestUploadAvatarHandlerNotImage(t *testing.T) {
 	createUser(t, e, "alice")
 	token := loginToken(t, e, "alice")
 
-	body, ctype := multipartBody(t, "file", []byte("hello, definitely not an image"))
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
+	body, ctype := multipartBody(t, "avatar", []byte("hello, definitely not an image"))
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusUnsupportedMediaType {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -173,8 +184,8 @@ func TestUploadAvatarHandlerPayloadTooLarge(t *testing.T) {
 	createUser(t, e, "alice")
 	token := loginToken(t, e, "alice")
 
-	body, ctype := multipartBody(t, "file", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, ctype, body)
+	body, ctype := multipartBody(t, "avatar", pngBytes(t, 32, 32, nrgba(1, 2, 3)))
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", token, ctype, body)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -199,7 +210,7 @@ func TestUploadAvatarHandlerRejectsOversizedTrailingPartBeforeCommit(t *testing.
 
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	file, err := writer.CreateFormFile("file", "avatar.png")
+	file, err := writer.CreateFormFile("avatar", "avatar.png")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +224,7 @@ func TestUploadAvatarHandlerRejectsOversizedTrailingPartBeforeCommit(t *testing.
 		t.Fatal(err)
 	}
 
-	rec := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", token, writer.FormDataContentType(), &body)
+	rec := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", token, writer.FormDataContentType(), &body)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
@@ -259,15 +270,15 @@ func TestUploadAvatarHandlerTranscodeBusy(t *testing.T) {
 	))
 	app := newAvatarEcho(t, e)
 
-	body, ctype := multipartBody(t, "file", pngBytes(t, 8, 8, nrgba(1, 2, 3)))
+	body, ctype := multipartBody(t, "avatar", pngBytes(t, 8, 8, nrgba(1, 2, 3)))
 	firstDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		firstDone <- doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", firstToken, ctype, body)
+		firstDone <- doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", firstToken, ctype, body)
 	}()
 	<-started
 
-	secondBody, secondType := multipartBody(t, "file", pngBytes(t, 8, 8, nrgba(4, 5, 6)))
-	second := doRequest(t, app, http.MethodPost, "/api/v1/me/avatar", secondToken, secondType, secondBody)
+	secondBody, secondType := multipartBody(t, "avatar", pngBytes(t, 8, 8, nrgba(4, 5, 6)))
+	second := doRequest(t, app, http.MethodPost, "/api/v2/me/avatar", secondToken, secondType, secondBody)
 	if second.Code != http.StatusServiceUnavailable {
 		t.Fatalf("second status = %d, body = %s", second.Code, second.Body.String())
 	}
@@ -298,7 +309,7 @@ func TestDeleteAvatarHandler(t *testing.T) {
 	token := loginToken(t, e, "alice")
 
 	// Idempotent: deleting without an avatar returns 204.
-	rec := doRequest(t, app, http.MethodDelete, "/api/v1/me/avatar", token, "", nil)
+	rec := doRequest(t, app, http.MethodDelete, "/api/v2/me/avatar", token, "", nil)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}

@@ -53,9 +53,9 @@ func (q *Queries) CreateLocalCredential(ctx context.Context, arg CreateLocalCred
 }
 
 const createUser = `-- name: CreateUser :one
-INSERT INTO users (id, auth_source, username, nickname, avatar, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+INSERT INTO users (id, auth_source, username, nickname, avatar, avatar_hash, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type CreateUserParams struct {
@@ -64,6 +64,7 @@ type CreateUserParams struct {
 	Username   string         `json:"username"`
 	Nickname   string         `json:"nickname"`
 	Avatar     sql.NullString `json:"avatar"`
+	AvatarHash sql.NullString `json:"avatar_hash"`
 	CreatedAt  int64          `json:"created_at"`
 	UpdatedAt  int64          `json:"updated_at"`
 }
@@ -75,6 +76,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		arg.Username,
 		arg.Nickname,
 		arg.Avatar,
+		arg.AvatarHash,
 		arg.CreatedAt,
 		arg.UpdatedAt,
 	)
@@ -85,6 +87,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,
@@ -123,6 +126,7 @@ SELECT
     u.username,
     u.nickname,
     u.avatar,
+    u.avatar_hash,
     u.auth_version,
     u.banned_at,
     u.last_login_at,
@@ -140,6 +144,7 @@ type GetLocalUserByUsernameRow struct {
 	Username     string         `json:"username"`
 	Nickname     string         `json:"nickname"`
 	Avatar       sql.NullString `json:"avatar"`
+	AvatarHash   sql.NullString `json:"avatar_hash"`
 	AuthVersion  int64          `json:"auth_version"`
 	BannedAt     sql.NullInt64  `json:"banned_at"`
 	LastLoginAt  sql.NullInt64  `json:"last_login_at"`
@@ -157,6 +162,7 @@ func (q *Queries) GetLocalUserByUsername(ctx context.Context, username string) (
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,
@@ -168,7 +174,7 @@ func (q *Queries) GetLocalUserByUsername(ctx context.Context, username string) (
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users WHERE id = ?
+SELECT id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at FROM users WHERE id = ?
 `
 
 func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
@@ -180,6 +186,7 @@ func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,
@@ -190,7 +197,7 @@ func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
 }
 
 const listAllUsers = `-- name: ListAllUsers :many
-SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
+SELECT id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
 ORDER BY id
 `
 
@@ -209,6 +216,7 @@ func (q *Queries) ListAllUsers(ctx context.Context) ([]User, error) {
 			&i.Username,
 			&i.Nickname,
 			&i.Avatar,
+			&i.AvatarHash,
 			&i.AuthVersion,
 			&i.BannedAt,
 			&i.LastLoginAt,
@@ -229,18 +237,19 @@ func (q *Queries) ListAllUsers(ctx context.Context) ([]User, error) {
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
-ORDER BY created_at DESC
-LIMIT ? OFFSET ?
+SELECT id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at FROM users
+WHERE (?1 = 0 OR id < ?1)
+ORDER BY id DESC
+LIMIT ?2
 `
 
 type ListUsersParams struct {
-	Limit  int64 `json:"limit"`
-	Offset int64 `json:"offset"`
+	CursorID int64 `json:"cursor_id"`
+	Limit    int64 `json:"limit"`
 }
 
 func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error) {
-	rows, err := q.db.QueryContext(ctx, listUsers, arg.Limit, arg.Offset)
+	rows, err := q.db.QueryContext(ctx, listUsers, arg.CursorID, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +263,7 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 			&i.Username,
 			&i.Nickname,
 			&i.Avatar,
+			&i.AvatarHash,
 			&i.AuthVersion,
 			&i.BannedAt,
 			&i.LastLoginAt,
@@ -294,19 +304,20 @@ func (q *Queries) SetLocalPasswordHash(ctx context.Context, arg SetLocalPassword
 
 const setUserAvatar = `-- name: SetUserAvatar :one
 UPDATE users
-SET avatar = ?, updated_at = ?
+SET avatar = ?, avatar_hash = ?, updated_at = ?
 WHERE id = ?
-RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type SetUserAvatarParams struct {
-	Avatar    sql.NullString `json:"avatar"`
-	UpdatedAt int64          `json:"updated_at"`
-	ID        int64          `json:"id"`
+	Avatar     sql.NullString `json:"avatar"`
+	AvatarHash sql.NullString `json:"avatar_hash"`
+	UpdatedAt  int64          `json:"updated_at"`
+	ID         int64          `json:"id"`
 }
 
 func (q *Queries) SetUserAvatar(ctx context.Context, arg SetUserAvatarParams) (User, error) {
-	row := q.db.QueryRowContext(ctx, setUserAvatar, arg.Avatar, arg.UpdatedAt, arg.ID)
+	row := q.db.QueryRowContext(ctx, setUserAvatar, arg.Avatar, arg.AvatarHash, arg.UpdatedAt, arg.ID)
 	var i User
 	err := row.Scan(
 		&i.ID,
@@ -314,6 +325,7 @@ func (q *Queries) SetUserAvatar(ctx context.Context, arg SetUserAvatarParams) (U
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,
@@ -361,7 +373,7 @@ const updateUserIdentity = `-- name: UpdateUserIdentity :one
 UPDATE users
 SET username = ?, nickname = ?, updated_at = ?
 WHERE id = ?
-RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type UpdateUserIdentityParams struct {
@@ -380,6 +392,7 @@ func (q *Queries) UpdateUserIdentity(ctx context.Context, arg UpdateUserIdentity
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,
@@ -393,7 +406,7 @@ const updateUserNickname = `-- name: UpdateUserNickname :one
 UPDATE users
 SET nickname = ?, updated_at = ?
 WHERE id = ?
-RETURNING id, auth_source, username, nickname, avatar, auth_version, banned_at, last_login_at, created_at, updated_at
+RETURNING id, auth_source, username, nickname, avatar, avatar_hash, auth_version, banned_at, last_login_at, created_at, updated_at
 `
 
 type UpdateUserNicknameParams struct {
@@ -411,6 +424,7 @@ func (q *Queries) UpdateUserNickname(ctx context.Context, arg UpdateUserNickname
 		&i.Username,
 		&i.Nickname,
 		&i.Avatar,
+		&i.AvatarHash,
 		&i.AuthVersion,
 		&i.BannedAt,
 		&i.LastLoginAt,

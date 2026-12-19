@@ -151,7 +151,7 @@ func TestOversizedPresenceActivityRejectedBeforePublication(t *testing.T) {
 }
 
 // TestPresenceActivityTypeRestrictedToEnum verifies that activity types are
-// restricted to the canonical v1 enum (`playing` / `listening`) and reject empty
+// restricted to the canonical v2 enum (`playing` / `listening`) and reject empty
 // or unrecognized values before publication.
 func TestPresenceActivityTypeRestrictedToEnum(t *testing.T) {
 	state := newLifecycleTestState(t)
@@ -197,6 +197,97 @@ func TestPresenceActivityTypeRestrictedToEnum(t *testing.T) {
 		}); !errors.Is(err, realtime.ErrInvalidPresence) {
 			t.Fatalf("invalid activity type %q err = %v, want ErrInvalidPresence", invalidType, err)
 		}
+	}
+}
+
+// TestPresenceSetNotOverwrittenByDelayedInitialPresenceCoalesce proves that a
+// queued or already-drained initial_presence coalesce command from OnSyncLive
+// never overwrites a subsequent explicit presence.set (presenceSeq guard).
+func TestPresenceSetNotOverwrittenByDelayedInitialPresenceCoalesce(t *testing.T) {
+	state := newLifecycleTestState(t)
+	publication := newLifecycleTestPublication(t, state)
+	sequencer := newWatchedSequencer(t, publication, func(err error) { t.Errorf("sequencer fatal: %v", err) })
+	coordinator := realtime.NewConnectionCoordinator()
+	publisher, err := realtime.NewConnectionStatePublisher(state, sequencer, coordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = publisher.Close(ctx)
+	})
+
+	reservation, err := coordinator.ReserveConnect(1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, _, err := publisher.Activate(context.Background(), reservation, lifecycleTransport{}, time.Now().Add(time.Hour).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the single sequencer worker behind a barrier so OnSyncLive's 1ms
+	// coalesce timer drains initial_presence into SubmitControlBatch BEFORE
+	// SetPresence executes, forcing the stale onlineCommand to run after
+	// presenceSeq has already been incremented.
+	hold := newTestBarrier()
+	t.Cleanup(hold.Release)
+	blockerDone := make(chan error, 1)
+	go func() {
+		_, err := sequencer.Submit(context.Background(), realtime.PostCommitCommand{
+			QueueBytes: 1,
+			Execute: func(_ context.Context, _ int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
+				hold.Wait()
+				return realtime.CommandOutput{}, execution.MarkNoop()
+			},
+		})
+		blockerDone <- err
+	}()
+	hold.Await(t)
+
+	// Queue explicit initial_presence ("afk") and let runOnlineBatches's 1ms
+	// coalesce timer drain it into the sequencer's control queue.
+	publisher.OnSyncLive(ref, &realtime.Presence{Status: "afk"})
+	time.Sleep(15 * time.Millisecond)
+
+	// Issue a newer presence.set ("dnd" + activity) while the drained
+	// onlineCommand is still queued in the sequencer.
+	wantActivity := &realtime.PresenceActivity{Type: "playing", Name: "Chess", Privacy: "public"}
+	setDone := make(chan error, 1)
+	go func() {
+		_, err := publisher.SetPresence(context.Background(), ref, "dnd", wantActivity)
+		setDone <- err
+	}()
+	waitForQueueDepth(t, sequencer, 1)
+
+	hold.Release()
+	if err := <-blockerDone; err != nil {
+		t.Fatalf("blocker command = %v", err)
+	}
+	if err := <-setDone; err != nil {
+		t.Fatalf("SetPresence = %v", err)
+	}
+
+	// Allow any additional background online batch cycles to settle.
+	time.Sleep(20 * time.Millisecond)
+
+	got := state.Current().Presence(1)
+	if got.Status != "dnd" || got.Activity == nil || *got.Activity != *wantActivity {
+		t.Fatalf("final presence = %+v, want dnd with %+v", got, wantActivity)
+	}
+
+	// Only one presence.updated event (for dnd) should exist; the stale
+	// initial_presence ("afk") must have been suppressed as a no-op.
+	capture := publication.Capture()
+	presenceEvents := 0
+	for _, ev := range capture.Events {
+		if ev.EventType == "presence.updated" {
+			presenceEvents++
+		}
+	}
+	if presenceEvents != 1 {
+		t.Fatalf("presence.updated event count = %d, want 1 (stale initial_presence must not emit)", presenceEvents)
 	}
 }
 

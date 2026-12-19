@@ -20,9 +20,9 @@ type SessionStore struct {
 func (s *SessionStore) Now() int64 { return s.now() }
 
 // Upsert creates a session for a device, or replaces the existing one for the
-// same (user, device) pair while keeping the old token hash for reuse detection.
-// Concurrent upserts for the same device are serialized by SQLite; the last
-// writer wins.
+// same (user, device) pair while clearing any previous token hash and grace
+// metadata. Concurrent upserts for the same device are serialized by SQLite;
+// the last writer wins.
 func (s *SessionStore) Upsert(ctx context.Context, userID int64, deviceID, tokenHash string, expiresAt int64) (*db.Session, error) {
 	id, err := s.idGen.Next()
 	if err != nil {
@@ -30,14 +30,16 @@ func (s *SessionStore) Upsert(ctx context.Context, userID int64, deviceID, token
 	}
 	now := s.now()
 	sess, err := s.q.UpsertSession(ctx, db.UpsertSessionParams{
-		ID:            id,
-		UserID:        userID,
-		DeviceID:      deviceID,
-		TokenHash:     tokenHash,
-		PrevTokenHash: nullString(nil),
-		ExpiresAt:     expiresAt,
-		LastUsedAt:    now,
-		CreatedAt:     now,
+		ID:                  id,
+		UserID:              userID,
+		DeviceID:            deviceID,
+		TokenHash:           tokenHash,
+		PrevTokenHash:       nullString(nil),
+		GraceIdempotencyKey: nullString(nil),
+		GraceExpiresAt:      nullInt64(nil),
+		ExpiresAt:           expiresAt,
+		LastUsedAt:          now,
+		CreatedAt:           now,
 	})
 	if err != nil {
 		return nil, mapError(err)
@@ -74,18 +76,46 @@ func (s *SessionStore) GetByID(ctx context.Context, id int64) (*db.Session, erro
 	return &sess, nil
 }
 
-// Rotate moves a session to a new refresh token. Presenting the previous token
-// afterwards is treated as reuse: the session is revoked and ErrSessionReused
-// is returned. Each step is a single atomic SQL statement, so concurrent
-// refreshes cannot double-rotate: the first one wins, the second one sees the
-// old token as the previous token and triggers reuse detection.
-func (s *SessionStore) Rotate(ctx context.Context, oldTokenHash, newTokenHash string, expiresAt int64) (*db.Session, error) {
+// Rotate moves a session to a new refresh token and records a crash-safe SQLite
+// grace window keyed by graceKey until graceExpiresAt.
+//
+// Process:
+//  1. Attempt an atomic primary rotation matching token_hash = oldTokenHash and
+//     expires_at > now. On success, prev_token_hash becomes oldTokenHash and
+//     grace metadata is persisted for retries with the same Idempotency-Key.
+//  2. If oldTokenHash is not the current token and graceKey is non-empty,
+//     attempt an atomic grace rotation matching prev_token_hash = oldTokenHash,
+//     grace_idempotency_key = graceKey, and grace_expires_at > now. On success,
+//     token_hash is updated to newTokenHash while prev_token_hash and grace
+//     fields stay unchanged so repeated retries within the window remain valid
+//     even across process restarts.
+//  3. Otherwise, delete any session whose prev_token_hash matches oldTokenHash.
+//     A match means a rotated token was replayed without the matching grace key
+//     or after the grace window expired, returning ErrSessionReused; zero rows
+//     means the token is unknown or expired, returning ErrNotFound.
+func (s *SessionStore) Rotate(
+	ctx context.Context,
+	oldTokenHash, newTokenHash, graceKey string,
+	graceExpiresAt, expiresAt, now int64,
+) (*db.Session, error) {
+	if now <= 0 {
+		now = s.now()
+	}
+	var graceKeyArg sql.NullString
+	var graceExpArg sql.NullInt64
+	if graceKey != "" && graceExpiresAt > now {
+		graceKeyArg = sql.NullString{String: graceKey, Valid: true}
+		graceExpArg = sql.NullInt64{Int64: graceExpiresAt, Valid: true}
+	}
+
 	rotated, err := s.q.RotateSession(ctx, db.RotateSessionParams{
-		NewTokenHash: newTokenHash,
-		LastUsedAt:   s.now(),
-		ExpiresAt:    expiresAt,
-		OldTokenHash: oldTokenHash,
-		Now:          s.now(),
+		NewTokenHash:        newTokenHash,
+		GraceIdempotencyKey: graceKeyArg,
+		GraceExpiresAt:      graceExpArg,
+		LastUsedAt:          now,
+		ExpiresAt:           expiresAt,
+		OldTokenHash:        oldTokenHash,
+		Now:                 now,
 	})
 	if err == nil {
 		return &rotated, nil
@@ -94,8 +124,25 @@ func (s *SessionStore) Rotate(ctx context.Context, oldTokenHash, newTokenHash st
 		return nil, mapError(err)
 	}
 
-	// Not the current token. If it matches the previous one, a rotated-away
-	// token was presented: revoke the session.
+	if graceKey != "" {
+		graced, err := s.q.RotateSessionGrace(ctx, db.RotateSessionGraceParams{
+			NewTokenHash:        newTokenHash,
+			LastUsedAt:          now,
+			ExpiresAt:           expiresAt,
+			OldTokenHash:        oldTokenHash,
+			GraceIdempotencyKey: graceKey,
+			Now:                 now,
+		})
+		if err == nil {
+			return &graced, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, mapError(err)
+		}
+	}
+
+	// Not the current token and not a valid grace retry. If it matches the
+	// previous token hash, a rotated-away token was replayed: revoke the session.
 	n, err := s.q.DeleteSessionByPrevTokenHash(ctx, nullString(&oldTokenHash))
 	if err != nil {
 		return nil, mapError(err)

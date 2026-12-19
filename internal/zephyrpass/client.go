@@ -321,6 +321,7 @@ func (c *Client) VerifyRemoteTicket(ctx context.Context, rawToken, expectedAudie
 		AuthVersion:    data.AuthVersion,
 		ProfileVersion: data.ProfileVersion,
 		ServerFP:       strings.ToLower(data.ServerFP),
+		ExpiresAtMS:    data.ExpiresAt,
 		Profile:        data.Profile,
 	}, nil
 }

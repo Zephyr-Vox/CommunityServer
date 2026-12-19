@@ -481,12 +481,16 @@ func TestVoiceObserverPublishesStandardLifecycleEvents(t *testing.T) {
 		t.Fatal("voice.authority.updated was not published for the first bind")
 	}
 
-	// Owner close with abnormal status first detaches voice authority during the
-	// grace window, then revokes it and publishes voice.authority.updated once
-	// grace expires.
+	// Owner close with abnormal status (4004 sync/eof) first detaches voice
+	// authority during the grace window, then expires it and publishes
+	// voice.authority.updated with reason "expired" once grace elapses.
 	coordinator.SetVoiceDetachGrace(40 * time.Millisecond)
-	if !coordinator.BeginDisconnect(owner, 4000, "eof") {
+	if !coordinator.BeginDisconnect(owner, 4004, "eof") {
 		t.Fatal("owner close did not claim connection")
+	}
+	detached, ok := coordinator.VoiceAuthority(1)
+	if !ok || detached.State != realtime.VoiceAuthorityDetached {
+		t.Fatalf("authority immediately after abnormal 4004 close = (%+v, %v), want detached", detached, ok)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -501,14 +505,36 @@ func TestVoiceObserverPublishesStandardLifecycleEvents(t *testing.T) {
 	capture = publication.Capture()
 	sawCleared := false
 	for _, event := range capture.Events {
-		if event.EventType == "voice.authority.updated" && event.RecipientUserID == 1 && strings.Contains(string(event.Data), `"authority":null`) {
+		if event.EventType == "voice.authority.updated" && event.RecipientUserID == 1 && strings.Contains(string(event.Data), `"authority":null`) && strings.Contains(string(event.Data), `"reason":"expired"`) {
 			sawCleared = true
 		}
 		if event.EventType == "voice.revoked" || event.EventType == "voice.disconnected" {
-			t.Fatalf("legacy event %q must not be published in Protocol v1", event.EventType)
+			t.Fatalf("legacy event %q must not be published in Protocol v2", event.EventType)
 		}
 	}
 	if !sawCleared {
-		t.Fatal("cleared voice.authority.updated was not published after owner close grace expiry")
+		t.Fatal("cleared voice.authority.updated (reason=expired) was not published after owner close grace expiry")
+	}
+}
+
+func TestVoiceRevocationReasonUnifiedMapping(t *testing.T) {
+	cases := map[string]protocol.RevocationReason{
+		"replaced":                   protocol.RevocationReplaced,
+		"left":                       protocol.RevocationLeft,
+		"channel_deleted":            protocol.RevocationChannelDeleted,
+		"access_lost":                protocol.RevocationAccessLost,
+		"kicked":                     protocol.RevocationKicked,
+		"banned":                     protocol.RevocationBanned,
+		"remote_account_unavailable": protocol.RevocationBanned,
+		"auth_revoked":               protocol.RevocationAuthRevoked,
+		"logged_out":                 protocol.RevocationAuthRevoked,
+		"password_changed":           protocol.RevocationAuthRevoked,
+		"expired":                    protocol.RevocationExpired,
+		"server_shutdown":            protocol.RevocationServerShutdown,
+	}
+	for reason, want := range cases {
+		if got := realtime.VoiceRevocationReason(reason); got != want {
+			t.Errorf("VoiceRevocationReason(%q) = %d, want %d", reason, got, want)
+		}
 	}
 }

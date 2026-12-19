@@ -41,6 +41,7 @@ func startLiveRunInDir(t *testing.T, dir string, activate bool) *liveRun {
 		app:            app,
 		cfg:            cfg,
 		baseURL:        "http://" + net.JoinHostPort(cfg.Server.Host, fmt.Sprint(cfg.Server.HTTPPort)),
+		serverID:       app.ServerID(),
 		client:         &http.Client{Timeout: 3 * time.Second},
 		activationCode: activationCode,
 	}
@@ -69,9 +70,9 @@ func startLiveRunInDir(t *testing.T, dir string, activate bool) *liveRun {
 }
 
 // TestServerRestartCursorReturnsEpochChangedNotInvalidCursor verifies end-to-end
-// that deriving the cursor HMAC key from cfg.JWTSecret via HKDF lets a restarted
-// server verify pre-restart cursors and return sync.required with reason
-// "epoch_changed" instead of "invalid_cursor".
+// that deriving the Protocol v2 cursor HMAC key from cfg.JWTSecret via HKDF lets
+// a restarted server verify pre-restart cursors and return op:"err"
+// sync.resync_required with reason "epoch_changed" instead of "invalid_cursor".
 func TestServerRestartCursorReturnsEpochChangedNotInvalidCursor(t *testing.T) {
 	dir := t.TempDir()
 
@@ -86,9 +87,13 @@ func TestServerRestartCursorReturnsEpochChangedNotInvalidCursor(t *testing.T) {
 	conn, _ := openLiveWS(t, run2, owner)
 	defer conn.Close()
 
+	const cmdID = "restart-sync-sub-01"
 	if err := conn.WriteJSON(map[string]any{
-		"type": "sync.hello",
-		"data": map[string]any{"sync_id": 1, "cursor": preRestartCursor},
+		"op":   "cmd",
+		"id":   cmdID,
+		"name": "sync.subscribe",
+		"meta": map[string]any{"server_id": run2.serverID},
+		"body": map[string]any{"cursor": preRestartCursor},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -96,16 +101,20 @@ func TestServerRestartCursorReturnsEpochChangedNotInvalidCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if frame.Type != "sync.required" {
-		t.Fatalf("frame.Type = %q, want sync.required (data=%s)", frame.Type, frame.Data)
+	if frame.Op != "err" || frame.ID != cmdID || frame.Name != "sync.subscribe" {
+		t.Fatalf("frame = %+v, want err sync.subscribe (body=%s)", frame, frame.Body)
 	}
-	var req struct {
-		Reason string `json:"reason"`
+	var errBody struct {
+		Code      string `json:"code"`
+		Retryable bool   `json:"retryable"`
+		Details   struct {
+			Reason string `json:"reason"`
+		} `json:"details"`
 	}
-	if err := json.Unmarshal(frame.Data, &req); err != nil {
+	if err := json.Unmarshal(frame.Body, &errBody); err != nil {
 		t.Fatal(err)
 	}
-	if req.Reason != "epoch_changed" {
-		t.Fatalf("sync.required reason = %q, want epoch_changed", req.Reason)
+	if errBody.Code != "sync.resync_required" || !errBody.Retryable || errBody.Details.Reason != "epoch_changed" {
+		t.Fatalf("sync.subscribe err = %+v, want retryable sync.resync_required(epoch_changed)", errBody)
 	}
 }

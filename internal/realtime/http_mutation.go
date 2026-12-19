@@ -39,9 +39,7 @@ type HTTPMutationResponseBuilder func(value any) (HTTPMutationResponse, error)
 // HTTP mutation. It is deliberately request-local and must not be shared
 // between requests.
 type HTTPMutationState struct {
-	CommandID   int64
-	Checkpoint  Checkpoint
-	StateCursor string
+	CommandID int64
 	// Committed reports that the owning database transaction committed before
 	// a later publication phase returned an error.
 	Committed bool
@@ -144,7 +142,7 @@ func HTTPMutationResponseBuilderFromContext(ctx context.Context) (HTTPMutationRe
 }
 
 // WithHTTPMutationState attaches a request-local output carrier for command
-// ID, checkpoint/cursor and same-key in-flight replay metadata.
+// ID and same-key in-flight replay metadata.
 func WithHTTPMutationState(ctx context.Context, state *HTTPMutationState) context.Context {
 	return context.WithValue(ctx, httpMutationStateContextKey{}, state)
 }

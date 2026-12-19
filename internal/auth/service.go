@@ -29,24 +29,13 @@ var (
 	ErrWrongPassword = errors.New("auth: wrong current password")
 )
 
-// TokenPair is the result of a successful login or refresh.
+// TokenPair is the result of a successful login, activation, registration, or refresh.
 type TokenPair struct {
 	AccessToken       string
 	RefreshToken      string
 	AccessExpiresInMS int64
 	AccessExpiresAt   int64
 	ServerTime        int64
-}
-
-type refreshGraceKey struct {
-	sessionID      int64
-	prevTokenHash  string
-	idempotencyKey string
-}
-
-type refreshGraceEntry struct {
-	pair      TokenPair
-	expiresAt int64
 }
 
 // LoginResult augments a TokenPair with the authenticated user.
@@ -59,20 +48,21 @@ type LoginResult struct {
 // It never reads roles: those are resolved per request through the principal
 // cache by the resolver.
 type AuthService struct {
-	stores       *store.Stores
-	users        *store.UserStore
-	sessions     *store.SessionStore
-	principals   *PrincipalCache
-	secret       []byte
-	accessTTL    time.Duration
-	refreshTTL   time.Duration
-	authMode     AuthMode
-	now          func() int64 // Unix milliseconds, injectable for tests
-	connections  ConnectionRevoker
-	gate         MutationGate
-	runtime      *StateMutationRuntime
-	graceMu      sync.Mutex
-	refreshGrace map[refreshGraceKey]refreshGraceEntry
+	stores      *store.Stores
+	users       *store.UserStore
+	sessions    *store.SessionStore
+	principals  *PrincipalCache
+	secret      []byte
+	accessTTL   time.Duration
+	refreshTTL  time.Duration
+	authMode    AuthMode
+	now         func() int64 // Unix milliseconds, injectable for tests
+	connections ConnectionRevoker
+	gate        MutationGate
+	runtime     *StateMutationRuntime
+
+	issuerMu sync.Mutex
+	issuer   string
 }
 
 // SetAuthMode configures which auth sources Login and Refresh accept.
@@ -81,6 +71,14 @@ func (s *AuthService) SetAuthMode(mode AuthMode) {
 		mode = AuthModeHybrid
 	}
 	s.authMode = mode
+}
+
+// SetIssuer configures the installation_id placed in the JWT iss claim. When
+// unset, AuthService lazily resolves and caches it from installation_state.
+func (s *AuthService) SetIssuer(issuer string) {
+	s.issuerMu.Lock()
+	s.issuer = issuer
+	s.issuerMu.Unlock()
 }
 
 // SetConnectionRevoker installs the lifecycle owner used by session and
@@ -109,17 +107,66 @@ func NewAuthService(
 	now func() int64,
 ) *AuthService {
 	return &AuthService{
-		stores:       stores,
-		users:        stores.Users,
-		sessions:     stores.Sessions,
-		principals:   principals,
-		secret:       secret,
-		accessTTL:    accessTTL,
-		refreshTTL:   refreshTTL,
-		authMode:     AuthModeHybrid,
-		now:          now,
-		refreshGrace: make(map[refreshGraceKey]refreshGraceEntry),
+		stores:     stores,
+		users:      stores.Users,
+		sessions:   stores.Sessions,
+		principals: principals,
+		secret:     secret,
+		accessTTL:  accessTTL,
+		refreshTTL: refreshTTL,
+		authMode:   AuthModeHybrid,
+		now:        now,
 	}
+}
+
+// resolveIssuer returns the JWT issuer (installation_id), lazily loading and
+// caching it from installation_state when not explicitly configured.
+func (s *AuthService) resolveIssuer(ctx context.Context) (string, error) {
+	s.issuerMu.Lock()
+	issuer := s.issuer
+	s.issuerMu.Unlock()
+	if issuer != "" {
+		return issuer, nil
+	}
+	state, err := s.stores.Installation.Get(ctx)
+	if err != nil {
+		return "", err
+	}
+	s.issuerMu.Lock()
+	if s.issuer == "" {
+		s.issuer = state.InstallationID
+	}
+	issuer = s.issuer
+	s.issuerMu.Unlock()
+	return issuer, nil
+}
+
+// IssueSession creates or replaces the login session for (user, deviceID) after
+// verifying auth.mode, local ban status, and cached ZephyrPass remote status.
+// Used by 1-RTT activation, registration, and idempotent registration replay.
+func (s *AuthService) IssueSession(ctx context.Context, user *db.User, deviceID string) (*TokenPair, error) {
+	if !s.authMode.AllowsSource(user.AuthSource) {
+		return nil, ErrMethodDisabled
+	}
+	if user.BannedAt.Valid {
+		return nil, ErrUserBanned
+	}
+	if user.AuthSource == store.AuthSourceZephyrPass {
+		acct, err := s.stores.ZephyrPass.GetByUserID(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		if acct.RemoteStatus != "active" {
+			return nil, ErrRemoteAccountUnavailable
+		}
+	}
+	s.cleanupExpired(ctx, s.now())
+	pair, err := s.issue(ctx, user.ID, user.AuthVersion, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.users.TouchLastLogin(ctx, user.ID)
+	return pair, nil
 }
 
 // Login authenticates a local user, creates (or replaces) the session for the
@@ -162,9 +209,10 @@ func (s *AuthService) Login(ctx context.Context, username, password, deviceID st
 
 // Refresh rotates the session to a new refresh token and issues a fresh
 // access token. Within 30 seconds of a rotation, retrying the previous refresh
-// token with the same idempotencyKey replays the newly issued pair without
-// triggering reuse revocation; presenting the old token with a different or
-// missing key, or after the 30-second window, revokes the entire login session.
+// token with the exact same idempotencyKey mints a fresh pair via SQLite's
+// persisted grace window without tripping reuse detection — even across server
+// restarts. Presenting the previous token with a different/missing key or after
+// the 30-second window revokes the entire login session.
 func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey string) (*TokenPair, error) {
 	newRefresh, err := randomHex(32)
 	if err != nil {
@@ -187,44 +235,16 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey 
 	unlock := s.principals.LockMutation(previous.UserID)
 	defer unlock()
 
-	if idempotencyKey != "" {
-		if entry, ok := s.lookupRefreshGrace(previous.ID, oldTokenHash, idempotencyKey, now); ok {
-			current, err := s.sessions.GetByID(ctx, previous.ID)
-			if errors.Is(err, store.ErrNotFound) {
-				s.clearRefreshGrace(previous.ID)
-				return nil, ErrInvalidRefresh
-			}
-			if err != nil {
-				return nil, err
-			}
-			if current.ExpiresAt <= now || !current.PrevTokenHash.Valid || current.PrevTokenHash.String != oldTokenHash {
-				s.clearRefreshGrace(previous.ID)
-			} else {
-				user, err := s.users.GetUserByID(ctx, current.UserID)
-				if errors.Is(err, store.ErrNotFound) {
-					_ = s.sessions.Delete(ctx, current.ID)
-					s.clearRefreshGrace(current.ID)
-					s.principals.Invalidate(current.UserID)
-					s.disconnectLoginSession(current.UserID, current.ID, "account_deleted")
-					return nil, ErrInvalidRefresh
-				}
-				if err != nil {
-					return nil, err
-				}
-				if err := s.checkRefreshAllowed(ctx, current.UserID, current.ID, user); err != nil {
-					return nil, err
-				}
-				replayed := entry.pair
-				replayed.ServerTime = now
-				replayed.AccessExpiresInMS = max(int64(0), replayed.AccessExpiresAt-now)
-				return &replayed, nil
-			}
-		}
-	}
-
-	sess, err := s.sessions.Rotate(ctx, oldTokenHash, sha256Hex(newRefresh), now+s.refreshTTL.Milliseconds())
+	sess, err := s.sessions.Rotate(
+		ctx,
+		oldTokenHash,
+		sha256Hex(newRefresh),
+		idempotencyKey,
+		now+refreshGraceTTL.Milliseconds(),
+		now+s.refreshTTL.Milliseconds(),
+		now,
+	)
 	if errors.Is(err, store.ErrSessionReused) {
-		s.clearRefreshGrace(previous.ID)
 		s.principals.Invalidate(previous.UserID)
 		s.disconnectLoginSession(previous.UserID, previous.ID, "refresh_reused")
 		return nil, ErrRefreshReused
@@ -239,7 +259,6 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey 
 	user, err := s.users.GetUserByID(ctx, sess.UserID)
 	if errors.Is(err, store.ErrNotFound) {
 		_ = s.sessions.Delete(ctx, sess.ID)
-		s.clearRefreshGrace(sess.ID)
 		s.principals.Invalidate(sess.UserID)
 		s.disconnectLoginSession(sess.UserID, sess.ID, "account_deleted")
 		return nil, ErrInvalidRefresh
@@ -252,27 +271,22 @@ func (s *AuthService) Refresh(ctx context.Context, refreshToken, idempotencyKey 
 	}
 	s.principals.Invalidate(sess.UserID)
 
-	access, err := SignAccess(s.secret, sess.UserID, user.AuthVersion, sess.ID, s.accessTTL, time.UnixMilli(now))
+	issuer, err := s.resolveIssuer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	access, err := SignAccess(s.secret, issuer, sess.UserID, user.AuthVersion, sess.ID, s.accessTTL, time.UnixMilli(now))
 	if err != nil {
 		return nil, err
 	}
 	accessTTLMS := s.accessTTL.Milliseconds()
-	pair := TokenPair{
+	return &TokenPair{
 		AccessToken:       access,
 		RefreshToken:      newRefresh,
 		AccessExpiresInMS: accessTTLMS,
 		AccessExpiresAt:   now + accessTTLMS,
 		ServerTime:        now,
-	}
-	s.clearRefreshGrace(sess.ID)
-	if idempotencyKey != "" {
-		s.storeRefreshGrace(refreshGraceKey{
-			sessionID:      sess.ID,
-			prevTokenHash:  oldTokenHash,
-			idempotencyKey: idempotencyKey,
-		}, pair, now+refreshGraceTTL.Milliseconds(), now)
-	}
-	return &pair, nil
+	}, nil
 }
 
 // Logout revokes the session behind the refresh token. Logging out with an
@@ -305,7 +319,6 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 		return nil
 	}
 	if err == nil {
-		s.clearRefreshGrace(current.ID)
 		s.principals.Invalidate(current.UserID)
 		s.disconnectLoginSession(current.UserID, current.ID, "logged_out")
 	}
@@ -316,7 +329,11 @@ func (s *AuthService) Logout(ctx context.Context, refreshToken string) error {
 // bound login session. Invalid or expired tokens return an error so callers
 // cannot use malformed Authorization headers to probe logout.
 func (s *AuthService) LogoutByAccessToken(ctx context.Context, accessToken string) error {
-	claims, err := ParseAccess(s.secret, accessToken)
+	issuer, err := s.resolveIssuer(ctx)
+	if err != nil {
+		return err
+	}
+	claims, err := ParseAccess(s.secret, issuer, accessToken)
 	if err != nil {
 		return err
 	}
@@ -345,51 +362,9 @@ func (s *AuthService) LogoutByAccessToken(ctx context.Context, accessToken strin
 	if err := s.sessions.Delete(ctx, sess.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	s.clearRefreshGrace(sess.ID)
 	s.principals.Invalidate(claims.UserID)
 	s.disconnectLoginSession(claims.UserID, sess.ID, "logged_out")
 	return nil
-}
-
-// lookupRefreshGrace returns a live grace-window entry if present.
-func (s *AuthService) lookupRefreshGrace(sessionID int64, prevTokenHash, idempotencyKey string, now int64) (refreshGraceEntry, bool) {
-	s.graceMu.Lock()
-	defer s.graceMu.Unlock()
-	entry, ok := s.refreshGrace[refreshGraceKey{
-		sessionID:      sessionID,
-		prevTokenHash:  prevTokenHash,
-		idempotencyKey: idempotencyKey,
-	}]
-	if !ok || entry.expiresAt <= now {
-		return refreshGraceEntry{}, false
-	}
-	return entry, true
-}
-
-// storeRefreshGrace records one rotated pair and evicts expired entries.
-func (s *AuthService) storeRefreshGrace(key refreshGraceKey, pair TokenPair, expiresAt, now int64) {
-	s.graceMu.Lock()
-	defer s.graceMu.Unlock()
-	if s.refreshGrace == nil {
-		s.refreshGrace = make(map[refreshGraceKey]refreshGraceEntry)
-	}
-	for k, v := range s.refreshGrace {
-		if v.expiresAt <= now {
-			delete(s.refreshGrace, k)
-		}
-	}
-	s.refreshGrace[key] = refreshGraceEntry{pair: pair, expiresAt: expiresAt}
-}
-
-// clearRefreshGrace removes all grace-window entries for one login session.
-func (s *AuthService) clearRefreshGrace(sessionID int64) {
-	s.graceMu.Lock()
-	defer s.graceMu.Unlock()
-	for k := range s.refreshGrace {
-		if k.sessionID == sessionID {
-			delete(s.refreshGrace, k)
-		}
-	}
 }
 
 // ChangePassword atomically replaces a verified user's password hash, bumps
@@ -557,7 +532,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, actorID, userID int64, 
 // HTTP retry, a verification failure still passes through the sequencer so a
 // concurrent retry with the same Idempotency-Key can replay the completed
 // result instead of failing against the already-rotated hash.
-func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPassword, newPassword string) error {
+func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, currentPassword, newPassword string) error {
 	user, err := s.users.GetUserByID(ctx, userID)
 	var verifyErr error
 	var observedHash string
@@ -575,7 +550,7 @@ func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPa
 			return err
 		} else {
 			observedHash = passwordHash
-			ok, err := VerifyPassword(oldPassword, passwordHash)
+			ok, err := VerifyPassword(currentPassword, passwordHash)
 			if err != nil {
 				return err
 			}
@@ -613,14 +588,12 @@ func (s *AuthService) ChangeOwnPassword(ctx context.Context, userID int64, oldPa
 func (s *AuthService) checkRefreshAllowed(ctx context.Context, userID, sessionID int64, user *db.User) error {
 	if !s.authMode.AllowsSource(user.AuthSource) {
 		_ = s.sessions.Delete(ctx, sessionID)
-		s.clearRefreshGrace(sessionID)
 		s.principals.Invalidate(userID)
 		s.disconnectLoginSession(userID, sessionID, "method_disabled")
 		return ErrMethodDisabled
 	}
 	if user.BannedAt.Valid {
 		_ = s.sessions.Delete(ctx, sessionID)
-		s.clearRefreshGrace(sessionID)
 		s.principals.Invalidate(userID)
 		s.disconnectLoginSession(userID, sessionID, "banned")
 		return ErrUserBanned
@@ -632,7 +605,6 @@ func (s *AuthService) checkRefreshAllowed(ctx context.Context, userID, sessionID
 		}
 		if acct.RemoteStatus != "active" {
 			_ = s.sessions.Delete(ctx, sessionID)
-			s.clearRefreshGrace(sessionID)
 			s.principals.Invalidate(userID)
 			s.disconnectLoginSession(userID, sessionID, "remote_account_unavailable")
 			return ErrRemoteAccountUnavailable
@@ -662,19 +634,22 @@ func (s *AuthService) issue(ctx context.Context, userID, authVersion int64, devi
 	if err != nil {
 		return nil, err
 	}
+	issuer, err := s.resolveIssuer(ctx)
+	if err != nil {
+		return nil, err
+	}
 	now := s.now()
 
 	unlock := s.principals.LockMutation(userID)
 	sess, err := s.sessions.Upsert(ctx, userID, deviceID, sha256Hex(refresh), now+s.refreshTTL.Milliseconds())
 	if err == nil {
-		s.clearRefreshGrace(sess.ID)
 		s.principals.Invalidate(userID)
 	}
 	unlock()
 	if err != nil {
 		return nil, err
 	}
-	access, err := SignAccess(s.secret, userID, authVersion, sess.ID, s.accessTTL, time.UnixMilli(now))
+	access, err := SignAccess(s.secret, issuer, userID, authVersion, sess.ID, s.accessTTL, time.UnixMilli(now))
 	if err != nil {
 		return nil, err
 	}

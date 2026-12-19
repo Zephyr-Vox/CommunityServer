@@ -19,8 +19,8 @@ const (
 	// MaxStateEventCursorBytes bounds an opaque cursor issued by CursorSigner.
 	// Ring entries omit that recipient-specific field, so this space is reserved
 	// before an event enters the ring.
-	MaxStateEventCursorBytes      = 256
-	stateEventCursorEnvelopeBytes = len(`,"cursor":""`)
+	MaxStateEventCursorBytes      = 320
+	stateEventCursorEnvelopeBytes = len(`,"server_id":"","cursor":""`) + 64
 	maxStateEventRingBytes        = MaxStateEventBytes - MaxStateEventCursorBytes - stateEventCursorEnvelopeBytes
 )
 
@@ -87,28 +87,36 @@ type eventSubjectState struct {
 	presence Presence
 }
 
-// Encoded returns the canonical recipient-independent JSON event envelope. The
-// returned bytes do not include a cursor and are safe for the caller to retain.
+// Encoded returns the canonical recipient-independent replay item JSON bytes.
 func (e StateEvent) Encoded() []byte {
 	return append([]byte(nil), e.encoded...)
 }
 
-// EncodedWithCursor returns the final recipient live state.event frame carrying
-// cursor. It checks the wire size again after adding the cursor field.
-func (e StateEvent) EncodedWithCursor(cursor string) ([]byte, error) {
-	if !validStateEventCursor(cursor) {
+// EncodedWithCursor returns the final Protocol v2 live op:"event" 5-key frame
+// carrying serverID and cursor.
+func (e StateEvent) EncodedWithCursor(serverID, cursor string) ([]byte, error) {
+	if !validServerID(serverID) || !validStateEventCursor(cursor) {
 		return nil, ErrInvalidStateEvent
 	}
-	return e.EncodedWithDataAndCursor(e.Data, cursor)
+	return e.EncodedWithDataAndCursor(serverID, e.Data, cursor)
 }
 
 // EncodedWithDataAndCursor serializes e for one live recipient using a
-// privacy-projected payload and cursor under the uniform v1 WS envelope.
-func (e StateEvent) EncodedWithDataAndCursor(data json.RawMessage, cursor string) ([]byte, error) {
-	if !validStateEventCursor(cursor) || !json.Valid(data) {
+// privacy-projected payload, serverID, and cursor under the Protocol v2 5-key
+// WSFrame envelope.
+func (e StateEvent) EncodedWithDataAndCursor(serverID string, data json.RawMessage, cursor string) ([]byte, error) {
+	if !validServerID(serverID) || !validStateEventCursor(cursor) || !json.Valid(data) {
 		return nil, ErrInvalidStateEvent
 	}
-	encoded, err := json.Marshal(stateEventEnvelopeFromEventWithData(e, data, cursor))
+	scope := ScopeToDTO(e.Scope)
+	encoded, err := encodeWSFrame("event", "", e.EventType, &WSFrameMeta{
+		ServerID:    serverID,
+		GEID:        strconv.FormatUint(e.GEID, 10),
+		Cursor:      cursor,
+		Scope:       &scope,
+		CausationID: commandIDText(e.CausationID),
+		TS:          e.ServerTime,
+	}, data)
 	if err != nil {
 		return nil, fmt.Errorf("realtime: encode state event: %w", err)
 	}
@@ -119,12 +127,22 @@ func (e StateEvent) EncodedWithDataAndCursor(data json.RawMessage, cursor string
 }
 
 // EncodedReplayItem serializes e as one cursor-free element inside
-// sync.replay.data.events[] using a privacy-projected payload.
+// sync.replay.body.events[] using a privacy-projected payload.
 func (e StateEvent) EncodedReplayItem(data json.RawMessage) ([]byte, error) {
 	if !json.Valid(data) {
 		return nil, ErrInvalidStateEvent
 	}
-	encoded, err := json.Marshal(stateEventDataFromEventWithData(e, data, ""))
+	scope := ScopeToDTO(e.Scope)
+	encoded, err := json.Marshal(ReplayEventItem{
+		Name: e.EventType,
+		Meta: WSFrameMeta{
+			GEID:        strconv.FormatUint(e.GEID, 10),
+			Scope:       &scope,
+			CausationID: commandIDText(e.CausationID),
+			TS:          e.ServerTime,
+		},
+		Body: data,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("realtime: encode replay event: %w", err)
 	}
@@ -139,15 +157,16 @@ func (e StateEvent) Size() int {
 	return len(e.encoded)
 }
 
-// retainedSize returns the complete bounded ring footprint attributable to e,
-// including compact recipient materialization metadata that is not serialized
-// in the recipient-independent event envelope.
+// retainedSize returns the complete bounded ring footprint attributable to e.
 func (e StateEvent) retainedSize() int {
 	size := len(e.encoded) + len(e.cursorVisibilityEpochs)*16 + len(e.VisibleBeforeUserIDs)*8
 	if e.subjectState != nil {
 		size += 64 + len(e.subjectState.user.Username) + len(e.subjectState.user.Nickname)
 		if e.subjectState.user.Avatar != nil {
 			size += len(*e.subjectState.user.Avatar)
+		}
+		if e.subjectState.user.AvatarHash != nil {
+			size += len(*e.subjectState.user.AvatarHash)
 		}
 		if activity := e.subjectState.presence.Activity; activity != nil {
 			size += len(activity.Type) + len(activity.Name) + len(activity.Privacy)
@@ -157,8 +176,7 @@ func (e StateEvent) retainedSize() int {
 }
 
 // StateRing retains the newest contiguous replayable events within fixed entry
-// and byte limits. Its methods are safe for concurrent use, although normal
-// mutation flows append only through StatePublication.
+// and byte limits.
 type StateRing struct {
 	mu sync.RWMutex
 
@@ -169,7 +187,7 @@ type StateRing struct {
 	maxBytes  int
 }
 
-// NewStateRing creates a state ring with the v1 fixed limits.
+// NewStateRing creates a state ring with the fixed limits.
 func NewStateRing() *StateRing {
 	ring, err := NewStateRingWithLimits(MaxStateRingEntries, MaxStateRingBytes)
 	if err != nil {
@@ -178,8 +196,7 @@ func NewStateRing() *StateRing {
 	return ring
 }
 
-// NewStateRingWithLimits creates a ring with explicit limits for deterministic
-// tests. Production callers use NewStateRing and therefore retain v1 limits.
+// NewStateRingWithLimits creates a ring with explicit limits for deterministic tests.
 func NewStateRingWithLimits(maxEvents, maxBytes int) (*StateRing, error) {
 	if maxEvents <= 0 || maxBytes <= 0 {
 		return nil, ErrInvalidStateRingLimits
@@ -187,8 +204,7 @@ func NewStateRingWithLimits(maxEvents, maxBytes int) (*StateRing, error) {
 	return &StateRing{maxEvents: maxEvents, maxBytes: maxBytes}, nil
 }
 
-// Append validates and atomically appends one contiguous event batch. Events
-// are evicted from the oldest end until both fixed limits hold.
+// Append validates and atomically appends one contiguous event batch.
 func (r *StateRing) Append(events []StateEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -196,9 +212,7 @@ func (r *StateRing) Append(events []StateEvent) error {
 }
 
 // ValidateAppend reports whether events could be appended to r at its current
-// high-water mark without changing retention. StatePublication uses it while
-// reserving a final checkpoint before the associated database transaction
-// commits; Append repeats the validation at the actual commit boundary.
+// high-water mark without changing retention.
 func (r *StateRing) ValidateAppend(events []StateEvent) error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -207,8 +221,7 @@ func (r *StateRing) ValidateAppend(events []StateEvent) error {
 }
 
 // EventsAfter returns every retained event with GEID greater than geid and
-// whether the complete interval from geid is still replayable. A false result
-// means the caller must require a full snapshot rather than replay a suffix.
+// whether the complete interval from geid is still replayable.
 func (r *StateRing) EventsAfter(geid uint64) ([]StateEvent, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -232,27 +245,21 @@ func (r *StateRing) EventsAfter(geid uint64) ([]StateEvent, bool) {
 	return cloneStateEvents(r.events[start:]), true
 }
 
-// Snapshot returns an immutable-copy view of all retained events and their
-// high-water mark. StatePublication.Capture should be used when the snapshot
-// must be paired with one StateVersion.
+// Snapshot returns an immutable-copy view of all retained events and high-water.
 func (r *StateRing) Snapshot() ([]StateEvent, uint64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return cloneStateEvents(r.events), r.highWater
 }
 
-// snapshotRefs returns shallow immutable event references for a caller already
-// operating inside StatePublication's capture boundary. Ring entries and their
-// byte slices are never mutated after append; retaining these refs across
-// eviction is safe, but callers must not expose or modify their slices.
+// snapshotRefs returns shallow immutable event references for StatePublication.
 func (r *StateRing) snapshotRefs() ([]StateEvent, uint64) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return append([]StateEvent(nil), r.events...), r.highWater
 }
 
-// HighWater returns the greatest GEID ever appended to r, including events
-// that have since been evicted by its retention limits.
+// HighWater returns the greatest GEID ever appended to r.
 func (r *StateRing) HighWater() uint64 {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -273,8 +280,6 @@ func (r *StateRing) Bytes() int {
 	return r.bytes
 }
 
-// appendLocked validates a whole batch before mutating the ring. Callers hold
-// r.mu so a failed validation can never leave a partially appended sequence.
 func (r *StateRing) appendLocked(events []StateEvent) error {
 	prepared, err := r.validateAppendLocked(events)
 	if err != nil {
@@ -286,8 +291,6 @@ func (r *StateRing) appendLocked(events []StateEvent) error {
 		r.highWater = event.GEID
 		for len(r.events) > r.maxEvents || r.bytes > r.maxBytes {
 			r.bytes -= r.events[0].retainedSize()
-			// Zero the evicted slot so its encoded/data/subject slices become
-			// eligible for GC before the backing array is eventually replaced.
 			r.events[0] = StateEvent{}
 			r.events = r.events[1:]
 		}
@@ -295,15 +298,11 @@ func (r *StateRing) appendLocked(events []StateEvent) error {
 	if len(r.events) == 0 {
 		r.events = nil
 	} else if cap(r.events) > r.maxEvents && cap(r.events)-len(r.events) >= r.maxEvents {
-		// Compact when reslicing has abandoned a full ring's worth of prefix
-		// capacity so retained backing memory stays bounded near maxEvents.
 		r.events = append([]StateEvent(nil), r.events...)
 	}
 	return nil
 }
 
-// validateAppendLocked normalizes a complete contiguous batch without
-// modifying r. Callers hold either r.mu or r.mu.RLock.
 func (r *StateRing) validateAppendLocked(events []StateEvent) ([]StateEvent, error) {
 	prepared := make([]StateEvent, len(events))
 	expected := r.highWater + 1
@@ -327,8 +326,6 @@ func (r *StateRing) validateAppendLocked(events []StateEvent) ([]StateEvent, err
 	return prepared, nil
 }
 
-// stateEventFromTemplate assigns the publication-owned GEID and timestamp to a
-// validated event template.
 func stateEventFromTemplate(template StateEventTemplate, geid uint64, serverTime int64) (StateEvent, error) {
 	return normalizeStateEvent(StateEvent{
 		GEID:                     geid,
@@ -346,9 +343,6 @@ func stateEventFromTemplate(template StateEventTemplate, geid uint64, serverTime
 	})
 }
 
-// normalizeStateEvent copies one event and encodes the exact body retained in
-// the ring. It accepts no caller-provided encoded cache because callers must
-// not be able to bypass the size and structural validation rules.
 func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 	if event.GEID == 0 || event.EventType == "" || !event.Scope.Valid() || event.CausationID < 0 {
 		return StateEvent{}, ErrInvalidStateEvent
@@ -357,7 +351,7 @@ func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
 	if event.DeliveryPolicy == StateDeliveryVisibleBefore {
-		if event.EventType != "group.deleted" && event.EventType != "channel.deleted" && event.EventType != "channel.member.left" && event.EventType != "moderation.mute.removed" {
+		if event.EventType != "group.deleted" && event.EventType != "channel.deleted" && event.EventType != "channel.member.left" && event.EventType != "moderation.updated" {
 			return StateEvent{}, ErrInvalidStateEvent
 		}
 		for index, userID := range event.VisibleBeforeUserIDs {
@@ -381,58 +375,12 @@ func normalizeStateEvent(event StateEvent) (StateEvent, error) {
 		return StateEvent{}, ErrInvalidStateEvent
 	}
 	event.Data = append(json.RawMessage(nil), event.Data...)
-	encoded, err := json.Marshal(stateEventEnvelopeFromEvent(event, ""))
+	encoded, err := event.EncodedReplayItem(event.Data)
 	if err != nil {
-		return StateEvent{}, fmt.Errorf("realtime: encode state event: %w", err)
+		return StateEvent{}, err
 	}
 	event.encoded = encoded
 	return event, nil
-}
-
-// stateEventData is the canonical v1 event body carried inside live state.event
-// frames (with cursor) and inside sync.replay.data.events[] (without cursor).
-type stateEventData struct {
-	GEID        string          `json:"geid"`
-	Cursor      string          `json:"cursor,omitempty"`
-	Scope       eventScope      `json:"scope"`
-	EventType   string          `json:"event_type"`
-	CausationID string          `json:"causation_id,omitempty"`
-	ServerTime  int64           `json:"server_time"`
-	Payload     json.RawMessage `json:"payload"`
-}
-
-// stateEventEnvelope is the uniform v1 WebSocket envelope for live state events.
-type stateEventEnvelope struct {
-	Type string         `json:"type"`
-	Data stateEventData `json:"data"`
-}
-
-// stateEventEnvelopeFromEvent creates the canonical event envelope for event.
-func stateEventEnvelopeFromEvent(event StateEvent, cursor string) stateEventEnvelope {
-	return stateEventEnvelopeFromEventWithData(event, event.Data, cursor)
-}
-
-// stateEventEnvelopeFromEventWithData creates one live state.event wire frame
-// with the supplied recipient-specific payload projection.
-func stateEventEnvelopeFromEventWithData(event StateEvent, data json.RawMessage, cursor string) stateEventEnvelope {
-	return stateEventEnvelope{
-		Type: "state.event",
-		Data: stateEventDataFromEventWithData(event, data, cursor),
-	}
-}
-
-// stateEventDataFromEventWithData builds the shared inner event DTO for both
-// live state.event frames and sync.replay items.
-func stateEventDataFromEventWithData(event StateEvent, data json.RawMessage, cursor string) stateEventData {
-	return stateEventData{
-		GEID:        strconv.FormatUint(event.GEID, 10),
-		Cursor:      cursor,
-		Scope:       stateEventScope(event.Scope),
-		EventType:   event.EventType,
-		CausationID: commandIDText(event.CausationID),
-		ServerTime:  event.ServerTime,
-		Payload:     data,
-	}
 }
 
 // validStateEventCursor accepts the base64url cursor grammar whose bounded
@@ -448,21 +396,6 @@ func validStateEventCursor(cursor string) bool {
 		return false
 	}
 	return true
-}
-
-// eventScope keeps IDs in the protocol's decimal-string representation.
-type eventScope struct {
-	Type string `json:"type"`
-	ID   string `json:"id,omitempty"`
-}
-
-// stateEventScope converts one validated in-memory scope to its event form.
-func stateEventScope(scope Scope) eventScope {
-	eventScope := eventScope{Type: scope.Type}
-	if scope.ID != 0 {
-		eventScope.ID = strconv.FormatInt(scope.ID, 10)
-	}
-	return eventScope
 }
 
 // commandIDText omits causation for non-command runtime events.

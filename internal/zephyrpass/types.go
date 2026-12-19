@@ -111,6 +111,7 @@ type verifyResponse struct {
 	AuthVersion    int64   `json:"auth_version"`
 	ProfileVersion int64   `json:"profile_version"`
 	ServerFP       string  `json:"server_fp,omitempty"`
+	ExpiresAt      int64   `json:"expires_at,omitempty"`
 	Profile        Profile `json:"profile"`
 }
 

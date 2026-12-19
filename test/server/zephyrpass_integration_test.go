@@ -37,6 +37,7 @@ type mockZephyrPassServer struct {
 	clientID     string
 	clientSecret string
 	usedJTIs     map[string]bool
+	verifyCalls  int
 	batchUsers   []zephyrpass.PublicUser
 	avatarBytes  []byte
 	avatarHash   string
@@ -93,6 +94,9 @@ func newMockZephyrPassServer(t *testing.T, clientID, clientSecret string) *mockZ
 		_, _ = w.Write(m.avatarBytes)
 	})
 	mux.HandleFunc("/api/v1/tokens/verify", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.verifyCalls++
+		m.mu.Unlock()
 		cid, csec, ok := r.BasicAuth()
 		if !ok || cid != m.clientID || csec != m.clientSecret {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -227,7 +231,7 @@ func newZPApp(t *testing.T, dir, authMode, regMode, issuer, clientID, clientSecr
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.Close() })
-	rec := get(t, app, "/api/v1/metadata")
+	rec := get(t, app, "/api/v2/metadata")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("metadata = %d %s", rec.Code, rec.Body.String())
 	}
@@ -236,9 +240,10 @@ func newZPApp(t *testing.T, dir, authMode, regMode, issuer, clientID, clientSecr
 			Auth struct {
 				Mode       string `json:"mode"`
 				ZephyrPass *struct {
-					Issuer         string `json:"issuer"`
-					InstallationID string `json:"installation_id"`
-					VerifiedClient bool   `json:"verified_client"`
+					Issuer          string `json:"issuer"`
+					Audience        string `json:"audience"`
+					VerifiedClient  bool   `json:"verified_client"`
+					RequireServerFP bool   `json:"require_server_fp"`
 				} `json:"zephyrpass"`
 			} `json:"auth"`
 		} `json:"data"`
@@ -251,7 +256,7 @@ func newZPApp(t *testing.T, dir, authMode, regMode, issuer, clientID, clientSecr
 	}
 	instID := ""
 	if env.Data.Auth.ZephyrPass != nil {
-		instID = env.Data.Auth.ZephyrPass.InstallationID
+		instID = env.Data.Auth.ZephyrPass.Audience
 	}
 	return app, instID
 }
@@ -285,51 +290,47 @@ func TestServerFailFastAndIssuerMismatch(t *testing.T) {
 
 func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 	idp := newMockZephyrPassServer(t, "", "")
-	app, instID := newZPApp(t, t.TempDir(), config.AuthModeHybrid, "invite", idp.server.URL, "", "")
+	app, instID := newZPApp(t, t.TempDir(), config.AuthModeHybrid, "invite_only", idp.server.URL, "", "")
 
-	// Activate first owner via ZephyrPass ticket.
+	// Activate first owner via 1-RTT ZephyrPass ticket.
 	code, ok, err := app.EnsureActivationCode(context.Background())
 	if err != nil || !ok {
 		t.Fatalf("EnsureActivationCode: ok=%v err=%v", ok, err)
 	}
 	ownerTicket := idp.signTicket(t, "1001", instID, "jti-owner-act", 1, 1, zephyrpass.Profile{Username: "alice", Nickname: "Alice"})
-	rec := postJSONIdempotency(t, app, "/api/v1/admin/activate/zephyrpass", "zp-activate-owner-0001",
+	rec := postJSONIdempotency(t, app, "/api/v2/admin/activate/zephyrpass", "zp-activate-owner-0001",
 		fmt.Sprintf(`{"code":%q,"ticket":%q,"device_id":"dev-owner"}`, code, ownerTicket))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("activate zephyrpass = %d %s", rec.Code, rec.Body.String())
-	}
-
-	// Local user "alice" coexists peacefully with ZephyrPass user "alice"!
-	invOwnerLogin := idp.signTicket(t, "1001", instID, "jti-owner-login", 1, 1, zephyrpass.Profile{Username: "alice", Nickname: "Alice"})
-	loginRec := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-owner"}`, invOwnerLogin))
-	if loginRec.Code != http.StatusOK {
-		t.Fatalf("owner zp login = %d %s", loginRec.Code, loginRec.Body.String())
 	}
 	var ownerEnv struct {
 		Data struct {
 			AccessToken string `json:"access_token"`
 		} `json:"data"`
 	}
-	_ = json.Unmarshal(loginRec.Body.Bytes(), &ownerEnv)
+	_ = json.Unmarshal(rec.Body.Bytes(), &ownerEnv)
+	if ownerEnv.Data.AccessToken == "" {
+		t.Fatalf("1-RTT activate/zephyrpass missing access_token: %s", rec.Body.String())
+	}
 
-	// Replaying the same zero-config ticket fails.
-	replayRec := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-owner"}`, invOwnerLogin))
+	// Replaying the same zero-config ticket on login fails.
+	replayRec := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-owner"}`, ownerTicket))
 	if replayRec.Code != http.StatusUnauthorized || !strings.Contains(replayRec.Body.String(), api.CodeTicketInvalid) {
 		t.Fatalf("replay = %d %s", replayRec.Code, replayRec.Body.String())
 	}
 
 	// ZephyrPass user cannot call local nickname or password mutation.
-	patchMe := authedReq(t, app, http.MethodPatch, "/api/v1/me", ownerEnv.Data.AccessToken, `{"nickname":"Hack"}`)
+	patchMe := authedReq(t, app, http.MethodPatch, "/api/v2/me", ownerEnv.Data.AccessToken, `{"nickname":"Hack"}`)
 	if patchMe.Code != http.StatusForbidden || !strings.Contains(patchMe.Body.String(), api.CodeManagedExternally) {
 		t.Fatalf("PATCH /me for zp user = %d %s", patchMe.Code, patchMe.Body.String())
 	}
-	pwMe := authedReq(t, app, http.MethodPost, "/api/v1/me/password", ownerEnv.Data.AccessToken, `{"old_password":"Password1","new_password":"Password2"}`)
+	pwMe := authedReq(t, app, http.MethodPost, "/api/v2/me/password", ownerEnv.Data.AccessToken, `{"current_password":"Password1","new_password":"Password2"}`)
 	if pwMe.Code != http.StatusForbidden || !strings.Contains(pwMe.Body.String(), api.CodeManagedExternally) {
 		t.Fatalf("POST /me/password for zp user = %d %s", pwMe.Code, pwMe.Body.String())
 	}
 
-	// Create invite and register local "alice".
-	invRec := authedReq(t, app, http.MethodPost, "/api/v1/admin/invites", ownerEnv.Data.AccessToken, `{"role":"member","uses":2}`)
+	// Create invite and register local "alice" (coexists peacefully with ZephyrPass "alice").
+	invRec := authedReq(t, app, http.MethodPost, serverPath(app, "/invites"), ownerEnv.Data.AccessToken, `{"role_key":"member","max_uses":2}`)
 	if invRec.Code != http.StatusCreated {
 		t.Fatalf("create invite = %d %s", invRec.Code, invRec.Body.String())
 	}
@@ -340,23 +341,25 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 	}
 	_ = json.Unmarshal(invRec.Body.Bytes(), &invEnv)
 
-	regLocal := postJSON(t, app, "/api/v1/auth/local/register", fmt.Sprintf(`{"username":"alice","password":"Password1","invite":%q}`, invEnv.Data.Code))
+	regLocal := postJSON(t, app, "/api/v2/auth/local/register", fmt.Sprintf(`{"username":"alice","password":"Password1","invite":%q,"device_id":"dev-local"}`, invEnv.Data.Code))
 	if regLocal.Code != http.StatusCreated {
 		t.Fatalf("local alice register = %d %s", regLocal.Code, regLocal.Body.String())
 	}
-	loginLocal := postJSON(t, app, "/api/v1/auth/local/login", `{"username":"alice","password":"Password1","device_id":"dev-local"}`)
-	if loginLocal.Code != http.StatusOK {
-		t.Fatalf("local alice login = %d %s", loginLocal.Code, loginLocal.Body.String())
+	localToken, _ := dataOf(t, regLocal)["access_token"].(string)
+	// Local account calling /api/v2/me/profile/sync gets 403 auth.managed_locally.
+	localSync := authedReq(t, app, http.MethodPost, "/api/v2/me/profile/sync", localToken, `{"ticket":"dummy"}`)
+	if localSync.Code != http.StatusForbidden || !strings.Contains(localSync.Body.String(), api.CodeManagedLocally) {
+		t.Fatalf("local /me/profile/sync = %d %s, want 403 auth.managed_locally", localSync.Code, localSync.Body.String())
 	}
 
 	// New ZephyrPass user without invite gets auth.invite_required WITHOUT consuming JTI.
 	newTicket := idp.signTicket(t, "1002", instID, "jti-new-user", 1, 1, zephyrpass.Profile{Username: "bob", Nickname: "Bob"})
-	missInv := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-bob"}`, newTicket))
+	missInv := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-bob"}`, newTicket))
 	if missInv.Code != http.StatusBadRequest || !strings.Contains(missInv.Body.String(), api.CodeInviteRequired) {
 		t.Fatalf("missing invite = %d %s", missInv.Code, missInv.Body.String())
 	}
 	// Resubmitting the exact same ticket WITH invite succeeds in zero-config mode.
-	withInv := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-bob","invite":%q}`, newTicket, invEnv.Data.Code))
+	withInv := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-bob","invite":%q}`, newTicket, invEnv.Data.Code))
 	if withInv.Code != http.StatusOK {
 		t.Fatalf("bob zp login with invite = %d %s", withInv.Code, withInv.Body.String())
 	}
@@ -370,21 +373,22 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 		AvatarURL:  &avatarURL,
 		AvatarHash: &avatarHash,
 	})
-	syncRec := authedReq(t, app, http.MethodPost, "/api/v1/me/profile/sync", ownerEnv.Data.AccessToken, fmt.Sprintf(`{"ticket":%q}`, syncTicket))
+	syncRec := authedReq(t, app, http.MethodPost, "/api/v2/me/profile/sync", ownerEnv.Data.AccessToken, fmt.Sprintf(`{"ticket":%q}`, syncTicket))
 	if syncRec.Code != http.StatusOK {
 		t.Fatalf("profile sync = %d %s", syncRec.Code, syncRec.Body.String())
 	}
 
-	// Wait briefly for background avatar mirror to persist and serve on /api/v1/avatars/:file.
+	// Wait briefly for background avatar mirror to persist and serve on /api/v2/avatars/:file.
 	var avatarFile string
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		meRec := authedReq(t, app, http.MethodGet, "/api/v1/me", ownerEnv.Data.AccessToken, "")
+		meRec := authedReq(t, app, http.MethodGet, "/api/v2/me", ownerEnv.Data.AccessToken, "")
 		var meEnv struct {
 			Data struct {
 				AuthSource string  `json:"auth_source"`
 				Nickname   string  `json:"nickname"`
 				Avatar     *string `json:"avatar"`
+				AvatarHash *string `json:"avatar_hash"`
 			} `json:"data"`
 		}
 		_ = json.Unmarshal(meRec.Body.Bytes(), &meEnv)
@@ -392,26 +396,29 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 			t.Fatalf("unexpected /me: %s", meRec.Body.String())
 		}
 		if meEnv.Data.Avatar != nil && *meEnv.Data.Avatar != "" {
+			if meEnv.Data.AvatarHash == nil || *meEnv.Data.AvatarHash != avatarHash {
+				t.Fatalf("avatar_hash = %v, want %s", meEnv.Data.AvatarHash, avatarHash)
+			}
 			avatarFile = *meEnv.Data.Avatar
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if avatarFile == "" {
-		t.Fatal("expected mirrored avatar filename on /api/v1/me")
+		t.Fatal("expected mirrored avatar filename on /api/v2/me")
 	}
-	imgRec := get(t, app, "/api/v1/avatars/"+avatarFile)
+	imgRec := get(t, app, "/api/v2/avatars/"+avatarFile)
 	if imgRec.Code != http.StatusOK || !bytes.Equal(imgRec.Body.Bytes(), idp.avatarBytes) {
 		t.Fatalf("mirrored avatar GET = %d len=%d", imgRec.Code, imgRec.Body.Len())
 	}
 
 	// Higher remote auth_version kicks existing session immediately.
 	pwResetTicket := idp.signTicket(t, "1001", instID, "jti-owner-ver2", 2, 2, zephyrpass.Profile{Username: "alice2", Nickname: "Alice Updated"})
-	resetLogin := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-owner-2"}`, pwResetTicket))
+	resetLogin := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-owner-2"}`, pwResetTicket))
 	if resetLogin.Code != http.StatusOK {
 		t.Fatalf("login after global password change = %d %s", resetLogin.Code, resetLogin.Body.String())
 	}
-	staleMe := authedReq(t, app, http.MethodGet, "/api/v1/me", ownerEnv.Data.AccessToken, "")
+	staleMe := authedReq(t, app, http.MethodGet, "/api/v2/me", ownerEnv.Data.AccessToken, "")
 	if staleMe.Code != http.StatusUnauthorized {
 		t.Fatalf("old session should be revoked after higher remote auth_version, got %d %s", staleMe.Code, staleMe.Body.String())
 	}
@@ -419,25 +426,55 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 
 func TestZephyrPassOnlyModeAndVerifiedMode(t *testing.T) {
 	idp := newMockZephyrPassServer(t, "cs-app-1", "cs-secret-1")
-	app, instID := newZPApp(t, t.TempDir(), config.AuthModeZephyrPassOnly, "open", idp.server.URL, "cs-app-1", "cs-secret-1")
+	app, instID := newZPApp(t, t.TempDir(), config.AuthModeZephyrPassOnly, "invite_only", idp.server.URL, "cs-app-1", "cs-secret-1")
 
 	// Local endpoints are rejected with auth.method_disabled.
-	localReg := postJSON(t, app, "/api/v1/auth/local/register", `{"username":"bob","password":"Password1"}`)
+	localReg := postJSON(t, app, "/api/v2/auth/local/register", `{"username":"bob","password":"Password1","device_id":"d1"}`)
 	if localReg.Code != http.StatusForbidden || !strings.Contains(localReg.Body.String(), api.CodeMethodDisabled) {
 		t.Fatalf("local register in zephyrpass_only = %d %s", localReg.Code, localReg.Body.String())
 	}
-	localLogin := postJSON(t, app, "/api/v1/auth/local/login", `{"username":"bob","password":"Password1","device_id":"d1"}`)
+	localLogin := postJSON(t, app, "/api/v2/auth/local/login", `{"username":"bob","password":"Password1","device_id":"d1"}`)
 	if localLogin.Code != http.StatusForbidden || !strings.Contains(localLogin.Body.String(), api.CodeMethodDisabled) {
 		t.Fatalf("local login in zephyrpass_only = %d %s", localLogin.Code, localLogin.Body.String())
 	}
 
-	// Verified mode redeems ticket through /api/v1/tokens/verify and rejects replay.
+	// Verified mode on invite_only MUST reject missing invite BEFORE calling
+	// remote /api/v1/tokens/verify so the single-use ticket is not burned.
 	ticket := idp.signTicket(t, "2001", instID, "jti-verified-1", 1, 1, zephyrpass.Profile{Username: "carol", Nickname: "Carol"})
-	rec := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-carol"}`, ticket))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("verified login = %d %s", rec.Code, rec.Body.String())
+	missingInv := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-carol"}`, ticket))
+	if missingInv.Code != http.StatusBadRequest || !strings.Contains(missingInv.Body.String(), api.CodeInviteRequired) {
+		t.Fatalf("verified missing invite = %d %s", missingInv.Code, missingInv.Body.String())
 	}
-	replay := postJSON(t, app, "/api/v1/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-carol"}`, ticket))
+	idp.mu.Lock()
+	callsBeforeInvite := idp.verifyCalls
+	idp.mu.Unlock()
+	if callsBeforeInvite != 0 {
+		t.Fatalf("verified mode burned ticket by calling /tokens/verify %d times before checking invite", callsBeforeInvite)
+	}
+
+	// Activate owner, create an invite, and redeem the exact same ticket!
+	actCode, _, err := app.EnsureActivationCode(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerTicket := idp.signTicket(t, "2000", instID, "jti-verified-owner", 1, 1, zephyrpass.Profile{Username: "owner", Nickname: "Owner"})
+	actRec := postJSONIdempotency(t, app, "/api/v2/admin/activate/zephyrpass", "zp-verified-owner-01",
+		fmt.Sprintf(`{"code":%q,"ticket":%q,"device_id":"dev-owner"}`, actCode, ownerTicket))
+	if actRec.Code != http.StatusCreated {
+		t.Fatalf("verified activate = %d %s", actRec.Code, actRec.Body.String())
+	}
+	ownerTok, _ := dataOf(t, actRec)["access_token"].(string)
+	invRec := authedReq(t, app, http.MethodPost, serverPath(app, "/invites"), ownerTok, `{"role_key":"member","max_uses":1}`)
+	if invRec.Code != http.StatusCreated {
+		t.Fatalf("create invite = %d %s", invRec.Code, invRec.Body.String())
+	}
+	invCode, _ := dataOf(t, invRec)["code"].(string)
+
+	rec := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-carol","invite":%q}`, ticket, invCode))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("verified login with unburned ticket = %d %s", rec.Code, rec.Body.String())
+	}
+	replay := postJSON(t, app, "/api/v2/auth/zephyrpass/login", fmt.Sprintf(`{"ticket":%q,"device_id":"dev-carol"}`, ticket))
 	if replay.Code != http.StatusUnauthorized || !strings.Contains(replay.Body.String(), api.CodeTicketInvalid) {
 		t.Fatalf("verified replay = %d %s", replay.Code, replay.Body.String())
 	}

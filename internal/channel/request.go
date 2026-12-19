@@ -1,18 +1,18 @@
-// Package channel implements the HTTP control-plane slice for channel groups
-// and channels.
+// Package channel implements the Protocol v2 HTTP control plane and WebSocket
+// voice signaling handlers for channel groups and channels.
 package channel
 
 import "encoding/json"
 
-// createGroupRequest is the POST /groups request payload.
+// createGroupRequest is the POST /api/v2/servers/:server_id/groups payload.
 type createGroupRequest struct {
 	Name       string `json:"name" validate:"required,min=1,max=64"`
 	Position   *int64 `json:"position" validate:"required,gte=-2147483648,lte=2147483647"`
 	Visibility string `json:"visibility" validate:"required,oneof=public private"`
 }
 
-// createChannelRequest is the POST /channels request payload. GroupID remains
-// decimal text at the wire boundary so snowflake precision is never lost.
+// createChannelRequest is the POST /api/v2/servers/:server_id/channels payload.
+// GroupID remains decimal text at the wire boundary so snowflake precision is never lost.
 type createChannelRequest struct {
 	GroupID    *string `json:"group_id" validate:"omitempty"`
 	Name       string  `json:"name" validate:"required,min=1,max=64"`
@@ -24,7 +24,7 @@ type createChannelRequest struct {
 	Pinned     *bool   `json:"pinned" validate:"required"`
 }
 
-// updateGroupRequest is the PATCH /groups/:id request payload.
+// updateGroupRequest is the PATCH /api/v2/servers/:server_id/groups/:id payload.
 type updateGroupRequest struct {
 	Name       *string `json:"name" validate:"omitempty,min=1,max=64"`
 	Position   *int64  `json:"position" validate:"omitempty,gte=-2147483648,lte=2147483647"`
@@ -50,8 +50,9 @@ func (r *optionalGroupIDRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// updateChannelRequest is the PATCH /channels/:id request payload. Immutable
-// fields are bound only so the handler can reject attempts to modify them.
+// updateChannelRequest is the PATCH /api/v2/servers/:server_id/channels/:id
+// payload. Immutable fields are bound only so the handler can reject attempts
+// to modify them with exact field attribution.
 type updateChannelRequest struct {
 	GroupID    optionalGroupIDRequest `json:"group_id"`
 	Name       *string                `json:"name" validate:"omitempty,min=1,max=64"`
@@ -64,13 +65,18 @@ type updateChannelRequest struct {
 	CreatedBy  *string                `json:"created_by"`
 }
 
-// accessRequest is the POST /groups/:id/access and POST /channels/:id/access
-// payload. Principal exact-one validation is completed by the handler because
-// it depends on principal_type rather than independent field constraints.
+// accessPrincipalRequest is the Protocol v2 tagged union identifying a user or
+// role principal on ACL write endpoints.
+type accessPrincipalRequest struct {
+	Kind    string  `json:"kind" validate:"required,oneof=user role"`
+	ID      *string `json:"id" validate:"omitempty"`
+	RoleKey *string `json:"role_key" validate:"omitempty,min=1,max=64"`
+}
+
+// accessRequest is the POST .../groups/:id/access and POST .../channels/:id/access
+// payload. Dual-ETag parent_etag was removed in Protocol v2; grant_parent
+// executes atomically under the channel's single If-Match precondition.
 type accessRequest struct {
-	PrincipalType string  `json:"principal_type" validate:"required,oneof=user role"`
-	UserID        *string `json:"user_id" validate:"omitempty"`
-	RoleKey       *string `json:"role_key" validate:"omitempty,min=1,max=64"`
-	GrantParent   bool    `json:"grant_parent"`
-	ParentETag    string  `json:"parent_etag"`
+	Principal   accessPrincipalRequest `json:"principal" validate:"required"`
+	GrantParent bool                   `json:"grant_parent"`
 }

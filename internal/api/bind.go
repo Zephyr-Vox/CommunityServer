@@ -8,16 +8,15 @@ import (
 )
 
 // ValidationError is a structured request-validation failure rendered with
-// CodeInvalidParameters and MessageInvalidRequest; data.fields maps each
-// failing field name to its message. Field names identify the location, so
-// no per-field codes exist.
+// CodeInvalidParameters and MessageInvalidRequest; details.fields maps each
+// failing field name to its message.
 type ValidationError struct {
 	Fields map[string]string
 }
 
 // InvalidField returns a structured validation error for one request field.
 // Any transport location prefix such as "body." or "header." is stripped so
-// data.fields always uses uniform bare field names.
+// details.fields always uses uniform bare field names.
 func InvalidField(field, message string) *ValidationError {
 	for _, prefix := range []string{"body.", "path.", "query.", "header."} {
 		if len(field) > len(prefix) && field[:len(prefix)] == prefix {
@@ -41,7 +40,7 @@ func (e *ValidationError) StatusCode() int {
 // Bind binds and validates a request payload. Binding failures become a
 // global CodeMalformedRequest error (transport-level rejections such as 415
 // pass through untouched), and validation failures become a ValidationError
-// with per-field messages.
+// with per-field messages under details.fields.
 func Bind(c *echo.Context, dst any) error {
 	if err := c.Bind(dst); err != nil {
 		if httpErr, ok := errors.AsType[*echo.HTTPError](err); ok && httpErr.Code != http.StatusBadRequest {

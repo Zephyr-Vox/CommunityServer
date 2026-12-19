@@ -17,12 +17,12 @@ var (
 	// ErrUnknownRole is returned when an invite requests a role that is not
 	// defined in the database or requests the protected owner role.
 	ErrUnknownRole = errors.New("auth: unknown role")
-	// ErrInvalidExpiry is returned when expires_at is not in the future.
-	ErrInvalidExpiry = errors.New("auth: expires_at must be in the future")
+	// ErrInvalidDuration is returned when duration_ms is non-positive.
+	ErrInvalidDuration = errors.New("auth: duration_ms must be positive")
 )
 
 // DefaultInviteTTL is how long an invite stays valid when the admin does not
-// set an expiry (24 hours).
+// set duration_ms (24 hours).
 const DefaultInviteTTL = 24 * time.Hour
 
 const inviteAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -43,7 +43,7 @@ type InviteService struct {
 }
 
 // SetStateCommandRuntime installs the ordered mutation runtime used for durable
-// idempotency and state headers on invite writes.
+// idempotency on invite writes.
 func (s *InviteService) SetStateCommandRuntime(runtime *StateMutationRuntime) {
 	s.runtime = runtime
 }
@@ -55,27 +55,24 @@ func NewInviteService(stores *store.Stores, principals *PrincipalCache, now func
 }
 
 // Create generates an 8-character [0-9A-Z] code and stores its digest.
-// Defaults: role = member, uses = 1, expires in DefaultInviteTTL. An
-// explicit expiresAt must be in the future.
-func (s *InviteService) Create(ctx context.Context, createdBy int64, roleKey string, uses int64, expiresAt *int64) (string, *db.Invite, error) {
-	// Validate request-local fields before generating the one-time secret.
-	// Role validation stays in the transaction with the authorization recheck,
-	// so concurrent role/configuration changes cannot affect the created invite.
+// Defaults: roleKey = member, maxUses = 1, duration = DefaultInviteTTL.
+// An explicit durationMS must be strictly positive.
+func (s *InviteService) Create(ctx context.Context, createdBy int64, roleKey string, maxUses int64, durationMS *int64) (string, *db.Invite, error) {
 	if roleKey == "" {
 		roleKey = memberRole
 	}
-	if uses <= 0 {
-		uses = 1
+	if maxUses <= 0 {
+		maxUses = 1
 	}
-	if expiresAt == nil {
-		expiry := s.now() + DefaultInviteTTL.Milliseconds()
-		expiresAt = &expiry
-	} else if *expiresAt <= s.now() {
-		return "", nil, ErrInvalidExpiry
+	var expiry int64
+	if durationMS == nil {
+		expiry = s.now() + DefaultInviteTTL.Milliseconds()
+	} else if *durationMS <= 0 {
+		return "", nil, ErrInvalidDuration
+	} else {
+		expiry = s.now() + *durationMS
 	}
 
-	// The plaintext code is the only secret here: it is returned to the caller
-	// once and only its SHA-256 digest is stored in the invites table.
 	code, err := generateInviteCode()
 	if err != nil {
 		return "", nil, err
@@ -92,7 +89,7 @@ func (s *InviteService) Create(ctx context.Context, createdBy int64, roleKey str
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
-			inv, err := txStores.Invites.Create(commandCtx, sha256Hex(code), role.Key, uses, expiresAt, &createdBy)
+			inv, err := txStores.Invites.Create(commandCtx, sha256Hex(code), role.Key, maxUses, &expiry, &createdBy)
 			if err != nil {
 				return AccountMutationResult{}, err
 			}
@@ -132,7 +129,7 @@ func (s *InviteService) Create(ctx context.Context, createdBy int64, roleKey str
 	if err != nil {
 		return "", nil, err
 	}
-	inv, err := txStores.Invites.Create(ctx, sha256Hex(code), role.Key, uses, expiresAt, &createdBy)
+	inv, err := txStores.Invites.Create(ctx, sha256Hex(code), role.Key, maxUses, &expiry, &createdBy)
 	if err != nil {
 		return "", nil, err
 	}
@@ -156,18 +153,24 @@ func generateInviteCode() (string, error) {
 	return string(b), nil
 }
 
-// List returns invites ordered by creation time descending with
-// limit/offset pagination and the total invite count.
-func (s *InviteService) List(ctx context.Context, limit, offset int64) ([]db.Invite, int64, error) {
+// List returns invites ordered by ID descending using keyset pagination,
+// returning the page items, optional next cursor ID (0 on the final page), and
+// total invite count. A zero cursorID starts from the first page.
+func (s *InviteService) List(ctx context.Context, cursorID, limit int64) ([]db.Invite, int64, int64, error) {
 	total, err := s.stores.Invites.Count(ctx)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	invites, err := s.stores.Invites.List(ctx, limit, offset)
+	invites, err := s.stores.Invites.List(ctx, cursorID, limit+1)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
-	return invites, total, nil
+	var nextCursorID int64
+	if int64(len(invites)) > limit {
+		invites = invites[:limit]
+		nextCursorID = invites[len(invites)-1].ID
+	}
+	return invites, nextCursorID, total, nil
 }
 
 // Delete removes an invite by ID after actorID is confirmed to still have
