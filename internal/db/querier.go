@@ -135,6 +135,13 @@ type Querier interface {
 	UpsertGroupPermissionConfig(ctx context.Context, arg UpsertGroupPermissionConfigParams) (ScopePermissionConfig, error)
 	UpsertObject(ctx context.Context, arg UpsertObjectParams) (Object, error)
 	UpsertSession(ctx context.Context, arg UpsertSessionParams) (Session, error)
+	InsertVoiceSessionLog(ctx context.Context, arg InsertVoiceSessionLogParams) error
+	ListUserChannelVoiceStatsDaily(ctx context.Context, userID int64) ([]UserChannelVoiceStatsDaily, error)
+	ListUserOnlineStatsDaily(ctx context.Context, userID int64) ([]UserOnlineStatsDaily, error)
+	ListVoiceSessionLogsByChannel(ctx context.Context, channelID int64) ([]VoiceSessionLog, error)
+	ListVoiceSessionLogsByUser(ctx context.Context, userID int64) ([]VoiceSessionLog, error)
+	UpsertUserChannelVoiceStatsDaily(ctx context.Context, arg UpsertUserChannelVoiceStatsDailyParams) error
+	UpsertUserOnlineStatsDaily(ctx context.Context, arg UpsertUserOnlineStatsDailyParams) error
 }
 
 var _ Querier = (*Queries)(nil)

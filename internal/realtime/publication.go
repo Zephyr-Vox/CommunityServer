@@ -55,8 +55,17 @@ const (
 // PublicationCaptureHook observes Capture's read-lock progress.
 type PublicationCaptureHook func(PublicationCaptureStage)
 
+// PublicationObserver observes committed immutable state transitions in strict
+// causal publication order. It runs after StatePublication releases its commit
+// lock and must not block the sequencer goroutine on I/O.
+type PublicationObserver func(before, after *StateVersion, events []StateEvent)
+
 type publicationCaptureHookValue struct {
 	hook PublicationCaptureHook
+}
+
+type publicationObserverValue struct {
+	observer PublicationObserver
 }
 
 // PublicationRequest supplies the complete unpublished state and event work
@@ -82,6 +91,7 @@ type PublicationResult struct {
 // calculated.
 type PublicationReservation struct {
 	publication   *StatePublication
+	before        *StateVersion
 	result        PublicationResult
 	runtimeCommit func() (cleanup func(), err error)
 
@@ -107,6 +117,7 @@ type StatePublication struct {
 	mu                 sync.RWMutex
 	hook               PublicationHook
 	captureHook        atomic.Pointer[publicationCaptureHookValue]
+	observer           atomic.Pointer[publicationObserverValue]
 	lastLatency        atomic.Int64
 	intervalMaxLatency atomic.Int64
 }
@@ -155,6 +166,19 @@ func (p *StatePublication) SetCaptureHook(hook PublicationCaptureHook) {
 	p.captureHook.Store(&publicationCaptureHookValue{hook: hook})
 }
 
+// SetObserver installs or clears the post-commit transition observer. The
+// observer is invoked only after a reservation commits and releases p.mu.
+func (p *StatePublication) SetObserver(observer PublicationObserver) {
+	if p == nil {
+		return
+	}
+	if observer == nil {
+		p.observer.Store(nil)
+		return
+	}
+	p.observer.Store(&publicationObserverValue{observer: observer})
+}
+
 // Commit reserves and immediately publishes request as the immediate successor
 // to StateStore's current version.
 func (p *StatePublication) Commit(request PublicationRequest) (PublicationResult, error) {
@@ -169,12 +193,12 @@ func (p *StatePublication) Commit(request PublicationRequest) (PublicationResult
 // publication lock held without making it visible.
 func (p *StatePublication) Reserve(request PublicationRequest) (*PublicationReservation, error) {
 	p.mu.Lock()
-	result, err := p.reserveLocked(request)
+	before, result, err := p.reserveLocked(request)
 	if err != nil {
 		p.mu.Unlock()
 		return nil, err
 	}
-	return &PublicationReservation{publication: p, result: result, runtimeCommit: request.CommitRuntime}, nil
+	return &PublicationReservation{publication: p, before: before, result: result, runtimeCommit: request.CommitRuntime}, nil
 }
 
 // Result returns an independent copy of the final, still-unpublished result.
@@ -225,11 +249,17 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context, deferResync
 	started := time.Now()
 	var resyncs []eventResyncTarget
 	var cleanup func()
+	var published bool
 	defer func() {
 		elapsed := time.Since(started).Nanoseconds()
 		p.lastLatency.Store(elapsed)
 		p.recordIntervalLatency(elapsed)
 		p.mu.Unlock()
+		if published {
+			if obs := p.observer.Load(); obs != nil && obs.observer != nil {
+				obs.observer(r.before, r.result.Version, r.result.Events)
+			}
+		}
 		if len(resyncs) != 0 {
 			notify := func() {
 				for _, target := range resyncs {
@@ -271,6 +301,7 @@ func (r *PublicationReservation) publish(runtimeCtx context.Context, deferResync
 			return PublicationResult{}, nil, err
 		}
 	}
+	published = true
 	return clonePublicationResult(r.result), nil, nil
 }
 
@@ -316,13 +347,13 @@ func (r *PublicationReservation) claimCompletion() bool {
 	return true
 }
 
-func (p *StatePublication) reserveLocked(request PublicationRequest) (PublicationResult, error) {
+func (p *StatePublication) reserveLocked(request PublicationRequest) (*StateVersion, PublicationResult, error) {
 	if request.Candidate == nil || request.Candidate.base == nil || request.Candidate.version == nil {
-		return PublicationResult{}, ErrInvalidPublication
+		return nil, PublicationResult{}, ErrInvalidPublication
 	}
 	before := p.state.Current()
 	if request.Candidate.base != before {
-		return PublicationResult{}, ErrStaleStateCandidate
+		return nil, PublicationResult{}, ErrStaleStateCandidate
 	}
 	serverTime := p.now()
 	after := &StateVersion{
@@ -333,31 +364,31 @@ func (p *StatePublication) reserveLocked(request PublicationRequest) (Publicatio
 		runtime:     request.Candidate.version.runtime.clone(),
 	}
 	if after.number != before.number+1 || after.checkpoint.StreamEpoch != before.checkpoint.StreamEpoch || p.ring.HighWater() != before.checkpoint.GEID {
-		return PublicationResult{}, ErrInvalidPublication
+		return nil, PublicationResult{}, ErrInvalidPublication
 	}
 
 	changes, epochs, err := p.visibilityChanges(before, after, request.VisibilityUserIDs)
 	if err != nil {
-		return PublicationResult{}, err
+		return nil, PublicationResult{}, err
 	}
 	for userID, epoch := range epochs {
 		after.runtime.visibilityEpochs[userID] = epoch
 	}
 	eventsToMaterialize, err := mergeDerivedVoiceMemberUpdates(before, after, request.Events, serverTime)
 	if err != nil {
-		return PublicationResult{}, err
+		return nil, PublicationResult{}, err
 	}
 	events, err := p.materializeEvents(eventsToMaterialize, before.checkpoint.GEID, after, serverTime)
 	if err != nil {
-		return PublicationResult{}, err
+		return nil, PublicationResult{}, err
 	}
 	if len(events) != 0 {
 		after.checkpoint.GEID = events[len(events)-1].GEID
 	}
 	if err := p.ring.ValidateAppend(events); err != nil {
-		return PublicationResult{}, err
+		return nil, PublicationResult{}, err
 	}
-	return PublicationResult{
+	return before, PublicationResult{
 		Version:           after,
 		Checkpoint:        after.checkpoint,
 		Events:            cloneStateEvents(events),

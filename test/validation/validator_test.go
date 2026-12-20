@@ -96,3 +96,38 @@ func TestValidateReturnsFieldErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateReturnsNestedDottedPaths(t *testing.T) {
+	v := validation.New()
+	type nestedScope struct {
+		Kind string `json:"kind" validate:"required,oneof=server group channel"`
+	}
+	type nestedPrincipal struct {
+		Kind string `json:"kind" validate:"required,oneof=user role"`
+	}
+	type outerRequest struct {
+		Scope     nestedScope     `json:"scope" validate:"required"`
+		Principal nestedPrincipal `json:"principal" validate:"required"`
+		Reason    string          `json:"reason" validate:"max=5"`
+	}
+	err := v.Validate(&outerRequest{
+		Scope:     nestedScope{Kind: "bad"},
+		Principal: nestedPrincipal{Kind: "wrong"},
+		Reason:    "too long",
+	})
+	if err == nil {
+		t.Fatal("want nested validation error")
+	}
+	var fe *validation.FieldsError
+	if !errors.As(err, &fe) {
+		t.Fatalf("error type = %T, want *validation.FieldsError", err)
+	}
+	for _, want := range []string{"scope.kind", "principal.kind", "reason"} {
+		if fe.Fields()[want] == "" {
+			t.Fatalf("fields[%q] missing: %v", want, fe.Fields())
+		}
+	}
+	if _, bare := fe.Fields()["kind"]; bare {
+		t.Fatalf("unexpected bare key \"kind\" in nested validation errors: %v", fe.Fields())
+	}
+}

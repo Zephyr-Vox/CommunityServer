@@ -18,6 +18,7 @@ import (
 	"zephyr.vox/server/ce/internal/protocol"
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/relay"
+	"zephyr.vox/server/ce/internal/stats"
 )
 
 // requestAdmission owns ordinary HTTP mutation admission independently from
@@ -288,12 +289,28 @@ func (a *App) startRealtime(ctx context.Context) error {
 		return release, err
 	})
 	connectionState.SetRuntimeMutationAdmission(a.mutationGate)
+	statsCollector, err := stats.NewCollector(a.stores.Stats, stats.Config{
+		OnError: func(err error) {
+			a.logger.Warn("activity stats collector error", "module", "stats", "err", err)
+		},
+	})
+	if err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = connectionState.Close(shutdownCtx)
+		_ = sequencer.Close(shutdownCtx)
+		eventBus.Close()
+		return fmt.Errorf("server: create stats collector: %w", err)
+	}
+	statsCollector.Start()
+	publication.SetObserver(observeStatsPublication(statsCollector))
 	a.state = state
 	a.publication = publication
 	a.eventBus = eventBus
 	a.sequencer = sequencer
 	a.syncStrategy = strategy
 	a.connectionState = connectionState
+	a.stats = statsCollector
 	return nil
 }
 
@@ -306,9 +323,11 @@ func (a *App) stopRealtime(ctx context.Context) error {
 	a.stopMu.Lock()
 	defer a.stopMu.Unlock()
 	a.runtimeMu.Lock()
+	publication := a.publication
 	sequencer := a.sequencer
 	eventBus := a.eventBus
 	connectionState := a.connectionState
+	statsCollector := a.stats
 	deadlines := a.deadlines
 	a.syncStrategy = nil
 	a.runtimeMu.Unlock()
@@ -326,6 +345,15 @@ func (a *App) stopRealtime(ctx context.Context) error {
 	if sequencer != nil {
 		closeErr = errors.Join(closeErr, sequencer.Close(ctx))
 	}
+	if publication != nil {
+		publication.SetObserver(nil)
+	}
+	if statsCollector != nil {
+		// Settle active online/voice sessions and flush the final SQLite batch
+		// only after the sequencer has stopped publishing new state versions,
+		// and before App closes the database handle.
+		closeErr = errors.Join(closeErr, statsCollector.Close(ctx))
+	}
 	if eventBus != nil {
 		eventBus.Close()
 	}
@@ -339,6 +367,7 @@ func (a *App) stopRealtime(ctx context.Context) error {
 		a.eventBus = nil
 		a.sequencer = nil
 		a.connectionState = nil
+		a.stats = nil
 	}
 	a.runtimeMu.Unlock()
 	return nil

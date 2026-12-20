@@ -40,6 +40,9 @@ type Stores struct {
 	// RegistrationIdempotency manages durable public registration results before
 	// a principal exists, independently of activation-code records.
 	RegistrationIdempotency *RegistrationIdempotencyStore
+	// Stats persists daily online/voice duration rollups and completed voice
+	// channel stay history.
+	Stats *StatsStore
 }
 
 // New builds the stores over a connection. The idGen supplies snowflake IDs
@@ -62,6 +65,7 @@ func New(conn *sql.DB, idGen *snowflake.IDGenerator, now func() int64) *Stores {
 		Idempotency:             &IdempotencyStore{q: q, now: now},
 		ActivationIdempotency:   &ActivationIdempotencyStore{q: q, now: now},
 		RegistrationIdempotency: &RegistrationIdempotencyStore{q: q, now: now},
+		Stats:                   &StatsStore{conn: conn, q: q, idGen: idGen, now: now},
 	}
 }
 
@@ -117,5 +121,6 @@ func (s *Stores) WithTx(tx *sql.Tx) *Stores {
 		Idempotency:             &IdempotencyStore{q: q, now: s.Idempotency.now, transactional: true},
 		ActivationIdempotency:   &ActivationIdempotencyStore{q: q, now: s.ActivationIdempotency.now, transactional: true},
 		RegistrationIdempotency: &RegistrationIdempotencyStore{q: q, now: s.RegistrationIdempotency.now, transactional: true},
+		Stats:                   &StatsStore{conn: nil, q: q, idGen: s.Stats.idGen, now: s.Stats.now},
 	}
 }

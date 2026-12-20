@@ -473,12 +473,12 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 	if s == nil || s.stores == nil || s.principals == nil || s.gate == nil || s.state == nil || s.sequencer == nil || mutate == nil || actorID <= 0 {
 		return mutationResult{}, ErrRealtimeUnavailable
 	}
-	command, durableCommand := realtime.HTTPMutationCommandFromContext(ctx)
-	if durableCommand && (s.durable == nil || response == nil || command.Identity.PrincipalID != actorID) {
-		return mutationResult{}, ErrRealtimeUnavailable
-	}
-	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
-		QueueBytes: 1,
+	res, err := realtime.RunDurableHTTPMutation(ctx, realtime.DurableHTTPMutationParams[mutationValue]{
+		Sequencer:      s.sequencer,
+		Stores:         s.stores,
+		Durable:        s.durable,
+		ActorID:        actorID,
+		UnavailableErr: ErrRealtimeUnavailable,
 		Acquire: func(commandCtx context.Context) (func(), error) {
 			var unlock func()
 			if targetID > 0 {
@@ -503,106 +503,25 @@ func (s *Service) runMutation(ctx context.Context, actorID, targetID int64, resp
 				unlock()
 			}, nil
 		},
-		Execute: func(commandCtx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
-			if durableCommand {
-				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey)
-				if err != nil {
-					if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-						if markErr := execution.MarkNoop(); markErr != nil {
-							return realtime.CommandOutput{}, markErr
-						}
-						mismatch := realtime.IdempotencyMismatchReplay()
-						return realtime.CommandOutput{Value: mutationResult{state: StateCommand{Replay: &mismatch}}}, nil
-					}
-					return realtime.CommandOutput{}, err
-				}
-				if found {
-					if err := execution.MarkNoop(); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					return realtime.CommandOutput{Value: mutationResult{state: StateCommand{Replay: &replay}}}, nil
-				}
-			}
-			tx, err := s.stores.BeginTx(commandCtx)
+		Response: response,
+		Mutate: func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (realtime.DurableHTTPMutationOutcome[mutationValue], error) {
+			value, err := mutate(commandCtx, txStores, execution)
 			if err != nil {
-				return realtime.CommandOutput{}, err
+				return realtime.DurableHTTPMutationOutcome[mutationValue]{}, err
 			}
-			defer tx.Rollback()
-			txStores := s.stores.WithTx(tx)
-			if durableCommand {
-				if err := s.durable.Admit(commandCtx, txStores); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-			}
-			result, err := mutate(commandCtx, txStores, execution)
-			if err != nil {
-				return realtime.CommandOutput{}, err
-			}
-			if result.noop {
-				if durableCommand {
-					state := StateCommand{CommandID: commandID}
-					status, data, headers := response(result)
-					body, err := durableBody(status, data)
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-						CommandID: commandID,
-						Status:    status,
-						Body:      body,
-						Headers:   headers,
-					}); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if err := execution.CommitNoop(tx); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					return realtime.CommandOutput{Value: mutationResult{value: result, state: state}}, nil
-				}
-				if err := execution.MarkNoop(); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				return realtime.CommandOutput{Value: mutationResult{value: result, state: StateCommand{CommandID: commandID}}}, nil
-			}
-			state := StateCommand{CommandID: commandID}
-			if durableCommand {
-				status, data, headers := response(result)
-				body, err := durableBody(status, data)
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-					CommandID: commandID,
-					Status:    status,
-					Body:      body,
-					Headers:   headers,
-				}); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-			}
-			if _, err := execution.Commit(tx); err != nil {
-				return realtime.CommandOutput{}, err
-			}
-			return realtime.CommandOutput{Value: mutationResult{value: result, state: state}}, nil
+			return realtime.DurableHTTPMutationOutcome[mutationValue]{
+				Value: value,
+				Noop:  value.noop,
+			}, nil
 		},
 	})
 	if err != nil {
 		return mutationResult{}, err
 	}
-	result, ok := completion.Value.(mutationResult)
-	if !ok {
-		return mutationResult{}, ErrRealtimeUnavailable
-	}
-	return result, nil
-}
-
-// durableBody preserves the empty HTTP 204 response while encoding every other
-// successful result in the Protocol v2 disjoint success envelope.
-func durableBody(status int, data any) ([]byte, error) {
-	if status == http.StatusNoContent {
-		return nil, nil
-	}
-	return realtime.CanonicalSuccessBody(data)
+	return mutationResult{
+		value: res.Value,
+		state: StateCommand{CommandID: res.CommandID, Replay: res.Replay},
+	}, nil
 }
 
 // currentState returns the current immutable version or an assembly error.

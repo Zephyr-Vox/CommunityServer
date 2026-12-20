@@ -27,6 +27,7 @@ import (
 	"zephyr.vox/server/ce/internal/realtime"
 	"zephyr.vox/server/ce/internal/relay"
 	"zephyr.vox/server/ce/internal/snowflake"
+	"zephyr.vox/server/ce/internal/stats"
 	"zephyr.vox/server/ce/internal/store"
 	"zephyr.vox/server/ce/internal/validation"
 	"zephyr.vox/server/ce/internal/zephyrpass"
@@ -68,6 +69,7 @@ type App struct {
 	sequencer       *realtime.PostCommitSequencer
 	syncStrategy    realtime.StateSyncStrategy
 	connectionState *realtime.ConnectionStatePublisher
+	stats           *stats.Collector
 	mutationGate    *realtime.MutationGate
 	deadlines       *realtime.DeadlineScheduler
 	commands        *requestAdmission

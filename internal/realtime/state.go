@@ -228,6 +228,15 @@ func (v *StateVersion) Checkpoint() Checkpoint {
 	return v.checkpoint
 }
 
+// PublishedAt returns the server Unix-millisecond timestamp recorded when v
+// was reserved for publication.
+func (v *StateVersion) PublishedAt() int64 {
+	if v == nil {
+		return 0
+	}
+	return v.publishedAt
+}
+
 // User returns one credential-free account copy by ID.
 func (v *StateVersion) User(id int64) (User, bool) {
 	user, ok := v.persistent.users[id]

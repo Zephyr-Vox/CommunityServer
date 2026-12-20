@@ -302,3 +302,57 @@ CREATE TABLE IF NOT EXISTS registration_idempotency (
 
 CREATE INDEX IF NOT EXISTS idx_registration_idempotency_expires
     ON registration_idempotency(expires_at, created_at);
+
+-- Daily UTC online presence rollups per user. Intentionally omits foreign-key
+-- CASCADE on user_id so historical statistics survive account deletion.
+CREATE TABLE IF NOT EXISTS user_online_stats_daily (
+    day_utc       TEXT    NOT NULL CHECK (length(day_utc) = 10 AND day_utc GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    user_id       INTEGER NOT NULL CHECK (user_id > 0),
+    online_ms     INTEGER NOT NULL DEFAULT 0 CHECK (online_ms >= 0),
+    session_count INTEGER NOT NULL DEFAULT 0 CHECK (session_count >= 0),
+    updated_at    INTEGER NOT NULL CHECK (updated_at >= 0),
+    PRIMARY KEY (day_utc, user_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_user_online_stats_daily_user
+    ON user_online_stats_daily(user_id, day_utc DESC);
+
+-- Daily UTC voice participation rollups per user and channel. Intentionally
+-- omits foreign-key CASCADE and snapshots channel_name so historical stats
+-- survive temporary or permanent channel deletion and account deletion.
+CREATE TABLE IF NOT EXISTS user_channel_voice_stats_daily (
+    day_utc      TEXT    NOT NULL CHECK (length(day_utc) = 10 AND day_utc GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    user_id      INTEGER NOT NULL CHECK (user_id > 0),
+    channel_id   INTEGER NOT NULL CHECK (channel_id > 0),
+    channel_name TEXT    NOT NULL DEFAULT '' CHECK (length(channel_name) <= 128),
+    voice_ms     INTEGER NOT NULL DEFAULT 0 CHECK (voice_ms >= 0),
+    join_count   INTEGER NOT NULL DEFAULT 0 CHECK (join_count >= 0),
+    updated_at   INTEGER NOT NULL CHECK (updated_at >= 0),
+    PRIMARY KEY (day_utc, user_id, channel_id)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_user_channel_voice_stats_daily_user
+    ON user_channel_voice_stats_daily(user_id, day_utc DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_channel_voice_stats_daily_channel
+    ON user_channel_voice_stats_daily(channel_id, day_utc DESC);
+
+-- Completed per-channel voice stays for audit, recent activity, and arbitrary
+-- time-window aggregation. Intentionally omits foreign-key CASCADE so history
+-- survives channel or account deletion.
+CREATE TABLE IF NOT EXISTS voice_session_logs (
+    id           INTEGER PRIMARY KEY CHECK (id > 0),
+    user_id      INTEGER NOT NULL CHECK (user_id > 0),
+    channel_id   INTEGER NOT NULL CHECK (channel_id > 0),
+    channel_name TEXT    NOT NULL DEFAULT '' CHECK (length(channel_name) <= 128),
+    joined_at    INTEGER NOT NULL CHECK (joined_at >= 0),
+    left_at      INTEGER NOT NULL CHECK (left_at >= joined_at),
+    duration_ms  INTEGER NOT NULL CHECK (duration_ms >= 0 AND duration_ms = left_at - joined_at),
+    leave_reason TEXT    NOT NULL CHECK (length(leave_reason) BETWEEN 1 AND 64)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_voice_session_logs_user
+    ON voice_session_logs(user_id, joined_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_voice_session_logs_channel
+    ON voice_session_logs(channel_id, joined_at DESC, id DESC);

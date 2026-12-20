@@ -216,3 +216,32 @@ type UserRoleBinding struct {
 	ChannelID sql.NullInt64 `json:"channel_id"`
 	CreatedAt int64         `json:"created_at"`
 }
+
+type UserOnlineStatsDaily struct {
+	DayUtc       string `json:"day_utc"`
+	UserID       int64  `json:"user_id"`
+	OnlineMs     int64  `json:"online_ms"`
+	SessionCount int64  `json:"session_count"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
+type UserChannelVoiceStatsDaily struct {
+	DayUtc      string `json:"day_utc"`
+	UserID      int64  `json:"user_id"`
+	ChannelID   int64  `json:"channel_id"`
+	ChannelName string `json:"channel_name"`
+	VoiceMs     int64  `json:"voice_ms"`
+	JoinCount   int64  `json:"join_count"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+type VoiceSessionLog struct {
+	ID          int64  `json:"id"`
+	UserID      int64  `json:"user_id"`
+	ChannelID   int64  `json:"channel_id"`
+	ChannelName string `json:"channel_name"`
+	JoinedAt    int64  `json:"joined_at"`
+	LeftAt      int64  `json:"left_at"`
+	DurationMs  int64  `json:"duration_ms"`
+	LeaveReason string `json:"leave_reason"`
+}

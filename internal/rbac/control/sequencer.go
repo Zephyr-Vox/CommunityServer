@@ -3,7 +3,6 @@ package control
 import (
 	"context"
 	"errors"
-	"net/http"
 	"slices"
 
 	"zephyr.vox/server/ce/internal/db"
@@ -51,14 +50,13 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 	if s == nil || s.stores == nil || s.principals == nil || s.state == nil || s.sequencer == nil || mutate == nil {
 		return mutationCompletion{}, ErrRealtimeUnavailable
 	}
-	command, durableCommand := realtime.HTTPMutationCommandFromContext(ctx)
-	if durableCommand && (s.durable == nil || response == nil || command.Identity.PrincipalID <= 0) {
-		return mutationCompletion{}, ErrRealtimeUnavailable
-	}
 	userIDs = uniqueUserIDs(userIDs)
 	voiceGateUserIDs = uniqueUserIDs(voiceGateUserIDs)
-	completion, err := s.sequencer.Submit(ctx, realtime.PostCommitCommand{
-		QueueBytes: 1,
+	res, err := realtime.RunDurableHTTPMutation(ctx, realtime.DurableHTTPMutationParams[any]{
+		Sequencer:      s.sequencer,
+		Stores:         s.stores,
+		Durable:        s.durable,
+		UnavailableErr: ErrRealtimeUnavailable,
 		Acquire: func(commandCtx context.Context) (func(), error) {
 			unlock := s.principals.LockMutation(userIDs...)
 			release, err := acquireMutation(commandCtx, s.gate)
@@ -78,88 +76,36 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 				unlock()
 			}, nil
 		},
-		Execute: func(commandCtx context.Context, commandID int64, execution *realtime.CommandExecution) (realtime.CommandOutput, error) {
-			if durableCommand {
-				replay, found, err := s.durable.Lookup(commandCtx, command.Identity, command.IdempotencyKey)
-				if err != nil {
-					if errors.Is(err, realtime.ErrIdempotencyMismatch) {
-						if markErr := execution.MarkNoop(); markErr != nil {
-							return realtime.CommandOutput{}, markErr
-						}
-						mismatch := realtime.IdempotencyMismatchReplay()
-						return realtime.CommandOutput{Value: mutationCompletion{state: StateCommand{Replay: &mismatch}}}, nil
-					}
-					return realtime.CommandOutput{}, err
-				}
-				if found {
-					if err := execution.MarkNoop(); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					return realtime.CommandOutput{Value: mutationCompletion{state: StateCommand{Replay: &replay}}}, nil
-				}
-			}
-			tx, err := s.stores.BeginTx(commandCtx)
-			if err != nil {
-				return realtime.CommandOutput{}, err
-			}
-			defer tx.Rollback()
-			txStores := s.stores.WithTx(tx)
-			if durableCommand {
-				if err := s.durable.Admit(commandCtx, txStores); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-			}
+		Response: response,
+		Mutate: func(commandCtx context.Context, txStores *store.Stores, execution *realtime.CommandExecution) (realtime.DurableHTTPMutationOutcome[any], error) {
 			result, err := mutate(commandCtx, txStores)
 			if err != nil {
-				return realtime.CommandOutput{}, err
+				return realtime.DurableHTTPMutationOutcome[any]{}, err
 			}
 			if result.noop {
-				if durableCommand {
-					state := StateCommand{CommandID: commandID}
-					status, data, headers := response(result.value)
-					body, err := durableBody(status, data)
-					if err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-						CommandID: commandID,
-						Status:    status,
-						Body:      body,
-						Headers:   headers,
-					}); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					if err := execution.CommitNoop(tx); err != nil {
-						return realtime.CommandOutput{}, err
-					}
-					return realtime.CommandOutput{Value: mutationCompletion{value: result.value, state: state}}, nil
-				}
-				if err := execution.MarkNoop(); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				return realtime.CommandOutput{Value: mutationCompletion{value: result.value, state: StateCommand{CommandID: commandID}}}, nil
+				return realtime.DurableHTTPMutationOutcome[any]{Value: result.value, Noop: true}, nil
 			}
 			if result.change.EventType == "" {
-				return realtime.CommandOutput{}, errors.New("rbac control: missing state change")
+				return realtime.DurableHTTPMutationOutcome[any]{}, errors.New("rbac control: missing state change")
 			}
 			candidate, err := s.state.BuildPersistentCandidateFrom(commandCtx, txStores)
 			if err != nil {
-				return realtime.CommandOutput{}, err
+				return realtime.DurableHTTPMutationOutcome[any]{}, err
 			}
 			if result.change.EventType == "owner.transferred" && len(result.change.ModerationScopes) > 0 {
 				if err := candidate.IncrementModerationEpoch(); err != nil {
-					return realtime.CommandOutput{}, err
+					return realtime.DurableHTTPMutationOutcome[any]{}, err
 				}
 			}
 			events, err := StateEventTemplates(result.change, candidate.Version())
 			if err != nil {
-				return realtime.CommandOutput{}, err
+				return realtime.DurableHTTPMutationOutcome[any]{}, err
 			}
 			var voiceCommit func() (func(), error)
 			if s.voiceAccessLoss != nil {
 				voiceEvents, commit, err := s.voiceAccessLoss(candidate)
 				if err != nil {
-					return realtime.CommandOutput{}, err
+					return realtime.DurableHTTPMutationOutcome[any]{}, err
 				}
 				orderedEvents := make([]realtime.StateEventTemplate, 0, len(voiceEvents)+len(events))
 				orderedEvents = append(orderedEvents, voiceEvents...)
@@ -177,48 +123,24 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, userIDs, voiceGa
 				VisibilityUserIDs: visibilityUserIDs,
 				CommitRuntime:     voiceCommit,
 			}); err != nil {
-				return realtime.CommandOutput{}, err
+				return realtime.DurableHTTPMutationOutcome[any]{}, err
 			}
-			state := StateCommand{CommandID: commandID}
-			if durableCommand {
-				status, data, headers := response(result.value)
-				body, err := durableBody(status, data)
-				if err != nil {
-					return realtime.CommandOutput{}, err
-				}
-				if err := s.durable.Save(commandCtx, txStores, command.Identity, command.IdempotencyKey, realtime.CanonicalCommandResult{
-					CommandID: commandID,
-					Status:    status,
-					Body:      body,
-					Headers:   headers,
-				}); err != nil {
-					return realtime.CommandOutput{}, err
-				}
-			}
-			if _, err := execution.Commit(tx); err != nil {
-				return realtime.CommandOutput{}, err
-			}
-			s.invalidatePrincipals(result.change.UserIDs)
-			return realtime.CommandOutput{Value: mutationCompletion{value: result.value, state: state}}, nil
+			changedUsers := result.change.UserIDs
+			return realtime.DurableHTTPMutationOutcome[any]{
+				Value: result.value,
+				AfterCommit: func() {
+					s.invalidatePrincipals(changedUsers)
+				},
+			}, nil
 		},
 	})
 	if err != nil {
 		return mutationCompletion{}, err
 	}
-	result, ok := completion.Value.(mutationCompletion)
-	if !ok {
-		return mutationCompletion{}, ErrRealtimeUnavailable
-	}
-	return result, nil
-}
-
-// durableBody preserves 204's empty wire body while encoding all other success
-// responses in the Protocol v2 disjoint success envelope.
-func durableBody(status int, data any) ([]byte, error) {
-	if status == http.StatusNoContent {
-		return nil, nil
-	}
-	return realtime.CanonicalSuccessBody(data)
+	return mutationCompletion{
+		value: res.Value,
+		state: StateCommand{CommandID: res.CommandID, Replay: res.Replay},
+	}, nil
 }
 
 // usersWithBindings returns a stable barrier set for mutations whose effective

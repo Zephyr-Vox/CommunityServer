@@ -45,11 +45,23 @@ func (v *Validator) Validate(i any) error {
 		if errors.As(err, &fieldErrs) {
 			fields := make(map[string]string, len(fieldErrs))
 			for _, fe := range fieldErrs {
-				fields[fe.Field()] = messageFor(fe)
+				fields[fieldPath(fe)] = messageFor(fe)
 			}
 			return &FieldsError{fields: fields}
 		}
 		return err
 	}
 	return nil
+}
+
+// fieldPath extracts the wire-facing JSON path from a validator field error by
+// stripping the root struct name from fe.Namespace(), so nested struct fields
+// report dotted paths such as "scope.kind" while top-level fields keep their
+// single JSON tag name.
+func fieldPath(fe validator.FieldError) string {
+	ns := fe.Namespace()
+	if idx := strings.IndexByte(ns, '.'); idx >= 0 && idx+1 < len(ns) {
+		return ns[idx+1:]
+	}
+	return fe.Field()
 }

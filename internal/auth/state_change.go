@@ -222,7 +222,7 @@ func (r *StateMutationRuntime) Run(ctx context.Context, userIDs []int64, mutate 
 					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
-					body, err := accountDurableBody(response.Status, response.Data)
+					body, err := realtime.DurableResponseBody(response.Status, response.Data)
 					if err != nil {
 						return realtime.CommandOutput{}, err
 					}
@@ -312,7 +312,7 @@ func (r *StateMutationRuntime) Run(ctx context.Context, userIDs []int64, mutate 
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
-				body, err := accountDurableBody(response.Status, response.Data)
+				body, err := realtime.DurableResponseBody(response.Status, response.Data)
 				if err != nil {
 					return realtime.CommandOutput{}, err
 				}
@@ -362,15 +362,6 @@ func (r *StateMutationRuntime) Run(ctx context.Context, userIDs []int64, mutate 
 
 // pointerToReplay returns a pointer to a copied durable replay value.
 func pointerToReplay(replay realtime.DurableReplay) *realtime.DurableReplay { return &replay }
-
-// accountDurableBody preserves the empty HTTP 204 response while encoding all
-// other account results in the Protocol v2 disjoint success envelope.
-func accountDurableBody(status int, data any) ([]byte, error) {
-	if status == 204 {
-		return nil, nil
-	}
-	return realtime.CanonicalSuccessBody(data)
-}
 
 // MutationGate serializes one persistent account write with its following
 // in-process state publication. Server assembly shares one gate across every
