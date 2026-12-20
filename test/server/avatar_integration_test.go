@@ -78,7 +78,7 @@ func TestAvatarUploadServesPublicly(t *testing.T) {
 		t.Fatalf("avatar_hash = %q, want 64-hex sha256", hash)
 	}
 
-	prec := get(t, app, "/api/v2/avatars/"+name)
+	prec := get(t, app, "/api/v2/media/"+name)
 	if prec.Code != http.StatusOK {
 		t.Fatalf("public read status = %d", prec.Code)
 	}

@@ -41,11 +41,15 @@ func getMetadataAuth(t *testing.T, e *env, mode auth.RegistrationMode) map[strin
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	data := decodeEnvelopeData(t, rec)
-	if data["protocol_version"] != float64(2) || data["topology"] != "community" || data["default_server_id"] != e.serverID {
+	defaultSrv, _ := data["default_server"].(map[string]any)
+	if data["protocol_version"] != float64(2) || data["topology"] != "community" || defaultSrv == nil || defaultSrv["id"] != e.serverID {
 		t.Fatalf("unexpected v2 metadata envelope: %+v", data)
 	}
-	if data["avatar_base_url"] != "/api/v2/avatars" {
-		t.Fatalf("avatar_base_url = %v, want /api/v2/avatars", data["avatar_base_url"])
+	if _, hasLegacy := data["default_server_id"]; hasLegacy {
+		t.Fatalf("metadata must not include redundant default_server_id: %+v", data)
+	}
+	if data["media_base_url"] != "/api/v2/media" {
+		t.Fatalf("media_base_url = %v, want /api/v2/media", data["media_base_url"])
 	}
 	authObj, ok := data["auth"].(map[string]any)
 	if !ok {

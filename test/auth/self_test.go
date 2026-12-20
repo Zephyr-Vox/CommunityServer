@@ -25,7 +25,9 @@ func newMeSelfEcho(t *testing.T, e *env, svc *auth.UserService) *echo.Echo {
 	app.GET("/api/v2/me", auth.MeHandler(e.stores.Users))
 	app.PATCH("/api/v2/me", auth.MeProfileHandler(svc))
 	app.POST("/api/v2/me/password", auth.MePasswordHandler(e.svc))
-	app.GET("/api/v2/servers", auth.ServersHandler(e.serverID, "ZephyrVox", svc))
+	app.GET("/api/v2/servers", auth.ServersHandler(func(context.Context) (auth.ServerProfileInfo, error) {
+		return auth.ServerProfileInfo{ID: e.serverID, Name: "ZephyrVox"}, nil
+	}, svc))
 	return app
 }
 

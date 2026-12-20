@@ -14,7 +14,6 @@ import (
 
 	"github.com/labstack/echo/v5"
 
-	versioninfo "zephyr.vox/server/ce"
 	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/rbac"
 	rbacecho "zephyr.vox/server/ce/internal/rbac/echo"
@@ -60,11 +59,44 @@ type SnapshotState struct {
 	VoiceMemberships []SnapshotVoiceMembership `json:"voice_memberships"`
 }
 
-// SnapshotServer is server-global metadata retained by the state DTO.
+// SnapshotServer is server-global profile metadata retained by the state DTO,
+// returned by GET/PATCH /api/v2/servers/:server_id and POST .../icon, and
+// emitted flat in server.updated events.
 type SnapshotServer struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Version string `json:"version"`
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Icon     *string `json:"icon"`
+	IconHash *string `json:"icon_hash"`
+	Version  int64   `json:"version"`
+	ETag     string  `json:"etag"`
+}
+
+// SnapshotServerFor builds the canonical Protocol v2 server profile DTO from
+// version, falling back to serverID when a synthetic test projection omits
+// installation metadata.
+func SnapshotServerFor(serverID string, version *StateVersion) SnapshotServer {
+	profile := version.Server()
+	id := serverID
+	if id == "" {
+		id = profile.ID
+	}
+	name := profile.Name
+	if name == "" {
+		name = "ZephyrVox"
+	}
+	ver := profile.Version
+	if ver < 1 {
+		ver = 1
+	}
+	etag, _ := EntityETag("server", id, ver)
+	return SnapshotServer{
+		ID:       id,
+		Name:     name,
+		Icon:     profile.Icon,
+		IconHash: profile.IconHash,
+		Version:  ver,
+		ETag:     etag,
+	}
 }
 
 // SnapshotScopedPermission pairs a uniform ScopeDTO with the effective
@@ -640,7 +672,7 @@ func snapshotStateFor(serverID string, userID int64, version *StateVersion, visi
 	isOwner := slices.Contains(serverRoles, "owner")
 
 	state := SnapshotState{
-		Server: SnapshotServer{ID: serverID, Name: "ZephyrVox", Version: versioninfo.Version},
+		Server: SnapshotServerFor(serverID, version),
 		Self: SnapshotSelf{
 			UserID:            strconv.FormatInt(selfUser.ID, 10),
 			AuthSource:        selfUser.AuthSource,

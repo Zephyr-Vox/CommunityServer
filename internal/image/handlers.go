@@ -25,6 +25,117 @@ import (
 // CommunityServer and ZephyrPass.
 const avatarMultipartField = "avatar"
 
+// SpooledUpload holds one multipart file part streamed to a private temporary
+// file along with its raw SHA-256 digest and upload metadata. Call Close when
+// finished to remove the temporary file.
+type SpooledUpload struct {
+	File        *os.File
+	SHA256      string
+	FileName    string
+	ContentType string
+}
+
+// Close closes and removes the backing temporary spool file.
+func (u *SpooledUpload) Close() {
+	if u == nil || u.File == nil {
+		return
+	}
+	name := u.File.Name()
+	_ = u.File.Close()
+	_ = os.Remove(name)
+	u.File = nil
+}
+
+// SpoolMultipartFile enforces maxBytes over the complete multipart body, spools
+// the first part matching field to a private temporary file, computes its raw
+// SHA-256 hex digest, and drains all remaining parts through the same bounded
+// reader so trailing multipart data cannot bypass the upload limit.
+func SpoolMultipartFile(c *echo.Context, field string, maxBytes int64) (*SpooledUpload, error) {
+	c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, maxBytes)
+
+	multipartReader, err := c.Request().MultipartReader()
+	if err != nil {
+		return nil, api.InvalidField(field, "missing "+field)
+	}
+	for {
+		part, nextErr := multipartReader.NextPart()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		if nextErr != nil {
+			if isMaxBytesError(nextErr) {
+				return nil, api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
+			}
+			return nil, api.InvalidField(field, "missing "+field)
+		}
+		if part.FormName() == field {
+			fileName := part.FileName()
+			contentType := part.Header.Get("Content-Type")
+			spool, spoolErr := os.CreateTemp("", "zephyr-upload-*")
+			if spoolErr != nil {
+				_ = part.Close()
+				return nil, spoolErr
+			}
+			cleanup := func() {
+				_ = spool.Close()
+				_ = os.Remove(spool.Name())
+			}
+			digest := sha256.New()
+			if _, readErr := io.Copy(io.MultiWriter(spool, digest), part); readErr != nil {
+				_ = part.Close()
+				cleanup()
+				if isMaxBytesError(readErr) {
+					return nil, api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
+				}
+				return nil, api.InvalidField(field, "missing "+field)
+			}
+			if drainErr := drainMultipart(multipartReader, part); drainErr != nil {
+				_ = part.Close()
+				cleanup()
+				if isMaxBytesError(drainErr) {
+					return nil, api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
+				}
+				return nil, api.InvalidField(field, "missing "+field)
+			}
+			if closeErr := part.Close(); closeErr != nil {
+				cleanup()
+				return nil, api.InvalidField(field, "missing "+field)
+			}
+			if _, err := spool.Seek(0, io.SeekStart); err != nil {
+				cleanup()
+				return nil, err
+			}
+			return &SpooledUpload{
+				File:        spool,
+				SHA256:      hex.EncodeToString(digest.Sum(nil)),
+				FileName:    fileName,
+				ContentType: contentType,
+			}, nil
+		}
+		_ = part.Close()
+	}
+	return nil, api.InvalidField(field, "missing "+field)
+}
+
+// MapImageUploadError maps image transcode and upload sentinel errors to
+// Protocol v2 API errors, returning nil when err is not an image upload error.
+func MapImageUploadError(err error, field, tooLargeCode string) error {
+	switch {
+	case errors.Is(err, ErrImageTooLarge):
+		return api.NewError(tooLargeCode, http.StatusBadRequest, "image dimensions exceed limit")
+	case errors.Is(err, ErrTranscodeBusy):
+		return api.NewRetryableError(api.CodeOverloaded, http.StatusServiceUnavailable, "image transcode busy", 2)
+	case isMaxBytesError(err):
+		return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
+	case errors.Is(err, errUnreadableMultipart):
+		return api.InvalidField(field, "missing "+field)
+	case errors.Is(err, ErrNotAnImage):
+		return api.NewError(api.CodeUnsupportedMedia, http.StatusUnsupportedMediaType, "unsupported media type")
+	default:
+		return nil
+	}
+}
+
 // UploadAvatarHandler handles POST /api/v2/me/avatar. The route must be
 // mounted behind AuthN; no specific permission is required (self-service).
 func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
@@ -33,109 +144,50 @@ func UploadAvatarHandler(svc *AvatarService) echo.HandlerFunc {
 		if err != nil {
 			return err
 		}
-		// Spool the selected part to a private temporary file and drain every
-		// following part through the same bounded reader. This keeps memory bounded
-		// while applying the request hard cap to trailing multipart data as well.
-		c.Request().Body = http.MaxBytesReader(c.Response(), c.Request().Body, svc.cfg.MaxUploadSize)
-
-		multipartReader, err := c.Request().MultipartReader()
+		spooled, err := SpoolMultipartFile(c, avatarMultipartField, svc.cfg.MaxUploadSize)
 		if err != nil {
-			return api.InvalidField(avatarMultipartField, "missing avatar")
+			return err
 		}
-		for {
-			part, nextErr := multipartReader.NextPart()
-			if errors.Is(nextErr, io.EOF) {
-				break
-			}
-			if nextErr != nil {
-				if isMaxBytesError(nextErr) {
-					return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
-				}
-				return api.InvalidField(avatarMultipartField, "missing avatar")
-			}
-			if part.FormName() == avatarMultipartField {
-				fileName := part.FileName()
-				contentType := part.Header.Get("Content-Type")
-				spool, spoolErr := os.CreateTemp("", "zephyr-avatar-*")
-				if spoolErr != nil {
-					_ = part.Close()
-					return spoolErr
-				}
-				defer func() {
-					_ = spool.Close()
-					_ = os.Remove(spool.Name())
-				}()
-				digest := sha256.New()
-				_, readErr := io.Copy(io.MultiWriter(spool, digest), part)
-				if readErr != nil {
-					_ = part.Close()
-					if isMaxBytesError(readErr) {
-						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
-					}
-					return api.InvalidField(avatarMultipartField, "missing avatar")
-				}
-				if drainErr := drainMultipart(multipartReader, part); drainErr != nil {
-					_ = part.Close()
-					if isMaxBytesError(drainErr) {
-						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
-					}
-					return api.InvalidField(avatarMultipartField, "missing avatar")
-				}
-				if closeErr := part.Close(); closeErr != nil {
-					return api.InvalidField(avatarMultipartField, "missing avatar")
-				}
-				if _, err := spool.Seek(0, io.SeekStart); err != nil {
-					return err
-				}
-				identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v2/me/avatar", nil, nil, avatarIdentity{
-					SHA256: hex.EncodeToString(digest.Sum(nil)), Name: fileName, ContentType: contentType,
-				})
-				if err != nil {
-					return err
-				}
-				ctx, state, replayed, err := prepareAvatarHTTPMutation(c, svc, key, identity)
-				if err != nil {
-					return err
-				}
-				if replayed {
-					return nil
-				}
-				ctx = realtime.WithHTTPMutationResponseBuilder(ctx, func(value any) (realtime.HTTPMutationResponse, error) {
-					user, ok := value.(*db.User)
-					if !ok || user == nil {
-						return realtime.HTTPMutationResponse{}, errors.New("image: invalid avatar response")
-					}
-					return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: newAvatarAccountResponse(user)}, nil
-				})
-				user, err := svc.upload(ctx, p.UserID, spool)
-				if err != nil {
-					switch {
-					case errors.Is(err, store.ErrNotFound):
-						return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
-					case errors.Is(err, ErrManagedExternally):
-						return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "profile managed by zephyrpass")
-					case errors.Is(err, ErrImageTooLarge):
-						return api.NewError(api.CodeAvatarTooLarge, http.StatusBadRequest, "image dimensions exceed limit")
-					case errors.Is(err, ErrTranscodeBusy):
-						return api.NewRetryableError(api.CodeOverloaded, http.StatusServiceUnavailable, "avatar transcode busy", 2)
-					case isMaxBytesError(err):
-						return api.NewError(api.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "payload too large")
-					case errors.Is(err, errUnreadableMultipart):
-						return api.InvalidField(avatarMultipartField, "missing avatar")
-					case errors.Is(err, ErrNotAnImage):
-						return api.NewError(api.CodeUnsupportedMedia, http.StatusUnsupportedMediaType, "unsupported media type")
-					default:
-						return err
-					}
-				}
-				if state != nil && state.Replay != nil {
-					return commandhttp.ReplayDurable(c, *state.Replay)
-				}
-				return commandhttp.OK(c, http.StatusOK, newAvatarAccountResponse(user))
-			}
-			_ = part.Close()
+		defer spooled.Close()
+
+		identity, err := realtime.NewHTTPCommandIdentity(p.UserID, http.MethodPost, "/api/v2/me/avatar", nil, nil, avatarIdentity{
+			SHA256: spooled.SHA256, Name: spooled.FileName, ContentType: spooled.ContentType,
+		})
+		if err != nil {
+			return err
 		}
-		return api.InvalidField(avatarMultipartField, "missing avatar")
+		ctx, state, replayed, err := prepareAvatarHTTPMutation(c, svc, key, identity)
+		if err != nil {
+			return err
+		}
+		if replayed {
+			return nil
+		}
+		ctx = realtime.WithHTTPMutationResponseBuilder(ctx, func(value any) (realtime.HTTPMutationResponse, error) {
+			user, ok := value.(*db.User)
+			if !ok || user == nil {
+				return realtime.HTTPMutationResponse{}, errors.New("image: invalid avatar response")
+			}
+			return realtime.HTTPMutationResponse{Status: http.StatusOK, Data: newAvatarAccountResponse(user)}, nil
+		})
+		user, err := svc.upload(ctx, p.UserID, spooled.File)
+		if err != nil {
+			if mapped := MapImageUploadError(err, avatarMultipartField, api.CodeAvatarTooLarge); mapped != nil {
+				return mapped
+			}
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				return api.NewError(api.CodeUnauthorized, http.StatusUnauthorized, "user not found")
+			case errors.Is(err, ErrManagedExternally):
+				return api.NewError(api.CodeManagedExternally, http.StatusForbidden, "profile managed by zephyrpass")
+			default:
+				return err
+			}
+		}
+		if state != nil && state.Replay != nil {
+			return commandhttp.ReplayDurable(c, *state.Replay)
+		}
+		return commandhttp.OK(c, http.StatusOK, newAvatarAccountResponse(user))
 	})
 }
 

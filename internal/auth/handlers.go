@@ -352,10 +352,22 @@ func mapActivationError(err error) error {
 	}
 }
 
+// ServerProfileInfo supplies the current server identity and display metadata
+// returned by GET /api/v2/servers.
+type ServerProfileInfo struct {
+	ID       string
+	Name     string
+	Icon     *string
+	IconHash *string
+}
+
 // ServersHandler handles GET /api/v2/servers. CommunityServer hosts exactly one
 // community whose server_id equals its persisted installation_id.
-func ServersHandler(serverID, serverName string, users *UserService) echo.HandlerFunc {
+func ServersHandler(profile func(context.Context) (ServerProfileInfo, error), users *UserService) echo.HandlerFunc {
 	return rbacecho.WithPrincipal(func(c *echo.Context, p *rbac.Principal) error {
+		if profile == nil {
+			return api.NewError(api.CodeInternal, http.StatusInternalServerError, "server profile unavailable")
+		}
 		if _, err := api.ParseLimit(c.QueryParam("limit")); err != nil {
 			return err
 		}
@@ -366,6 +378,10 @@ func ServersHandler(serverID, serverName string, users *UserService) echo.Handle
 		if hasCursor {
 			return api.OK(c, http.StatusOK, api.NewPage([]ServerSummary{}, "", 1))
 		}
+		info, err := profile(c.Request().Context())
+		if err != nil {
+			return err
+		}
 		roles, err := users.ServerRoles(c.Request().Context(), p.UserID)
 		if err != nil {
 			return err
@@ -374,9 +390,10 @@ func ServersHandler(serverID, serverName string, users *UserService) echo.Handle
 			roles = []string{}
 		}
 		items := []ServerSummary{{
-			ID:       serverID,
-			Name:     serverName,
-			Icon:     nil,
+			ID:       info.ID,
+			Name:     info.Name,
+			Icon:     info.Icon,
+			IconHash: info.IconHash,
 			RoleKeys: roles,
 		}}
 		return api.OK(c, http.StatusOK, api.NewPage(items, "", 1))

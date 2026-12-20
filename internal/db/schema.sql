@@ -200,7 +200,12 @@ CREATE TABLE IF NOT EXISTS installation_state (
     id                INTEGER PRIMARY KEY CHECK (id = 1),
     installation_id   TEXT    NOT NULL UNIQUE CHECK (length(installation_id) = 32 AND installation_id NOT GLOB '*[^0-9a-f]*'),
     initialized       INTEGER NOT NULL DEFAULT 0 CHECK (initialized IN (0, 1)),
-    zephyrpass_issuer TEXT
+    zephyrpass_issuer TEXT,
+    name              TEXT    NOT NULL DEFAULT 'ZephyrVox' CHECK (length(name) BETWEEN 1 AND 64),
+    icon              TEXT,
+    icon_hash         TEXT    CHECK (icon_hash IS NULL OR (length(icon_hash) = 64 AND icon_hash NOT GLOB '*[^0-9a-f]*')),
+    version           INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    updated_at        INTEGER NOT NULL DEFAULT 0 CHECK (updated_at >= 0)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS sessions (

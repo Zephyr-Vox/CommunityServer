@@ -176,7 +176,20 @@ type Presence struct {
 	Activity *PresenceActivity
 }
 
+// ServerProfile is the immutable persisted server display identity projected
+// into every StateVersion for snapshots, server summaries, and server.updated
+// events.
+type ServerProfile struct {
+	ID        string
+	Name      string
+	Icon      *string
+	IconHash  *string
+	Version   int64
+	UpdatedAt int64
+}
+
 type persistentState struct {
+	server        ServerProfile
 	users         map[int64]User
 	roles         map[string]Role
 	groups        map[int64]Group
@@ -235,6 +248,14 @@ func (v *StateVersion) PublishedAt() int64 {
 		return 0
 	}
 	return v.publishedAt
+}
+
+// Server returns an immutable copy of the server's persisted display profile.
+func (v *StateVersion) Server() ServerProfile {
+	if v == nil {
+		return ServerProfile{Name: "ZephyrVox", Version: 1}
+	}
+	return cloneServerProfile(v.persistent.server)
 }
 
 // User returns one credential-free account copy by ID.
@@ -840,6 +861,7 @@ func newPersistentState(projection *store.StateProjection) (persistentState, err
 		return persistentState{}, fmt.Errorf("%w: nil loader result", ErrInvalidProjection)
 	}
 	state := persistentState{
+		server:        serverProfileFromDB(projection.Installation),
 		users:         make(map[int64]User, len(projection.Users)),
 		roles:         make(map[string]Role, len(projection.Roles)),
 		groups:        make(map[int64]Group, len(projection.Groups)),
@@ -947,6 +969,39 @@ func validateStreamEpoch(streamEpoch string) error {
 		return ErrInvalidStreamEpoch
 	}
 	return nil
+}
+
+// serverProfileFromDB converts the persisted installation row into its
+// immutable state representation, falling back to default display values when
+// focused unit tests provide a projection without installation metadata.
+func serverProfileFromDB(row *db.InstallationState) ServerProfile {
+	if row == nil {
+		return ServerProfile{Name: "ZephyrVox", Version: 1}
+	}
+	name := row.Name
+	if name == "" {
+		name = "ZephyrVox"
+	}
+	version := row.Version
+	if version < 1 {
+		version = 1
+	}
+	return ServerProfile{
+		ID:        row.InstallationID,
+		Name:      name,
+		Icon:      optionalString(row.Icon),
+		IconHash:  optionalString(row.IconHash),
+		Version:   version,
+		UpdatedAt: row.UpdatedAt,
+	}
+}
+
+// cloneServerProfile copies optional icon fields so callers cannot mutate
+// retained state pointers.
+func cloneServerProfile(profile ServerProfile) ServerProfile {
+	profile.Icon = cloneString(profile.Icon)
+	profile.IconHash = cloneString(profile.IconHash)
+	return profile
 }
 
 // userFromDB removes credentials and converts nullable database values.

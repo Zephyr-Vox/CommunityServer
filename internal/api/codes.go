@@ -23,6 +23,7 @@ const (
 
 	// server.*
 	CodeServerNotFound = "server.not_found"
+	CodeIconTooLarge   = "server.icon_too_large"
 	CodeRateLimited    = "server.rate_limited"
 	CodeOverloaded     = "server.overloaded"
 	CodeUnavailable    = "server.unavailable"

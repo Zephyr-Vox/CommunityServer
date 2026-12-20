@@ -24,6 +24,7 @@ type ServerSummary struct {
 	ID       string   `json:"id"`
 	Name     string   `json:"name"`
 	Icon     *string  `json:"icon"`
+	IconHash *string  `json:"icon_hash"`
 	RoleKeys []string `json:"role_keys"`
 }
 

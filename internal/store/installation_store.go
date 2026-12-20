@@ -8,9 +8,11 @@ import (
 	"zephyr.vox/server/ce/internal/db"
 )
 
-// InstallationStore persists the singleton bootstrap marker and owner count.
+// InstallationStore persists the singleton bootstrap marker, server display
+// profile, and owner count.
 type InstallationStore struct {
-	q *db.Queries
+	q   *db.Queries
+	now func() int64
 }
 
 // Get returns the singleton installation state, or ErrNotFound.
@@ -70,6 +72,42 @@ func (s *InstallationStore) CountOwners(ctx context.Context) (int64, error) {
 		return 0, mapError(err)
 	}
 	return count, nil
+}
+
+// UpdateName persists a new display name on the singleton installation row,
+// bumping its monotonic version and updated_at timestamp.
+func (s *InstallationStore) UpdateName(ctx context.Context, name string) (*db.InstallationState, error) {
+	nowMS := int64(0)
+	if s.now != nil {
+		nowMS = max(s.now(), 0)
+	}
+	state, err := s.q.UpdateInstallationName(ctx, db.UpdateInstallationNameParams{
+		Name:      name,
+		UpdatedAt: nowMS,
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return &state, nil
+}
+
+// UpdateIcon persists or clears the server icon object name and SHA-256 hash
+// on the singleton installation row, bumping its monotonic version and
+// updated_at timestamp.
+func (s *InstallationStore) UpdateIcon(ctx context.Context, icon, iconHash *string) (*db.InstallationState, error) {
+	nowMS := int64(0)
+	if s.now != nil {
+		nowMS = max(s.now(), 0)
+	}
+	state, err := s.q.UpdateInstallationIcon(ctx, db.UpdateInstallationIconParams{
+		Icon:      nullString(icon),
+		IconHash:  nullString(iconHash),
+		UpdatedAt: nowMS,
+	})
+	if err != nil {
+		return nil, mapError(err)
+	}
+	return &state, nil
 }
 
 // ActivateFirstOwner adds the unique owner binding and marks an uninitialized

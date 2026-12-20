@@ -30,7 +30,7 @@ func (a *App) routes(e *echo.Echo) error {
 	e.Use(a.commandAdmissionMiddleware())
 	e.Use(a.requestLogging())
 
-	publicAvatar, err := a.objects.GetHandler(image.AvatarBucket)
+	publicMedia, err := a.objects.GetHandler(image.AvatarBucket)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func (a *App) routes(e *echo.Echo) error {
 	})
 
 	apiGroup := e.Group("/api/v2")
-	apiGroup.GET("/avatars/:file", publicAvatar)
+	apiGroup.GET("/media/:file", publicMedia)
 	apiGroup.GET("/metadata", realtime.MetadataHandlerWithProvider(func(ctx context.Context) (realtime.Metadata, error) {
 		meta := a.metadata
 		inst, err := a.stores.Installation.Get(ctx)
@@ -92,6 +92,12 @@ func (a *App) routes(e *echo.Echo) error {
 			return realtime.Metadata{}, err
 		}
 		meta.Auth.ActivationRequired = inst.Initialized == 0
+		meta.DefaultServer = &realtime.MetadataServer{
+			ID:       inst.InstallationID,
+			Name:     inst.Name,
+			Icon:     nullStringPtr(inst.Icon),
+			IconHash: nullStringPtr(inst.IconHash),
+		}
 		return meta, nil
 	}))
 	apiGroup.GET("/ws", realtime.WebSocketHandlerWithOptions(
@@ -103,7 +109,7 @@ func (a *App) routes(e *echo.Echo) error {
 		a.channels,
 		realtime.WebSocketOptions{AllowedOrigins: a.cfg.Server.WSAllowedOrigins},
 	))
-	apiGroup.GET("/servers", auth.ServersHandler(serverID, a.metadata.Gateway.Name, a.users), authed()...)
+	apiGroup.GET("/servers", auth.ServersHandler(a.currentServerProfile, a.users), authed()...)
 
 	// Gateway auth endpoints.
 	authGroup := apiGroup.Group("/auth")
@@ -129,7 +135,12 @@ func (a *App) routes(e *echo.Echo) error {
 	admin.GET("/metrics", a.metricsHandler(), authed(rbacecho.Require(authz, rbac.PermServerMetrics))...)
 
 	// Server-scoped (tenant-addressed) endpoints.
+	profileSvc := newServerProfileService(serverID, a.stores, a.principals, state, sequencer, a.mutationGate, a.durableCommands, a.avatar)
 	srv := apiGroup.Group("/servers/:server_id")
+	srv.GET("", profileSvc.getHandler(), serverAuthed()...)
+	srv.PATCH("", profileSvc.updateHandler(), serverAuthed()...)
+	srv.POST("/icon", profileSvc.uploadIconHandler(), serverAuthed()...)
+	srv.DELETE("/icon", profileSvc.deleteIconHandler(), serverAuthed()...)
 	srv.GET("/snapshot", realtime.SnapshotHandler(a.currentStateSync), serverAuthed()...)
 	srv.GET("/me", realtime.MemberSelfHandler(a.currentStateSync), serverAuthed()...)
 

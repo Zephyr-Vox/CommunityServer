@@ -102,3 +102,20 @@ WHERE id = 1 AND initialized = ?;
 UPDATE installation_state
 SET zephyrpass_issuer = ?
 WHERE id = 1 AND zephyrpass_issuer IS NULL;
+
+-- name: UpdateInstallationName :one
+UPDATE installation_state
+SET name = ?,
+    version = version + 1,
+    updated_at = ?
+WHERE id = 1
+RETURNING id, installation_id, initialized, zephyrpass_issuer, name, icon, icon_hash, version, updated_at;
+
+-- name: UpdateInstallationIcon :one
+UPDATE installation_state
+SET icon = ?,
+    icon_hash = ?,
+    version = version + 1,
+    updated_at = ?
+WHERE id = 1
+RETURNING id, installation_id, initialized, zephyrpass_issuer, name, icon, icon_hash, version, updated_at;

@@ -122,6 +122,8 @@ type Querier interface {
 	TouchUserLastLogin(ctx context.Context, arg TouchUserLastLoginParams) error
 	UpdateChannel(ctx context.Context, arg UpdateChannelParams) (Channel, error)
 	UpdateChannelGroup(ctx context.Context, arg UpdateChannelGroupParams) (ChannelGroup, error)
+	UpdateInstallationIcon(ctx context.Context, arg UpdateInstallationIconParams) (InstallationState, error)
+	UpdateInstallationName(ctx context.Context, arg UpdateInstallationNameParams) (InstallationState, error)
 	UpdateMute(ctx context.Context, arg UpdateMuteParams) (ModerationMute, error)
 	UpdateRole(ctx context.Context, arg UpdateRoleParams) (Role, error)
 	UpdateServerPermissionConfig(ctx context.Context, arg UpdateServerPermissionConfigParams) (ScopePermissionConfig, error)

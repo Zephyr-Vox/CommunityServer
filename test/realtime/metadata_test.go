@@ -20,11 +20,11 @@ func TestMetadataV2StructureAndHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.ProtocolVersion != 2 || meta.Topology != "community" || meta.DefaultServerID != testServerID {
+	if meta.ProtocolVersion != 2 || meta.Topology != "community" || meta.DefaultServer == nil || meta.DefaultServer.ID != testServerID {
 		t.Fatalf("metadata top-level = %+v", meta)
 	}
-	if meta.Gateway.Name != "ZephyrVox" || meta.Gateway.Version == "" || meta.AvatarBaseURL != "/api/v2/avatars" {
-		t.Fatalf("metadata gateway/avatar = %+v", meta)
+	if meta.Gateway.Name != "ZephyrVox" || meta.Gateway.Version == "" || meta.MediaBaseURL != "/api/v2/media" {
+		t.Fatalf("metadata gateway/media = %+v", meta)
 	}
 	if meta.Realtime.WSURL != "/api/v2/ws" || meta.Realtime.MaxInflightCommands != 16 || meta.Realtime.HelloTimeoutMS != 10_000 || meta.Realtime.ResyncRoundTimeoutMS != 15_000 || meta.Realtime.MaxResyncRounds != 3 || meta.Realtime.MaxInboundFrameBytes != 65536 || meta.Realtime.MaxOutboundFrameBytes != 262144 {
 		t.Fatalf("metadata realtime = %+v", meta.Realtime)
@@ -55,7 +55,7 @@ func TestMetadataV2StructureAndHandler(t *testing.T) {
 		Data struct {
 			ProtocolVersion int                        `json:"protocol_version"`
 			Topology        string                     `json:"topology"`
-			DefaultServerID string                     `json:"default_server_id"`
+			DefaultServer   *realtime.MetadataServer   `json:"default_server"`
 			Auth            map[string]json.RawMessage `json:"auth"`
 			Voice           map[string]json.RawMessage `json:"voice"`
 		} `json:"data"`
@@ -63,7 +63,7 @@ func TestMetadataV2StructureAndHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &rawEnv); err != nil {
 		t.Fatal(err)
 	}
-	if rawEnv.Code != api.CodeOK || rawEnv.Data.ProtocolVersion != 2 || rawEnv.Data.Topology != "community" || rawEnv.Data.DefaultServerID != testServerID {
+	if rawEnv.Code != api.CodeOK || rawEnv.Data.ProtocolVersion != 2 || rawEnv.Data.Topology != "community" || rawEnv.Data.DefaultServer == nil || rawEnv.Data.DefaultServer.ID != testServerID {
 		t.Fatalf("local metadata envelope = %+v", rawEnv)
 	}
 	if _, hasEndpoint := rawEnv.Data.Voice["endpoint"]; hasEndpoint {

@@ -18,8 +18,8 @@ import (
 	"zephyr.vox/server/ce/internal/store"
 )
 
-// AvatarBucket is the object storage bucket holding avatar files. The public
-// GET route (/api/v2/avatars/:file) is mounted against it.
+// AvatarBucket is the object storage bucket holding user avatar and server
+// icon files. The public GET route (/api/v2/media/:file) is mounted against it.
 const AvatarBucket = "avatars"
 
 // AvatarService implements the avatar feature: upload (transcode + SHA-256
@@ -120,6 +120,56 @@ func NewAvatarService(users *store.UserStore, objects *oss.LocalObjectStorage, i
 	return s
 }
 
+// MaxUploadSize returns the configured byte limit for image upload requests.
+func (s *AvatarService) MaxUploadSize() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.cfg.MaxUploadSize
+}
+
+// TranscodeAndStore validates src as an image, transcodes it into the
+// configured square format under the bounded concurrency limiter, computes its
+// SHA-256 hex digest, and stores it as an immutable object in AvatarBucket.
+// Callers own deleting the returned object name if a subsequent metadata commit
+// rolls back or replays.
+func (s *AvatarService) TranscodeAndStore(ctx context.Context, src io.Reader) (name, hash string, err error) {
+	select {
+	case s.transcodeSlots <- struct{}{}:
+	default:
+		return "", "", ErrTranscodeBusy
+	}
+	data, err := func() ([]byte, error) {
+		defer func() { <-s.transcodeSlots }()
+		contentType, reader, err := oss.DetectContentType(src)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(contentType, "image/") {
+			return nil, ErrNotAnImage
+		}
+		return s.transcode(reader, s.conv, s.cfg.TargetSize, s.cfg.MaxDimension)
+	}()
+	if err != nil {
+		return "", "", err
+	}
+
+	id, err := s.idGen.Next()
+	if err != nil {
+		return "", "", err
+	}
+
+	sum := sha256.Sum256(data)
+	hash = hex.EncodeToString(sum[:])
+	name = oss.NewName(id, s.conv.Extension())
+	if _, err := s.objects.Put(ctx, AvatarBucket, name, bytes.NewReader(data), oss.PutOptions{
+		ContentType: s.conv.ContentType(),
+	}); err != nil {
+		return "", "", err
+	}
+	return name, hash, nil
+}
+
 // Upload transcodes src into the configured target format and size, computes
 // its SHA-256 hex digest, stores the object, and updates users.avatar and
 // users.avatar_hash. It returns the updated *db.User.
@@ -139,37 +189,8 @@ func (s *AvatarService) upload(ctx context.Context, userID int64, src io.Reader)
 	if user.AuthSource != store.AuthSourceLocal {
 		return nil, ErrManagedExternally
 	}
-	select {
-	case s.transcodeSlots <- struct{}{}:
-	default:
-		return nil, ErrTranscodeBusy
-	}
-	data, err := func() ([]byte, error) {
-		defer func() { <-s.transcodeSlots }()
-		contentType, reader, err := oss.DetectContentType(src)
-		if err != nil {
-			return nil, err
-		}
-		if !strings.HasPrefix(contentType, "image/") {
-			return nil, ErrNotAnImage
-		}
-		return s.transcode(reader, s.conv, s.cfg.TargetSize, s.cfg.MaxDimension)
-	}()
+	name, hash, err := s.TranscodeAndStore(ctx, src)
 	if err != nil {
-		return nil, err
-	}
-
-	id, err := s.idGen.Next()
-	if err != nil {
-		return nil, err
-	}
-
-	sum := sha256.Sum256(data)
-	hash := hex.EncodeToString(sum[:])
-	name := oss.NewName(id, s.conv.Extension())
-	if _, err := s.objects.Put(ctx, AvatarBucket, name, bytes.NewReader(data), oss.PutOptions{
-		ContentType: s.conv.ContentType(),
-	}); err != nil {
 		return nil, err
 	}
 

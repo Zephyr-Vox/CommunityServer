@@ -31,14 +31,17 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 		Data struct {
 			ProtocolVersion int    `json:"protocol_version"`
 			Topology        string `json:"topology"`
-			DefaultServerID string `json:"default_server_id"`
-			Auth            struct {
+			DefaultServer   *struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"default_server"`
+			Auth struct {
 				RegistrationMode   string `json:"registration_mode"`
 				ActivationRequired bool   `json:"activation_required"`
 			} `json:"auth"`
-			AvatarBaseURL string   `json:"avatar_base_url"`
-			Features      []string `json:"features"`
-			Realtime      struct {
+			MediaBaseURL string   `json:"media_base_url"`
+			Features     []string `json:"features"`
+			Realtime     struct {
 				WSURL               string `json:"ws_url"`
 				MaxInflightCommands int    `json:"max_inflight_commands"`
 			} `json:"realtime"`
@@ -48,7 +51,7 @@ func TestRealtimeHTTPAndWebSocketHandoff(t *testing.T) {
 	if err := json.NewDecoder(metadataResp.Body).Decode(&metadata); err != nil {
 		t.Fatal(err)
 	}
-	if metadataResp.StatusCode != http.StatusOK || metadata.Code != "ok" || metadata.Data.ProtocolVersion != 2 || metadata.Data.Topology != "community" || metadata.Data.DefaultServerID != app.ServerID() || metadata.Data.Auth.ActivationRequired || metadata.Data.AvatarBaseURL != "/api/v2/avatars" || metadata.Data.Realtime.WSURL != "/api/v2/ws" || metadata.Data.Realtime.MaxInflightCommands != 16 || len(metadata.Data.Features) != 2 {
+	if metadataResp.StatusCode != http.StatusOK || metadata.Code != "ok" || metadata.Data.ProtocolVersion != 2 || metadata.Data.Topology != "community" || metadata.Data.DefaultServer == nil || metadata.Data.DefaultServer.ID != app.ServerID() || metadata.Data.Auth.ActivationRequired || metadata.Data.MediaBaseURL != "/api/v2/media" || metadata.Data.Realtime.WSURL != "/api/v2/ws" || metadata.Data.Realtime.MaxInflightCommands != 16 || len(metadata.Data.Features) != 2 {
 		t.Fatalf("metadata = status:%d body:%+v", metadataResp.StatusCode, metadata)
 	}
 	if _, hasStaticEndpoint := metadata.Data.Voice["endpoint"]; hasStaticEndpoint {

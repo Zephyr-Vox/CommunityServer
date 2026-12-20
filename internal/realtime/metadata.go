@@ -25,9 +25,9 @@ type Metadata struct {
 	ProtocolVersion int              `json:"protocol_version"`
 	Topology        string           `json:"topology"`
 	Gateway         MetadataGateway  `json:"gateway"`
-	DefaultServerID string           `json:"default_server_id,omitempty"`
+	DefaultServer   *MetadataServer  `json:"default_server,omitempty"`
 	Auth            MetadataAuth     `json:"auth"`
-	AvatarBaseURL   string           `json:"avatar_base_url"`
+	MediaBaseURL    string           `json:"media_base_url"`
 	Realtime        MetadataRealtime `json:"realtime"`
 	Voice           MetadataVoice    `json:"voice"`
 	Features        []string         `json:"features"`
@@ -37,6 +37,16 @@ type Metadata struct {
 type MetadataGateway struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+}
+
+// MetadataServer publishes public community server display metadata on
+// GET /api/v2/metadata so clients can render the custom server name and icon
+// before login or activation.
+type MetadataServer struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Icon     *string `json:"icon"`
+	IconHash *string `json:"icon_hash"`
 }
 
 // MetadataAuth reports public bootstrap, auth policy, and registration settings
@@ -160,13 +170,16 @@ func NewMetadataFromRegistry(defaultServerID string, registry *protocol.ChannelT
 			Name:    "ZephyrVox",
 			Version: versioninfo.Version,
 		},
-		DefaultServerID: defaultServerID,
+		DefaultServer: &MetadataServer{
+			ID:   defaultServerID,
+			Name: "ZephyrVox",
+		},
 		Auth: MetadataAuth{
 			Mode:               "hybrid",
 			RegistrationMode:   "invite_only",
 			ActivationRequired: false,
 		},
-		AvatarBaseURL: "/api/v2/avatars",
+		MediaBaseURL: "/api/v2/media",
 		Realtime: MetadataRealtime{
 			WSURL:                 "/api/v2/ws",
 			PingIntervalMS:        websocketPingInterval.Milliseconds(),

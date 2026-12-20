@@ -112,8 +112,11 @@ func TestHealthzAndMetadataRoutes(t *testing.T) {
 		Data struct {
 			ProtocolVersion int    `json:"protocol_version"`
 			Topology        string `json:"topology"`
-			DefaultServerID string `json:"default_server_id"`
-			Auth            struct {
+			DefaultServer   *struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"default_server"`
+			Auth struct {
 				RegistrationMode   string `json:"registration_mode"`
 				ActivationRequired bool   `json:"activation_required"`
 			} `json:"auth"`
@@ -122,7 +125,7 @@ func TestHealthzAndMetadataRoutes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code != "ok" || resp.Data.ProtocolVersion != 2 || resp.Data.Topology != "community" || resp.Data.DefaultServerID != app.ServerID() || resp.Data.Auth.RegistrationMode != "open" || !resp.Data.Auth.ActivationRequired {
+	if resp.Code != "ok" || resp.Data.ProtocolVersion != 2 || resp.Data.Topology != "community" || resp.Data.DefaultServer == nil || resp.Data.DefaultServer.ID != app.ServerID() || resp.Data.Auth.RegistrationMode != "open" || !resp.Data.Auth.ActivationRequired {
 		t.Fatalf("metadata envelope = %+v", resp)
 	}
 }

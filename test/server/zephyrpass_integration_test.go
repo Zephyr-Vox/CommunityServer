@@ -378,7 +378,7 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 		t.Fatalf("profile sync = %d %s", syncRec.Code, syncRec.Body.String())
 	}
 
-	// Wait briefly for background avatar mirror to persist and serve on /api/v2/avatars/:file.
+	// Wait briefly for background avatar mirror to persist and serve on /api/v2/media/:file.
 	var avatarFile string
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -407,7 +407,7 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 	if avatarFile == "" {
 		t.Fatal("expected mirrored avatar filename on /api/v2/me")
 	}
-	imgRec := get(t, app, "/api/v2/avatars/"+avatarFile)
+	imgRec := get(t, app, "/api/v2/media/"+avatarFile)
 	if imgRec.Code != http.StatusOK || !bytes.Equal(imgRec.Body.Bytes(), idp.avatarBytes) {
 		t.Fatalf("mirrored avatar GET = %d len=%d", imgRec.Code, imgRec.Body.Len())
 	}

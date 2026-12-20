@@ -119,13 +119,23 @@ func (q *Queries) DeleteServerRoleBindingsForUser(ctx context.Context, userID in
 }
 
 const getInstallationState = `-- name: GetInstallationState :one
-SELECT id, installation_id, initialized, zephyrpass_issuer FROM installation_state WHERE id = 1
+SELECT id, installation_id, initialized, zephyrpass_issuer, name, icon, icon_hash, version, updated_at FROM installation_state WHERE id = 1
 `
 
 func (q *Queries) GetInstallationState(ctx context.Context) (InstallationState, error) {
 	row := q.db.QueryRowContext(ctx, getInstallationState)
 	var i InstallationState
-	err := row.Scan(&i.ID, &i.InstallationID, &i.Initialized, &i.ZephyrpassIssuer)
+	err := row.Scan(
+		&i.ID,
+		&i.InstallationID,
+		&i.Initialized,
+		&i.ZephyrpassIssuer,
+		&i.Name,
+		&i.Icon,
+		&i.IconHash,
+		&i.Version,
+		&i.UpdatedAt,
+	)
 	return i, err
 }
 
@@ -507,6 +517,70 @@ func (q *Queries) SetInstallationZephyrPassIssuer(ctx context.Context, zephyrpas
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const updateInstallationIcon = `-- name: UpdateInstallationIcon :one
+UPDATE installation_state
+SET icon = ?,
+    icon_hash = ?,
+    version = version + 1,
+    updated_at = ?
+WHERE id = 1
+RETURNING id, installation_id, initialized, zephyrpass_issuer, name, icon, icon_hash, version, updated_at
+`
+
+type UpdateInstallationIconParams struct {
+	Icon      sql.NullString `json:"icon"`
+	IconHash  sql.NullString `json:"icon_hash"`
+	UpdatedAt int64          `json:"updated_at"`
+}
+
+func (q *Queries) UpdateInstallationIcon(ctx context.Context, arg UpdateInstallationIconParams) (InstallationState, error) {
+	row := q.db.QueryRowContext(ctx, updateInstallationIcon, arg.Icon, arg.IconHash, arg.UpdatedAt)
+	var i InstallationState
+	err := row.Scan(
+		&i.ID,
+		&i.InstallationID,
+		&i.Initialized,
+		&i.ZephyrpassIssuer,
+		&i.Name,
+		&i.Icon,
+		&i.IconHash,
+		&i.Version,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const updateInstallationName = `-- name: UpdateInstallationName :one
+UPDATE installation_state
+SET name = ?,
+    version = version + 1,
+    updated_at = ?
+WHERE id = 1
+RETURNING id, installation_id, initialized, zephyrpass_issuer, name, icon, icon_hash, version, updated_at
+`
+
+type UpdateInstallationNameParams struct {
+	Name      string `json:"name"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+func (q *Queries) UpdateInstallationName(ctx context.Context, arg UpdateInstallationNameParams) (InstallationState, error) {
+	row := q.db.QueryRowContext(ctx, updateInstallationName, arg.Name, arg.UpdatedAt)
+	var i InstallationState
+	err := row.Scan(
+		&i.ID,
+		&i.InstallationID,
+		&i.Initialized,
+		&i.ZephyrpassIssuer,
+		&i.Name,
+		&i.Icon,
+		&i.IconHash,
+		&i.Version,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const updateRole = `-- name: UpdateRole :one

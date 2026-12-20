@@ -89,6 +89,11 @@ type InstallationState struct {
 	InstallationID   string         `json:"installation_id"`
 	Initialized      int64          `json:"initialized"`
 	ZephyrpassIssuer sql.NullString `json:"zephyrpass_issuer"`
+	Name             string         `json:"name"`
+	Icon             sql.NullString `json:"icon"`
+	IconHash         sql.NullString `json:"icon_hash"`
+	Version          int64          `json:"version"`
+	UpdatedAt        int64          `json:"updated_at"`
 }
 
 type Invite struct {

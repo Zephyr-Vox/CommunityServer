@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	"zephyr.vox/server/ce/internal/db"
 )
@@ -11,6 +12,8 @@ import (
 // records are not part of the synchronized server state. The StateStore drops
 // credential fields while converting the user rows into its immutable view.
 type StateProjection struct {
+	// Installation contains the singleton server identity and profile metadata.
+	Installation *db.InstallationState
 	// Users contains source account rows; StateStore removes credential and
 	// login-session fields while building its immutable view.
 	Users []db.User
@@ -65,6 +68,16 @@ func (s *Stores) LoadStateProjection(ctx context.Context) (*StateProjection, err
 // uncommitted mutation, which lets realtime reserve a durable result before
 // committing that same transaction.
 func (s *Stores) loadStateProjection(ctx context.Context) (*StateProjection, error) {
+	var installation *db.InstallationState
+	if s.Installation != nil {
+		inst, err := s.Installation.Get(ctx)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		if err == nil {
+			installation = inst
+		}
+	}
 	users, err := s.Users.ListAll(ctx)
 	if err != nil {
 		return nil, err
@@ -102,6 +115,7 @@ func (s *Stores) loadStateProjection(ctx context.Context) (*StateProjection, err
 		return nil, err
 	}
 	return &StateProjection{
+		Installation:  installation,
 		Users:         users,
 		Roles:         roles,
 		Groups:        groups,

@@ -31,6 +31,10 @@ func EntityETag(kind, identity string, version int64) (string, error) {
 		return "", ErrInvalidEntityETag
 	}
 	switch kind {
+	case "server":
+		if !validServerID(identity) {
+			return "", ErrInvalidEntityETag
+		}
 	case "group", "channel", "mute":
 		if !isCanonicalPositiveID(identity) {
 			return "", ErrInvalidEntityETag
