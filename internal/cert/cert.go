@@ -28,9 +28,11 @@ import (
 	"io/fs"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -48,7 +50,7 @@ const (
 	ActionGenerated   Action = "generated"   // fresh key pair and certificate
 	ActionReused      Action = "reused"      // existing valid pair, nothing written
 	ActionRenewed     Action = "renewed"     // expired certificate, same private key
-	ActionReissued    Action = "reissued"    // certificate missing, same private key
+	ActionReissued    Action = "reissued"    // certificate missing or SANs changed, same private key
 	ActionRegenerated Action = "regenerated" // new key pair (forced or key lost)
 	ActionLoadedFile  Action = "loaded_file" // file mode, no writes
 )
@@ -244,10 +246,12 @@ func loadAuto(cfg Config, regenerate bool, now time.Time) (*Bundle, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cert: existing pair invalid: %w", err)
 		}
-		if validAt(leaf, now) {
-			// Fast path: nothing to do. We still refresh fingerprint.txt if
-			// it is missing or stale so the admin-facing file never drifts
-			// from the real identity.
+		wantDNS, wantIPs := desiredSANs(cfg.ExtraSANs)
+		isValid := validAt(leaf, now)
+		if isValid && sansMatch(leaf, wantDNS, wantIPs) {
+			// Fast path: valid certificate whose SAN set matches the configured
+			// hosts. Refresh fingerprint.txt if missing or stale so the
+			// admin-facing file never drifts from the real identity.
 			fp := Fingerprint(leaf)
 			if err := ensureFingerprintFile(fpPath, fp); err != nil {
 				return nil, err
@@ -265,8 +269,13 @@ func loadAuto(cfg Config, regenerate bool, now time.Time) (*Bundle, error) {
 				Action:      ActionReused,
 			}, nil
 		}
-		// The private key is still good: renew with the same key so the SPKI
-		// fingerprint stays stable and already-pinned clients keep working.
+		// The private key is still good: renew (when expired) or reissue (when
+		// configured SANs changed) with the same key so the SPKI fingerprint
+		// stays stable and already-pinned clients keep working.
+		action := ActionRenewed
+		if isValid {
+			action = ActionReissued
+		}
 		certPEM, err = issueCertificate(signer, cfg, now)
 		if err != nil {
 			return nil, err
@@ -274,7 +283,7 @@ func loadAuto(cfg Config, regenerate bool, now time.Time) (*Bundle, error) {
 		if err := writePEMAtomic(certPath, certPEM, 0o644); err != nil {
 			return nil, err
 		}
-		return buildAutoBundle(certPEM, keyPEM, certPath, keyPath, fpPath, ActionRenewed)
+		return buildAutoBundle(certPEM, keyPEM, certPath, keyPath, fpPath, action)
 	case certExists && !keyExists:
 		// A certificate without its private key is unusable, and there is no
 		// safe way to recover the old fingerprint. Generate a new identity;
@@ -406,24 +415,7 @@ func newCertificateTemplate(cfg Config, now time.Time) (*x509.Certificate, error
 	// The built-in SANs keep local/loopback tooling happy. Extra SANs are
 	// appended (never replace) because removing localhost would only make
 	// diagnostics harder without improving security—the pin is the trust.
-	dnsNames := []string{"localhost"}
-	ipAddresses := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
-	for _, san := range cfg.ExtraSANs {
-		// Blank and whitespace-only entries would produce an invalid empty
-		// dNSName that x509.CreateCertificate does not reject but strict TLS
-		// tooling may. Trim and skip them defensively; full DNS/IP validation
-		// is the config layer's responsibility, so callers that construct a
-		// Config by hand must validate their own SANs.
-		san = strings.TrimSpace(san)
-		if san == "" {
-			continue
-		}
-		if ip := net.ParseIP(san); ip != nil {
-			ipAddresses = append(ipAddresses, ip)
-		} else {
-			dnsNames = append(dnsNames, san)
-		}
-	}
+	dnsNames, ipAddresses := desiredSANs(cfg.ExtraSANs)
 
 	// NotBefore is backdated one hour to absorb client clock skew; self-signed
 	// leaf certs are not CAs, and the only extended usage is TLS server auth.
@@ -438,6 +430,89 @@ func newCertificateTemplate(cfg Config, now time.Time) (*x509.Certificate, error
 		DNSNames:              dnsNames,
 		IPAddresses:           ipAddresses,
 	}, nil
+}
+
+// desiredSANs computes the canonical, deduplicated, sorted DNS and IP SAN sets
+// combining the built-in loopback defaults with cfg.ExtraSANs.
+func desiredSANs(extraSANs []string) ([]string, []net.IP) {
+	dnsSet := map[string]struct{}{"localhost": {}}
+	ipSet := map[netip.Addr]struct{}{
+		netip.MustParseAddr("127.0.0.1"): {},
+		netip.MustParseAddr("::1"):       {},
+	}
+	for _, san := range extraSANs {
+		// Blank and whitespace-only entries would produce an invalid empty
+		// dNSName that x509.CreateCertificate does not reject but strict TLS
+		// tooling may. Trim and skip them defensively; full DNS/IP validation
+		// is the config layer's responsibility.
+		san = strings.TrimSpace(san)
+		if san == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(san); err == nil {
+			ipSet[addr.Unmap()] = struct{}{}
+		} else {
+			dnsSet[strings.ToLower(san)] = struct{}{}
+		}
+	}
+	dnsNames := make([]string, 0, len(dnsSet))
+	for name := range dnsSet {
+		dnsNames = append(dnsNames, name)
+	}
+	slices.Sort(dnsNames)
+
+	addrs := make([]netip.Addr, 0, len(ipSet))
+	for addr := range ipSet {
+		addrs = append(addrs, addr)
+	}
+	slices.SortFunc(addrs, func(a, b netip.Addr) int { return a.Compare(b) })
+	ipAddresses := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		ipAddresses = append(ipAddresses, net.IP(addr.AsSlice()))
+	}
+	return dnsNames, ipAddresses
+}
+
+// sansMatch reports whether leaf carries the exact canonical DNS and IP SAN
+// sets represented by wantDNS and wantIPs.
+func sansMatch(leaf *x509.Certificate, wantDNS []string, wantIPs []net.IP) bool {
+	if leaf == nil {
+		return false
+	}
+	haveDNSMap := make(map[string]struct{}, len(leaf.DNSNames))
+	for _, name := range leaf.DNSNames {
+		if normalized := strings.ToLower(strings.TrimSpace(name)); normalized != "" {
+			haveDNSMap[normalized] = struct{}{}
+		}
+	}
+	haveDNS := make([]string, 0, len(haveDNSMap))
+	for name := range haveDNSMap {
+		haveDNS = append(haveDNS, name)
+	}
+	slices.Sort(haveDNS)
+	if !slices.Equal(haveDNS, wantDNS) {
+		return false
+	}
+
+	haveIPMap := make(map[netip.Addr]struct{}, len(leaf.IPAddresses))
+	for _, ip := range leaf.IPAddresses {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			haveIPMap[addr.Unmap()] = struct{}{}
+		}
+	}
+	wantIPAddrs := make([]netip.Addr, 0, len(wantIPs))
+	for _, ip := range wantIPs {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			wantIPAddrs = append(wantIPAddrs, addr.Unmap())
+		}
+	}
+	haveIPAddrs := make([]netip.Addr, 0, len(haveIPMap))
+	for addr := range haveIPMap {
+		haveIPAddrs = append(haveIPAddrs, addr)
+	}
+	slices.SortFunc(haveIPAddrs, func(a, b netip.Addr) int { return a.Compare(b) })
+	slices.SortFunc(wantIPAddrs, func(a, b netip.Addr) int { return a.Compare(b) })
+	return slices.Equal(haveIPAddrs, wantIPAddrs)
 }
 
 // parsePair validates PEM inputs and verifies that their public keys match.

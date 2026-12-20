@@ -322,6 +322,79 @@ func TestExtraSANsIgnoreBlankEntries(t *testing.T) {
 	}
 }
 
+func TestSANChangeReissuesWithSameFingerprint(t *testing.T) {
+	storePath := t.TempDir()
+	now := time.Now()
+
+	b1, err := cert.LoadOrCreate(cert.Config{
+		StorePath:  storePath,
+		ValidYears: 10,
+	}, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b1.Action != cert.ActionGenerated {
+		t.Fatalf("b1.Action = %q, want %q", b1.Action, cert.ActionGenerated)
+	}
+
+	// Adding SANs on next startup reissues the certificate with the same key/fingerprint.
+	b2, err := cert.LoadOrCreate(cert.Config{
+		StorePath:  storePath,
+		ValidYears: 10,
+		ExtraSANs:  []string{"voice.example.com", "203.0.113.10"},
+	}, false, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b2.Action != cert.ActionReissued {
+		t.Fatalf("b2.Action = %q, want %q", b2.Action, cert.ActionReissued)
+	}
+	if b2.Fingerprint != b1.Fingerprint {
+		t.Fatalf("fingerprint changed on SAN reissue: %q != %q", b2.Fingerprint, b1.Fingerprint)
+	}
+	if err := b2.Leaf.VerifyHostname("voice.example.com"); err != nil {
+		t.Fatalf("reissued cert must cover voice.example.com: %v", err)
+	}
+	if err := b2.Leaf.VerifyHostname("203.0.113.10"); err != nil {
+		t.Fatalf("reissued cert must cover 203.0.113.10: %v", err)
+	}
+
+	// Equivalent SANs with different order, casing, or built-in duplicates must reuse without rewriting.
+	b3, err := cert.LoadOrCreate(cert.Config{
+		StorePath:  storePath,
+		ValidYears: 10,
+		ExtraSANs:  []string{"203.0.113.10", "VOICE.EXAMPLE.COM", "localhost", "127.0.0.1"},
+	}, false, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b3.Action != cert.ActionReused {
+		t.Fatalf("b3.Action = %q, want %q", b3.Action, cert.ActionReused)
+	}
+	if b3.Leaf.SerialNumber.Cmp(b2.Leaf.SerialNumber) != 0 {
+		t.Fatalf("reused cert unexpectedly rotated serial number")
+	}
+
+	// Removing a SAN also triggers startup reissue while preserving the fingerprint.
+	b4, err := cert.LoadOrCreate(cert.Config{
+		StorePath:  storePath,
+		ValidYears: 10,
+		ExtraSANs:  []string{"voice.example.com"},
+	}, false, now.Add(3*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b4.Action != cert.ActionReissued {
+		t.Fatalf("b4.Action = %q, want %q", b4.Action, cert.ActionReissued)
+	}
+	if b4.Fingerprint != b1.Fingerprint {
+		t.Fatalf("fingerprint changed on SAN removal reissue: %q != %q", b4.Fingerprint, b1.Fingerprint)
+	}
+	if err := b4.Leaf.VerifyHostname("203.0.113.10"); err == nil {
+		t.Fatal("removed SAN 203.0.113.10 must no longer be present in reissued cert")
+	}
+}
+
 func TestFileModeRejectsForceRegenerate(t *testing.T) {
 	autoCfg := cert.Config{StorePath: t.TempDir(), ValidYears: 10}
 	b, err := cert.LoadOrCreate(autoCfg, false, time.Now())

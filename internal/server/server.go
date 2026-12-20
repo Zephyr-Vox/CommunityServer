@@ -120,7 +120,7 @@ func (a *App) Run(ctx context.Context, opts ...RunOptions) (runErr error) {
 			CertFile:   a.cfg.Server.TLSCert,
 			KeyFile:    a.cfg.Server.TLSKey,
 			ValidYears: a.cfg.Server.TLSCertValidYears,
-			ExtraSANs:  a.cfg.Server.TLSCertExtraSANs,
+			ExtraSANs:  effectiveAutoCertSANs(a.cfg.Server.AdvertisedHost, a.cfg.Server.TLSCertExtraSANs),
 		}, runOpts.ForceRegenerateCert, time.Now())
 		if err != nil {
 			ln.Close()
@@ -219,6 +219,19 @@ func isWildcardHost(host string) bool {
 	// A wildcard bind (0.0.0.0 or ::) is a listen address, not something a
 	// client can connect to, so it must never be embedded in a join URL.
 	return host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+// effectiveAutoCertSANs combines advertisedHost (when concrete) with
+// extraSANs so setting server.advertised_host alone is sufficient for the
+// auto-generated certificate to cover the advertised join URL and trigger
+// startup reissue whenever advertisedHost or extraSANs changes.
+func effectiveAutoCertSANs(advertisedHost string, extraSANs []string) []string {
+	sans := make([]string, 0, len(extraSANs)+1)
+	if advertisedHost != "" && !isWildcardHost(advertisedHost) {
+		sans = append(sans, advertisedHost)
+	}
+	sans = append(sans, extraSANs...)
+	return sans
 }
 
 // serverCardHosts returns the configured advertised host when set, or simple

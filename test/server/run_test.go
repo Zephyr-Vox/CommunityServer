@@ -431,6 +431,72 @@ func TestRunRequiredWildcardHostLogsLocalJoinURL(t *testing.T) {
 	}
 }
 
+func TestRunAutoCertIncludesAdvertisedHostAndReissuesOnChange(t *testing.T) {
+	dir := t.TempDir()
+	port := freePort(t)
+	cfg := testConfig(dir, port)
+	cfg.Server.TLSMode = config.TLSModeRequired
+	cfg.Server.TLSCertPath = filepath.Join(dir, "tls")
+	cfg.Server.AdvertisedHost = "localhost"
+
+	// First startup generates the initial certificate covering localhost.
+	runOnce := func(advertised string) string {
+		cfg.Server.AdvertisedHost = advertised
+		var buf bytes.Buffer
+		logger := slog.New(logging.NewTextHandler(&buf, slog.LevelInfo))
+		app, err := server.New(cfg, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- app.Run(ctx) }()
+		waitReady(t, insecureHTTPSClient(2*time.Second), "https://"+net.JoinHostPort(cfg.Server.Host, strconv.Itoa(port)))
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run(%q) returned error: %v", advertised, err)
+		}
+		return buf.String()
+	}
+
+	logs1 := runOnce("localhost")
+	if !strings.Contains(logs1, "self-signed certificate generated") {
+		t.Fatalf("first run logs missing generation message: %q", logs1)
+	}
+	fpFile := filepath.Join(cfg.Server.TLSCertPath, "fingerprint.txt")
+	fp1, err := os.ReadFile(fpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Changing only advertised_host (with empty tls_cert_extra_sans) automatically
+	// reissues the certificate on startup without changing the pinned fingerprint.
+	logs2 := runOnce("voice.example.com")
+	if !strings.Contains(logs2, "certificate reissued, fingerprint unchanged") {
+		t.Fatalf("second run logs missing reissue message: %q", logs2)
+	}
+	if !strings.Contains(logs2, "zephyrvoxs://voice.example.com:"+strconv.Itoa(port)+"?v=2&fp=") {
+		t.Fatalf("second run must log join url for advertised_host: %q", logs2)
+	}
+	if strings.Contains(logs2, "join url unavailable") {
+		t.Fatalf("second run must not warn join url unavailable: %q", logs2)
+	}
+	fp2, err := os.ReadFile(fpFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fp1, fp2) {
+		t.Fatalf("fingerprint changed across advertised_host reissue: %q -> %q", fp1, fp2)
+	}
+
+	// Third startup with the same advertised_host reuses the certificate without rewriting.
+	logs3 := runOnce("voice.example.com")
+	if !strings.Contains(logs3, "using existing certificate") {
+		t.Fatalf("third run logs missing reuse message: %q", logs3)
+	}
+}
+
 func TestRunFileModeLogsOnlyFingerprintAndJoinURL(t *testing.T) {
 	dir := t.TempDir()
 	port := freePort(t)
