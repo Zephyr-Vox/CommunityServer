@@ -12,7 +12,6 @@ const (
 	PermUserRead          Permission = "user.read"
 	PermUserUpdate        Permission = "user.update"
 	PermUserDelete        Permission = "user.delete"
-	PermUserKick          Permission = "user.kick"
 	PermInviteManage      Permission = "invite.manage"
 	PermGroupCreate       Permission = "group.create"
 	PermGroupManage       Permission = "group.manage"
@@ -22,6 +21,7 @@ const (
 	PermChannelInvite     Permission = "channel.invite"
 	PermChannelAnnounce   Permission = "channel.announce"
 	PermMemberMute        Permission = "member.mute"
+	PermMemberKick        Permission = "member.kick"
 )
 
 // AllPermissions is the registry every role configuration is validated against.
@@ -32,7 +32,6 @@ var AllPermissions = []Permission{
 	PermUserRead,
 	PermUserUpdate,
 	PermUserDelete,
-	PermUserKick,
 	PermInviteManage,
 	PermGroupCreate,
 	PermGroupManage,
@@ -42,6 +41,7 @@ var AllPermissions = []Permission{
 	PermChannelInvite,
 	PermChannelAnnounce,
 	PermMemberMute,
+	PermMemberKick,
 }
 
 var allPermissionSet = func() map[Permission]struct{} {
@@ -74,6 +74,7 @@ func AllowedAtScope(scopeType string, permission Permission) bool {
 			PermChannelInvite,
 			PermChannelAnnounce,
 			PermMemberMute,
+			PermMemberKick,
 		}, permission)
 	}
 	if scopeType == "channel" {
@@ -82,6 +83,7 @@ func AllowedAtScope(scopeType string, permission Permission) bool {
 			PermChannelInvite,
 			PermChannelAnnounce,
 			PermMemberMute,
+			PermMemberKick,
 		}, permission)
 	}
 	return false
@@ -100,7 +102,6 @@ func DefaultServerPermissionConfig() (string, error) {
 			PermUserRead,
 			PermUserUpdate,
 			PermUserDelete,
-			PermUserKick,
 			PermInviteManage,
 			PermGroupCreate,
 			PermGroupManage,
@@ -110,6 +111,7 @@ func DefaultServerPermissionConfig() (string, error) {
 			PermChannelInvite,
 			PermChannelAnnounce,
 			PermMemberMute,
+			PermMemberKick,
 		},
 		"member": {PermChannelCreateTemp},
 	}

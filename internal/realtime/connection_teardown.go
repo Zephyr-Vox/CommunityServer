@@ -320,7 +320,7 @@ func (c *ConnectionCoordinator) disconnectMatchingWithGate(userID int64, reason 
 			}
 		}
 	}
-	// Security redline: revocation (logout/kick/ban/password_changed/delete)
+	// Security redline: revocation (logout/ban/password_changed/delete)
 	// must also revoke any matching detached voice session at 0ms.
 	if user.voice != nil && user.voice.State == VoiceAuthorityDetached && matchDetachedVoice != nil && matchDetachedVoice(user.voice.LoginSessionID) {
 		user.stopDetachTimerLocked()

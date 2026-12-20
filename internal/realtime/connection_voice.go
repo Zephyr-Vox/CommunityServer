@@ -541,41 +541,31 @@ func (c *ConnectionCoordinator) beginVoiceRevokeForPublication(expected VoiceAut
 	defer c.releaseUser(expected.UserID, user)
 	user.mu.Lock()
 	defer user.mu.Unlock()
-	sameSessionInChannel := user.voice != nil &&
-		user.voice.VoiceSessionID == expected.VoiceSessionID &&
-		user.voice.ChannelID == expected.ChannelID
-	if !sameVoiceAuthority(user.voice, &expected) && !sameSessionInChannel {
-		if user.voiceTombstone == nil || user.voiceTombstone.authority != expected {
-			return VoiceAuthority{}, false, nil, nil, nil
-		}
-		drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID, VoiceRevocationReason(reason))
-		if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
-			return VoiceAuthority{}, false, nil, nil, err
-		}
-		removed := user.voiceTombstone.authority
-		user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
-		user.voiceTombstone = nil
-		user.updateVoicePinLocked()
-		returnDrain := func() {
-			if drain != nil {
-				drain()
-			}
-			if acquireRelay {
-				releaseRelay()
-			}
-			releaseOnReturn = false
-		}
-		releaseOnReturn = false
-		return removed, true, returnDrain, cleanup, nil
+	var removed VoiceAuthority
+	fromTombstone := false
+	switch {
+	case sameVoiceAuthority(user.voice, &expected) ||
+		(user.voice != nil && user.voice.VoiceSessionID == expected.VoiceSessionID && user.voice.ChannelID == expected.ChannelID):
+		removed = *user.voice
+	case user.voiceTombstone != nil &&
+		user.voiceTombstone.authority.VoiceSessionID == expected.VoiceSessionID &&
+		user.voiceTombstone.authority.ChannelID == expected.ChannelID:
+		removed = user.voiceTombstone.authority
+		fromTombstone = true
+	default:
+		return VoiceAuthority{}, false, nil, nil, nil
 	}
 	drain, cleanup, err := manager.RevokeStagedForPublication(expected.VoiceSessionID, expected.UserID, VoiceRevocationReason(reason))
 	if err != nil && !errors.Is(err, protocol.ErrSessionNotFound) {
 		return VoiceAuthority{}, false, nil, nil, err
 	}
-	user.stopDetachTimerLocked()
-	removed := *user.voice
+	if fromTombstone {
+		user.voiceTombstone = nil
+	} else {
+		user.stopDetachTimerLocked()
+		user.voice = nil
+	}
 	user.recordVoiceOutcomeLocked(removed.VoiceSessionID, "revoked")
-	user.voice = nil
 	user.updateVoicePinLocked()
 	returnDrain := func() {
 		if drain != nil {

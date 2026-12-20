@@ -161,6 +161,7 @@ func (a *App) routes(e *echo.Echo) error {
 	srv.GET("/channels/:id", channel.GetChannelHandler(a.channels), serverAuthed()...)
 	srv.PATCH("/channels/:id", channel.UpdateChannelHandler(a.channels), serverAuthed()...)
 	srv.DELETE("/channels/:id", channel.DeleteChannelHandler(a.channels), serverAuthed()...)
+	srv.POST("/channels/:id/members/:user_id/kick", channel.KickVoiceMemberHandler(a.channels), serverAuthed()...)
 
 	srv.GET("/mutes", moderation.ListHandler(a.moderation), serverAuthed()...)
 	srv.POST("/mutes", moderation.CreateHandler(a.moderation), serverAuthed()...)
@@ -172,7 +173,6 @@ func (a *App) routes(e *echo.Echo) error {
 	users.GET("/:id", auth.GetUserHandler(a.users), serverAuthed(rbacecho.Require(authz, rbac.PermUserRead))...)
 	users.PATCH("/:id", auth.UpdateUserHandler(a.users), serverAuthed()...)
 	users.POST("/:id/password", auth.ResetUserPasswordHandler(a.authSvc), serverAuthed()...)
-	users.POST("/:id/kick", auth.KickUserHandler(a.users), serverAuthed()...)
 	users.POST("/:id/ban", auth.BanUserHandler(a.users), serverAuthed()...)
 	users.POST("/:id/unban", auth.UnbanUserHandler(a.users), serverAuthed()...)
 	users.DELETE("/:id", auth.DeleteUserHandler(a.users), serverAuthed()...)

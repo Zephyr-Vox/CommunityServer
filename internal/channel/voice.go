@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,7 +15,9 @@ import (
 
 	"zephyr.vox/server/ce/internal/api"
 	"zephyr.vox/server/ce/internal/protocol"
+	"zephyr.vox/server/ce/internal/rbac"
 	"zephyr.vox/server/ce/internal/realtime"
+	"zephyr.vox/server/ce/internal/store"
 )
 
 var (
@@ -32,6 +35,17 @@ var (
 	// ErrVoiceCreateRateLimit is returned only when a new UDP session would be
 	// allocated and the user/IP create budget is exhausted.
 	ErrVoiceCreateRateLimit = errors.New("channel: voice session create rate limited")
+	// ErrVoiceNotInChannel is returned when a kicked user has no active or
+	// pending voice membership in the target voice channel.
+	ErrVoiceNotInChannel = errors.New("channel: user is not in voice channel")
+	// ErrVoiceKickSelf is returned when an actor attempts to kick themselves.
+	ErrVoiceKickSelf = errors.New("channel: cannot kick yourself")
+	// ErrVoiceKickUserNotFound is returned when the kick target user does not
+	// exist in the immutable state projection.
+	ErrVoiceKickUserNotFound = errors.New("channel: kick target user not found")
+	// ErrVoiceRankProtected is returned when the kick target is owner or holds
+	// a role rank at or above the actor's effective rank in the channel scope.
+	ErrVoiceRankProtected = errors.New("channel: kick target is protected by role rank")
 )
 
 const (
@@ -1106,6 +1120,142 @@ func (s *Service) SetVoiceStateWS(ctx context.Context, ref realtime.ControlConne
 	}
 	reply, _ := completion.Value.(realtime.VoiceStateSetReply)
 	return reply, nil
+}
+
+// KickVoiceMember evicts targetUserID from voice channelID inside the ordered
+// sequencer, revoking only their UDP session and voice authority without
+// touching their WebSocket control connections or login sessions. The kicked
+// user remains able to rejoin immediately via voice.join.
+func (s *Service) KickVoiceMember(ctx context.Context, actorID, channelID, targetUserID int64) (StateCommand, error) {
+	if s == nil || s.voiceManager == nil || s.connections == nil {
+		return StateCommand{}, ErrRealtimeUnavailable
+	}
+	if channelID <= 0 {
+		return StateCommand{}, ErrTargetNotFound
+	}
+	if targetUserID <= 0 {
+		return StateCommand{}, ErrVoiceKickUserNotFound
+	}
+	result, err := s.runMutationWithVoiceGate(ctx, actorID, voiceGateTarget{kind: voiceGateUser, userID: targetUserID}, func(mutationValue) (int, any, store.IdempotencyHeaders) {
+		return http.StatusNoContent, nil, store.IdempotencyHeaders{}
+	}, func(commandCtx context.Context, _ *store.Stores, execution *realtime.CommandExecution) (mutationValue, error) {
+		version, err := s.currentVersion()
+		if err != nil {
+			return mutationValue{}, err
+		}
+		channel, decision, err := s.authorizeChannelTarget(commandCtx, actorID, channelID, rbac.PermMemberKick, version)
+		if err != nil {
+			return mutationValue{}, err
+		}
+		if !decision.Allow {
+			return mutationValue{}, ErrPermissionRequired
+		}
+		if channel.Mode != "voice" {
+			return mutationValue{}, ErrVoiceNotChannel
+		}
+		if actorID == targetUserID {
+			return mutationValue{}, ErrVoiceKickSelf
+		}
+		if _, exists := version.User(targetUserID); !exists {
+			return mutationValue{}, ErrVoiceKickUserNotFound
+		}
+		targetAuthority, err := s.authorizer.Authority(targetUserID, realtime.Scope{Type: "channel", ID: channelID}, version)
+		if err != nil {
+			return mutationValue{}, err
+		}
+		if targetAuthority.Owner || (!decision.Authority.Owner && decision.Authority.Rank <= targetAuthority.Rank) {
+			return mutationValue{}, ErrVoiceRankProtected
+		}
+
+		nowMillis := s.voiceNowMillis()
+		current, hasCurrent := s.connections.VoiceAuthority(targetUserID)
+		var authority realtime.VoiceAuthority
+		isTombstone := false
+		if hasCurrent {
+			if current.ChannelID != channelID {
+				return mutationValue{}, ErrVoiceNotInChannel
+			}
+			authority = current
+		} else if projected, hasProjected := version.VoiceAuthority(targetUserID); hasProjected && projected.ChannelID == channelID {
+			if tombstone, _, ok := s.connections.PendingVoiceAuthorityTombstone(targetUserID); ok &&
+				tombstone.VoiceSessionID == projected.VoiceSessionID &&
+				tombstone.ChannelID == projected.ChannelID {
+				authority = tombstone
+				isTombstone = true
+			}
+		}
+		if !authority.Valid() {
+			return mutationValue{}, ErrVoiceNotInChannel
+		}
+
+		candidate, err := s.state.BuildRuntimeCandidate()
+		if err != nil {
+			return mutationValue{}, err
+		}
+		if err := candidate.SetVoiceAuthority(targetUserID, nil); err != nil {
+			return mutationValue{}, err
+		}
+		left, err := voiceMemberEvent(authority, false, version, nowMillis, s.visibility)
+		if err != nil {
+			return mutationValue{}, err
+		}
+		authorityEvents, err := realtime.VoiceAuthorityEventTemplates(&authority, nil, "kicked")
+		if err != nil {
+			return mutationValue{}, err
+		}
+		// Protocol v2: channel.member.left strictly before voice.authority.updated.
+		eventPlan := append([]realtime.StateEventTemplate{left}, authorityEvents...)
+
+		oldSchedule, shouldCancel := candidate.ClearTemporaryExpiry(channelID)
+		var schedule *realtime.ExpirySchedule
+		if channel.Temporary && activeChannelMembers(channelID, candidate.Version()) == 0 {
+			value, scheduleErr := candidate.ScheduleTemporaryExpiry(channelID, nowMillis+30_000)
+			if scheduleErr != nil {
+				return mutationValue{}, scheduleErr
+			}
+			schedule = &value
+		}
+
+		if _, err := execution.Reserve(realtime.PublicationRequest{
+			Candidate: candidate,
+			Events:    eventPlan,
+			CommitRuntime: func() (func(), error) {
+				var cleanup protocol.RevocationCleanup
+				if isTombstone {
+					s.connections.ClearPendingVoiceAuthorityTombstone(authority)
+				} else {
+					_, removed, drain, revokeCleanup, revokeErr := s.connections.BeginVoiceRevokeForPublicationWithGate(authority, s.voiceManager, "kicked")
+					if revokeErr != nil {
+						return nil, revokeErr
+					}
+					if removed && drain != nil {
+						drain()
+					}
+					if removed {
+						cleanup = revokeCleanup
+					}
+				}
+				return func() {
+					if shouldCancel {
+						s.cancelTemporaryExpiry(temporaryExpiryCancellation{channelID: channelID, generation: oldSchedule.Generation})
+					}
+					if schedule != nil {
+						s.scheduleTemporary(channelID, schedule)
+					}
+					if cleanup != nil {
+						cleanup()
+					}
+				}, nil
+			},
+		}); err != nil {
+			return mutationValue{}, err
+		}
+		return mutationValue{}, nil
+	})
+	if err != nil {
+		return StateCommand{}, err
+	}
+	return result.state, nil
 }
 
 func (s *Service) buildVoiceJoinReply(commandID int64, action string, channelID int64, info protocol.SessionInfo, selfState realtime.VoiceSelfState) realtime.VoiceJoinReply {

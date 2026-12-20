@@ -244,9 +244,6 @@ func TestRoleBindingsAndOwnerTransfer(t *testing.T) {
 		t.Fatalf("owner transfer status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	for name, request := range map[string]func() *httptest.ResponseRecorder{
-		"kick": func() *httptest.ResponseRecorder {
-			return postJSONToken(t, app, serverPath(app, "/users/"+aliceID+"/kick"), bobToken, "")
-		},
 		"ban": func() *httptest.ResponseRecorder {
 			return postJSONToken(t, app, serverPath(app, "/users/"+aliceID+"/ban"), bobToken, "")
 		},
@@ -365,19 +362,13 @@ func TestUserManagementFlow(t *testing.T) {
 		t.Fatal("alice missing from user list")
 	}
 
-	// Kick: alice's existing access token dies immediately.
-	rec = postJSONToken(t, app, serverPath(app, "/users/"+aliceID+"/kick"), adminToken, "")
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("kick status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	if rec = getToken(t, app, "/api/v2/me", aliceToken); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("kicked token status = %d, want 401", rec.Code)
-	}
-
-	// Ban: login is rejected while banned.
+	// Ban: login is rejected and existing access token dies while banned.
 	rec = postJSONToken(t, app, serverPath(app, "/users/"+aliceID+"/ban"), adminToken, "")
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("ban status = %d", rec.Code)
+	}
+	if rec = getToken(t, app, "/api/v2/me", aliceToken); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("banned token status = %d, want 401", rec.Code)
 	}
 	rec = postJSON(t, app, "/api/v2/auth/local/login",
 		`{"username":"alice","password":"secret123","device_id":"dev-1"}`)

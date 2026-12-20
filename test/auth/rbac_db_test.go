@@ -292,10 +292,6 @@ func TestManagedAuthMutationsRecheckPermissionsAfterOwnerTransfer(t *testing.T) 
 	if err := e.svc.ResetPassword(ctx, oldOwner.ID, passwordTarget.ID, "newsecret"); !errors.Is(err, auth.ErrPermissionRequired) {
 		t.Fatalf("former owner ResetPassword = %v, want ErrPermissionRequired", err)
 	}
-	kickTarget := e.createUser(t, "kicktarget", "secret123", "member")
-	if err := users.Kick(ctx, oldOwner.ID, kickTarget.ID); !errors.Is(err, auth.ErrPermissionRequired) {
-		t.Fatalf("former owner Kick = %v, want ErrPermissionRequired", err)
-	}
 	banTarget := e.createUser(t, "bantarget", "secret123", "member")
 	if err := users.Ban(ctx, oldOwner.ID, banTarget.ID); !errors.Is(err, auth.ErrPermissionRequired) {
 		t.Fatalf("former owner Ban = %v, want ErrPermissionRequired", err)

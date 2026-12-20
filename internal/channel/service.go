@@ -262,6 +262,7 @@ const (
 	voiceGateGroup
 	voiceGateChannelAccess
 	voiceGateGroupAccess
+	voiceGateUser
 )
 
 // voiceGateTarget identifies the narrow set of voice authorities that a
@@ -271,6 +272,7 @@ type voiceGateTarget struct {
 	kind     voiceGateKind
 	id       int64
 	accessID int64
+	userID   int64
 }
 
 // acquireVoiceRelayGates locks only the voice relay gates of users whose active
@@ -299,6 +301,8 @@ func (s *Service) acquireVoiceRelayGates(target voiceGateTarget) func() {
 		return s.acquireGroupVoiceRelayGates(target.id, version)
 	case voiceGateGroup:
 		return s.acquireGroupVoiceRelayGates(target.id, version)
+	case voiceGateUser:
+		return s.connections.AcquireVoiceRelayGate(target.userID)
 	default:
 		return func() {}
 	}
@@ -360,7 +364,12 @@ func (s *Service) runMutationWithVoiceGate(ctx context.Context, actorID int64, g
 		ActorID:        actorID,
 		UnavailableErr: ErrRealtimeUnavailable,
 		Acquire: func(commandCtx context.Context) (func(), error) {
-			unlock := s.principals.LockMutation(actorID)
+			var unlock func()
+			if gateTarget.userID > 0 && gateTarget.userID != actorID {
+				unlock = s.principals.LockMutation(actorID, gateTarget.userID)
+			} else {
+				unlock = s.principals.LockMutation(actorID)
+			}
 			release, err := s.gate.Acquire(commandCtx)
 			if err != nil {
 				unlock()

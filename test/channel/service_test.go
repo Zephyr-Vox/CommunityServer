@@ -1323,6 +1323,7 @@ func newChannelEcho(svc *channel.Service, actorID int64) *echo.Echo {
 	srv.GET("/channels/:id", channel.GetChannelHandler(svc))
 	srv.PATCH("/channels/:id", channel.UpdateChannelHandler(svc))
 	srv.DELETE("/channels/:id", channel.DeleteChannelHandler(svc))
+	srv.POST("/channels/:id/members/:user_id/kick", channel.KickVoiceMemberHandler(svc))
 	srv.GET("/channels/:id/access", channel.ListChannelAccessHandler(svc))
 	srv.POST("/channels/:id/access", channel.AddChannelAccessHandler(svc))
 	srv.DELETE("/channels/:id/access/:access_id", channel.DeleteChannelAccessHandler(svc))
