@@ -14,7 +14,7 @@ issuer = "https://pass.zephyrvox.top"
 client_id = ""                     # optional; set together with client_secret for verified mode (/tokens/verify + /users/batch)
 client_secret = ""                 # optional
 jwks_refresh_interval = "5m"
-profile_sync_interval = "15m"
+profile_sync_interval = "5m"
 request_timeout = "10s"
 
 [server]

@@ -81,10 +81,11 @@ type App struct {
 	dbCloseOnce  sync.Once
 	dbCloseErr   error
 	serverFP     atomic.Value
-	avatarMu     sync.Mutex
-	avatarCtx    context.Context
-	avatarCancel context.CancelFunc
-	avatarWG     sync.WaitGroup
+	avatarMu        sync.Mutex
+	avatarCtx       context.Context
+	avatarCancel    context.CancelFunc
+	avatarWG        sync.WaitGroup
+	avatarMirrorSem chan struct{}
 
 	fatalMu       sync.RWMutex
 	realtimeFatal func(error)
@@ -302,11 +303,13 @@ func New(cfg *config.App, logger *slog.Logger) (*App, error) {
 		durableCommands: durableCommands,
 		avatarCtx:       avatarCtx,
 		avatarCancel:    avatarCancel,
+		avatarMirrorSem: make(chan struct{}, maxConcurrentAvatarMirrors),
 		echo:            e,
 		logger:          logger,
 	}
 	zpSvc.SetServerFingerprintProvider(app.currentServerFP)
 	zpSvc.SetAvatarMirror(app.scheduleAvatarMirror)
+	zpSvc.SetAvatarSyncMirror(app.syncMirrorAvatar)
 	activate.SetServerFingerprintProvider(app.currentServerFP)
 	activate.SetAvatarMirror(app.scheduleAvatarMirror)
 	app.metrics.connections = connections

@@ -28,7 +28,7 @@ func TestLoadAppDefaultsToHybridZephyrPass(t *testing.T) {
 	if app.ZephyrPass.Verified() {
 		t.Fatalf("default config must be zero-config (not verified)")
 	}
-	if app.ZephyrPass.JWKSRefreshInterval != 5*time.Minute || app.ZephyrPass.ProfileSyncInterval != 15*time.Minute || app.ZephyrPass.RequestTimeout != 10*time.Second {
+	if app.ZephyrPass.JWKSRefreshInterval != 5*time.Minute || app.ZephyrPass.ProfileSyncInterval != 5*time.Minute || app.ZephyrPass.RequestTimeout != 10*time.Second {
 		t.Fatalf("unexpected zephyrpass intervals: %+v", app.ZephyrPass)
 	}
 }

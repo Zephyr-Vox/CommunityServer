@@ -537,7 +537,7 @@ func validateZephyrPass(cfg appConfig) (string, ZephyrPassConfig, error) {
 		ClientID:            strings.TrimSpace(cfg.ZephyrPass.ClientID),
 		ClientSecret:        strings.TrimSpace(cfg.ZephyrPass.ClientSecret),
 		JWKSRefreshInterval: 5 * time.Minute,
-		ProfileSyncInterval: 15 * time.Minute,
+		ProfileSyncInterval: 5 * time.Minute,
 		RequestTimeout:      10 * time.Second,
 	}
 	if cfg.ZephyrPass.Issuer != nil {

@@ -364,7 +364,8 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 		t.Fatalf("bob zp login with invite = %d %s", withInv.Code, withInv.Body.String())
 	}
 
-	// Sync profile updates nickname and mirrors avatar asynchronously.
+	// Sync profile updates nickname and mirrors avatar inline within budget so the
+	// response immediately returns the mirrored avatar filename and hash.
 	avatarURL := idp.server.URL + "/api/v1/avatars/1001/v1.jpg"
 	avatarHash := idp.avatarHash
 	syncTicket := idp.signTicket(t, "1001", instID, "jti-sync-pver2", 1, 2, zephyrpass.Profile{
@@ -377,36 +378,27 @@ func TestHybridZeroConfigFlowAndAvatarMirror(t *testing.T) {
 	if syncRec.Code != http.StatusOK {
 		t.Fatalf("profile sync = %d %s", syncRec.Code, syncRec.Body.String())
 	}
-
-	// Wait briefly for background avatar mirror to persist and serve on /api/v2/media/:file.
-	var avatarFile string
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		meRec := authedReq(t, app, http.MethodGet, "/api/v2/me", ownerEnv.Data.AccessToken, "")
-		var meEnv struct {
-			Data struct {
-				AuthSource string  `json:"auth_source"`
-				Nickname   string  `json:"nickname"`
-				Avatar     *string `json:"avatar"`
-				AvatarHash *string `json:"avatar_hash"`
-			} `json:"data"`
-		}
-		_ = json.Unmarshal(meRec.Body.Bytes(), &meEnv)
-		if meEnv.Data.AuthSource != "zephyrpass" || meEnv.Data.Nickname != "Alice Updated" {
-			t.Fatalf("unexpected /me: %s", meRec.Body.String())
-		}
-		if meEnv.Data.Avatar != nil && *meEnv.Data.Avatar != "" {
-			if meEnv.Data.AvatarHash == nil || *meEnv.Data.AvatarHash != avatarHash {
-				t.Fatalf("avatar_hash = %v, want %s", meEnv.Data.AvatarHash, avatarHash)
-			}
-			avatarFile = *meEnv.Data.Avatar
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	var syncEnv struct {
+		Data struct {
+			AuthSource string  `json:"auth_source"`
+			Nickname   string  `json:"nickname"`
+			Avatar     *string `json:"avatar"`
+			AvatarHash *string `json:"avatar_hash"`
+		} `json:"data"`
 	}
-	if avatarFile == "" {
-		t.Fatal("expected mirrored avatar filename on /api/v2/me")
+	if err := json.Unmarshal(syncRec.Body.Bytes(), &syncEnv); err != nil {
+		t.Fatalf("decode sync response: %v", err)
 	}
+	if syncEnv.Data.AuthSource != "zephyrpass" || syncEnv.Data.Nickname != "Alice Updated" {
+		t.Fatalf("unexpected sync response: %s", syncRec.Body.String())
+	}
+	if syncEnv.Data.Avatar == nil || *syncEnv.Data.Avatar == "" {
+		t.Fatalf("expected inline mirrored avatar immediately on /api/v2/me/profile/sync, got %s", syncRec.Body.String())
+	}
+	if syncEnv.Data.AvatarHash == nil || *syncEnv.Data.AvatarHash != avatarHash {
+		t.Fatalf("sync avatar_hash = %v, want %s", syncEnv.Data.AvatarHash, avatarHash)
+	}
+	avatarFile := *syncEnv.Data.Avatar
 	imgRec := get(t, app, "/api/v2/media/"+avatarFile)
 	if imgRec.Code != http.StatusOK || !bytes.Equal(imgRec.Body.Bytes(), idp.avatarBytes) {
 		t.Fatalf("mirrored avatar GET = %d len=%d", imgRec.Code, imgRec.Body.Len())

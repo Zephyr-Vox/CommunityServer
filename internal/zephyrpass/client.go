@@ -71,14 +71,19 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if refresh <= 0 {
 		refresh = 5 * time.Minute
 	}
+	transport := newPooledTransport()
 	return &Client{
 		issuer:              issuer,
 		clientID:            strings.TrimSpace(cfg.ClientID),
 		clientSecret:        strings.TrimSpace(cfg.ClientSecret),
 		jwksRefreshInterval: refresh,
-		httpClient:          &http.Client{Timeout: timeout},
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
 		avatarClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: transport,
 			// Never follow redirects when fetching avatars so a remote 3xx cannot bypass prefix validation.
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -86,6 +91,28 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		},
 		keys: make(map[string]ed25519.PublicKey),
 	}, nil
+}
+
+// newPooledTransport returns a cloned HTTP/2-capable transport with higher per-host
+// connection reuse so ticket verification, batch directory sync, and concurrent
+// avatar mirroring share warm keep-alive connections against the ZephyrPass origin.
+func newPooledTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := base.Clone()
+		tr.MaxIdleConns = 64
+		tr.MaxIdleConnsPerHost = 16
+		tr.MaxConnsPerHost = 32
+		tr.IdleConnTimeout = 90 * time.Second
+		tr.ForceAttemptHTTP2 = true
+		return tr
+	}
+	return &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 16,
+		MaxConnsPerHost:     32,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
 }
 
 // Issuer returns the normalized ZephyrPass issuer URL.

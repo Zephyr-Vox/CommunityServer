@@ -17,6 +17,10 @@ import (
 // the cached avatar.
 type AvatarMirror func(userID int64, avatarURL, avatarHash *string)
 
+// AvatarSyncMirror executes bounded-timeout synchronous edge-cache mirroring for
+// one ZephyrPass user's avatar during an explicit profile sync request.
+type AvatarSyncMirror func(ctx context.Context, userID int64, avatarURL, avatarHash *string) error
+
 // ZephyrPassService handles ticket-based login, JIT member provisioning,
 // incremental profile sync, and periodic remote directory updates.
 type ZephyrPassService struct {
@@ -28,6 +32,7 @@ type ZephyrPassService struct {
 	regMode     RegistrationMode
 	serverFP    func() string
 	mirror      AvatarMirror
+	syncMirror  AvatarSyncMirror
 	connections ConnectionRevoker
 	gate        MutationGate
 	runtime     *StateMutationRuntime
@@ -64,6 +69,11 @@ func (s *ZephyrPassService) SetServerFingerprintProvider(fn func() string) {
 
 // SetAvatarMirror installs the async/sync avatar edge-cache mirror hook.
 func (s *ZephyrPassService) SetAvatarMirror(fn AvatarMirror) { s.mirror = fn }
+
+// SetAvatarSyncMirror installs the bounded-timeout inline avatar mirror hook
+// used by SyncProfile so active sync responses return the updated avatar
+// immediately whenever origin fetch finishes within budget.
+func (s *ZephyrPassService) SetAvatarSyncMirror(fn AvatarSyncMirror) { s.syncMirror = fn }
 
 // SetConnectionRevoker installs the connection teardown owner.
 func (s *ZephyrPassService) SetConnectionRevoker(revoker ConnectionRevoker) {
@@ -498,7 +508,17 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 		s.principals.Invalidate(userID)
 		return nil, ErrTokenRevoked
 	}
-	s.scheduleAvatarMirror(userID, cachedAvatarHash, ticket.Profile)
+	if avatarDiffers(cachedAvatarHash, ticket.Profile.AvatarHash) {
+		if s.syncMirror != nil {
+			if err := s.syncMirror(ctx, userID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash); err == nil {
+				if refreshed, getErr := s.stores.Users.GetUserByID(ctx, userID); getErr == nil {
+					outUser = refreshed
+				}
+				return outUser, nil
+			}
+		}
+		s.scheduleAvatarMirror(userID, cachedAvatarHash, ticket.Profile)
+	}
 	return outUser, nil
 }
 
