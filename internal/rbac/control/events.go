@@ -3,7 +3,6 @@ package control
 import (
 	"encoding/json"
 	"errors"
-	"strconv"
 
 	"zephyr.vox/server/ce/internal/realtime"
 )
@@ -14,6 +13,7 @@ import (
 //   - role.deleted               -> {"key": "<role_key>"}
 //   - rbac.updated               -> {"scope": ScopeDTO, "version": int64}
 //   - moderation.updated         -> {"scope": ScopeDTO, "moderation_epoch": uint64}
+//   - user.updated               -> privacy-projected SnapshotUserPresence (server bindings / owner transfer)
 //   - self.updated               -> flat SnapshotSelf (user-targeted)
 func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
 	if version == nil {
@@ -179,18 +179,11 @@ func userUpdatedTemplates(userIDs []int64, version *realtime.StateVersion) ([]re
 		if _, exists := version.User(userID); !exists {
 			continue
 		}
-		data, err := json.Marshal(struct {
-			UserID string `json:"user_id"`
-		}{UserID: strconv.FormatInt(userID, 10)})
+		event, err := realtime.NewUserStateEventTemplate("user.updated", userID)
 		if err != nil {
 			return nil, err
 		}
-		events = append(events, realtime.StateEventTemplate{
-			EventType:     "user.updated",
-			Scope:         realtime.Scope{Type: "server"},
-			Data:          data,
-			SubjectUserID: userID,
-		})
+		events = append(events, event)
 	}
 	return events, nil
 }

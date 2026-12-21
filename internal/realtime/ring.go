@@ -57,6 +57,23 @@ type StateEventTemplate struct {
 	HasCursorVisibilityEpoch bool
 }
 
+// NewUserStateEventTemplate builds a privacy-projected server-scoped user event
+// template (`user.created` or `user.updated`) for `userID`.
+func NewUserStateEventTemplate(eventType string, userID int64) (StateEventTemplate, error) {
+	data, err := json.Marshal(struct {
+		UserID string `json:"user_id"`
+	}{UserID: strconv.FormatInt(userID, 10)})
+	if err != nil {
+		return StateEventTemplate{}, err
+	}
+	return StateEventTemplate{
+		EventType:     eventType,
+		Scope:         Scope{Type: "server"},
+		Data:          data,
+		SubjectUserID: userID,
+	}, nil
+}
+
 // StateEvent is one immutable replayable event retained in the process-local
 // state ring. Accessors return copies so callers cannot alter retained data.
 type StateEvent struct {
@@ -171,6 +188,10 @@ func (e StateEvent) retainedSize() int {
 		}
 		if activity := e.subjectState.presence.Activity; activity != nil {
 			size += len(activity.Type) + len(activity.Name) + len(activity.Privacy)
+		}
+		size += len(e.subjectState.serverRoleKeys) * 16
+		for _, key := range e.subjectState.serverRoleKeys {
+			size += len(key)
 		}
 	}
 	return size
@@ -419,6 +440,7 @@ func cloneStateEvents(events []StateEvent) []StateEvent {
 			state := *event.subjectState
 			state.user = cloneUser(state.user)
 			state.presence = clonePresence(state.presence)
+			state.serverRoleKeys = append([]string(nil), state.serverRoleKeys...)
 			cloned[i].subjectState = &state
 		}
 		cloned[i].encoded = append([]byte(nil), event.encoded...)

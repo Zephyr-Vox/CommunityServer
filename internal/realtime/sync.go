@@ -1025,6 +1025,12 @@ func snapshotServerPermissions(roleKeys []string, version *StateVersion) []strin
 	return permissions
 }
 
+// ProjectedPayloadFor returns the Protocol v2 wire JSON payload for e when
+// delivered or replayed to recipientID against version.
+func (e StateEvent) ProjectedPayloadFor(recipientID int64, version *StateVersion) (json.RawMessage, error) {
+	return projectedEventPayload(e, recipientID, version)
+}
+
 // projectedEventPayload applies Protocol v2's flat privacy-projected payload
 // for user.created, user.updated, and presence.updated events.
 func projectedEventPayload(event StateEvent, recipientID int64, version *StateVersion) (json.RawMessage, error) {

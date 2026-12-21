@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -252,29 +253,115 @@ func TestOwnerCanRenameOwnerRoleAndMembersSeeServerRoleKeys(t *testing.T) {
 		t.Fatalf("member view of admin ServerRoleKeys = %v, want [admin]", adminProjection.ServerRoleKeys)
 	}
 
-	// 3. Assigning a server-scoped role emits a `user.updated` event so all members update role tags live.
+	// 3. Assigning a server-scoped role emits a `user.updated` event whose projected wire JSON
+	// carries the updated `server_role_keys`, and preserves historical keys during replay.
 	beforeGEID := ring.HighWater()
-	if _, _, _, err := svc.CreateBinding(ctx, owner.ID, control.BindingInput{
+	memberAdminBinding, _, _, err := svc.CreateBinding(ctx, owner.ID, control.BindingInput{
 		UserID: member.ID, RoleKey: "admin", ScopeType: "server",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateBinding(member->admin) = %v", err)
 	}
 	events, ok := ring.EventsAfter(beforeGEID)
 	if !ok {
 		t.Fatalf("ring.EventsAfter(%d) returned ok=false", beforeGEID)
 	}
-	sawUserUpdated := false
-	for _, ev := range events {
-		if ev.EventType == "user.updated" && ev.SubjectUserID == member.ID {
-			sawUserUpdated = true
+	var createUserUpdated *realtime.StateEvent
+	for i := range events {
+		if events[i].EventType == "user.updated" && events[i].SubjectUserID == member.ID {
+			createUserUpdated = &events[i]
 			break
 		}
 	}
-	if !sawUserUpdated {
+	if createUserUpdated == nil {
 		t.Fatalf("expected user.updated event for member %d after server binding change; got %+v", member.ID, events)
 	}
-	memberProjection := realtime.SnapshotUserPresenceFor(owner.ID, member.ID, state.Current())
-	if !slices.Equal(memberProjection.ServerRoleKeys, []string{"admin", "member"}) {
-		t.Fatalf("updated member ServerRoleKeys = %v, want [admin member]", memberProjection.ServerRoleKeys)
+	decodeProjectedRoles := func(ev realtime.StateEvent, recipientID int64) []string {
+		t.Helper()
+		raw, err := ev.ProjectedPayloadFor(recipientID, state.Current())
+		if err != nil {
+			t.Fatalf("ProjectedPayloadFor(%s, %d) = %v", ev.EventType, recipientID, err)
+		}
+		var dto realtime.SnapshotUserPresence
+		if err := json.Unmarshal(raw, &dto); err != nil {
+			t.Fatalf("unmarshal projected payload %s: %v", string(raw), err)
+		}
+		return dto.ServerRoleKeys
+	}
+	if got := decodeProjectedRoles(*createUserUpdated, admin.ID); !slices.Equal(got, []string{"admin", "member"}) {
+		t.Fatalf("projected CreateBinding user.updated server_role_keys = %v, want [admin member]", got)
+	}
+
+	// 4. Non-server scoped bindings must NOT emit `user.updated`.
+	ch, err := stores.Channels.Create(ctx, store.ChannelInput{
+		Name: "General", Mode: "voice", Visibility: "public", Capacity: 8,
+	})
+	if err != nil {
+		t.Fatalf("create channel = %v", err)
+	}
+	beforeChannelBinding := ring.HighWater()
+	if _, _, _, err := svc.CreateBinding(ctx, owner.ID, control.BindingInput{
+		UserID: member.ID, RoleKey: "admin", ScopeType: "channel", ScopeID: &ch.ID,
+	}); err != nil {
+		t.Fatalf("CreateBinding(channel) = %v", err)
+	}
+	chEvents, ok := ring.EventsAfter(beforeChannelBinding)
+	if !ok {
+		t.Fatalf("ring.EventsAfter(%d) returned ok=false", beforeChannelBinding)
+	}
+	for _, ev := range chEvents {
+		if ev.EventType == "user.updated" {
+			t.Fatalf("channel-scoped binding unexpectedly emitted user.updated: %+v", ev)
+		}
+	}
+
+	// 5. Deleting a server-scoped binding emits `user.updated` with updated roles while earlier
+	// ring events still project their historical snapshot on replay.
+	beforeDelete := ring.HighWater()
+	if _, err := svc.DeleteBinding(ctx, owner.ID, memberAdminBinding.ID); err != nil {
+		t.Fatalf("DeleteBinding(member->admin) = %v", err)
+	}
+	delEvents, ok := ring.EventsAfter(beforeDelete)
+	if !ok {
+		t.Fatalf("ring.EventsAfter(%d) returned ok=false", beforeDelete)
+	}
+	var deleteUserUpdated *realtime.StateEvent
+	for i := range delEvents {
+		if delEvents[i].EventType == "user.updated" && delEvents[i].SubjectUserID == member.ID {
+			deleteUserUpdated = &delEvents[i]
+			break
+		}
+	}
+	if deleteUserUpdated == nil {
+		t.Fatalf("expected user.updated after DeleteBinding; got %+v", delEvents)
+	}
+	if got := decodeProjectedRoles(*deleteUserUpdated, admin.ID); !slices.Equal(got, []string{"member"}) {
+		t.Fatalf("projected DeleteBinding user.updated server_role_keys = %v, want [member]", got)
+	}
+	// Historical replay of the earlier CreateBinding event must still report [admin member].
+	if got := decodeProjectedRoles(*createUserUpdated, admin.ID); !slices.Equal(got, []string{"admin", "member"}) {
+		t.Fatalf("replayed historical CreateBinding server_role_keys = %v, want [admin member]", got)
+	}
+
+	// 6. TransferOwner emits `user.updated` for both previous owner and new owner with new roles.
+	beforeTransfer := ring.HighWater()
+	if _, err := svc.TransferOwner(ctx, owner.ID, admin.ID); err != nil {
+		t.Fatalf("TransferOwner(owner->admin) = %v", err)
+	}
+	transferEvents, ok := ring.EventsAfter(beforeTransfer)
+	if !ok {
+		t.Fatalf("ring.EventsAfter(%d) returned ok=false", beforeTransfer)
+	}
+	projectedBySubject := map[int64][]string{}
+	for _, ev := range transferEvents {
+		if ev.EventType == "user.updated" {
+			projectedBySubject[ev.SubjectUserID] = decodeProjectedRoles(ev, member.ID)
+		}
+	}
+	if !slices.Equal(projectedBySubject[admin.ID], []string{"owner"}) {
+		t.Fatalf("TransferOwner new owner projected server_role_keys = %v, want [owner]", projectedBySubject[admin.ID])
+	}
+	if !slices.Equal(projectedBySubject[owner.ID], []string{"member"}) {
+		t.Fatalf("TransferOwner previous owner projected server_role_keys = %v, want [member]", projectedBySubject[owner.ID])
 	}
 }

@@ -457,18 +457,11 @@ func accountStateEvents(change StateChange, version *realtime.StateVersion) ([]r
 	if _, exists := version.User(change.UserID); !exists {
 		return nil, errors.New("auth: account missing from state projection")
 	}
-	data, err := json.Marshal(struct {
-		UserID string `json:"user_id"`
-	}{UserID: strconv.FormatInt(change.UserID, 10)})
+	userEvent, err := realtime.NewUserStateEventTemplate(change.EventType, change.UserID)
 	if err != nil {
 		return nil, err
 	}
-	events := []realtime.StateEventTemplate{{
-		EventType:     change.EventType,
-		Scope:         realtime.Scope{Type: "server"},
-		Data:          data,
-		SubjectUserID: change.UserID,
-	}}
+	events := []realtime.StateEventTemplate{userEvent}
 	if change.EventType == "user.updated" {
 		selfData, err := json.Marshal(realtime.SnapshotSelfFor(change.UserID, version))
 		if err != nil {
