@@ -30,7 +30,7 @@ func (a *App) currentServerFP() string {
 // syncMirrorAvatar executes bounded-timeout inline avatar mirroring for an
 // explicit POST /api/v2/me/profile/sync request so the response returns the
 // updated mirrored avatar immediately when ZephyrPass responds within budget.
-func (a *App) syncMirrorAvatar(ctx context.Context, userID int64, avatarURL, avatarHash *string) error {
+func (a *App) syncMirrorAvatar(ctx context.Context, userID, profileVersion int64, avatarURL, avatarHash *string) error {
 	if a == nil || a.zpClient == nil || a.avatar == nil {
 		return nil
 	}
@@ -42,18 +42,31 @@ func (a *App) syncMirrorAvatar(ctx context.Context, userID int64, avatarURL, ava
 		hashCopy = *avatarHash
 	}
 	a.avatarMu.Lock()
-	if a.closing {
+	if a.avatarClosing || a.avatarCtx == nil {
 		a.avatarMu.Unlock()
 		return context.Canceled
 	}
+	parentCtx := a.avatarCtx
 	a.avatarWG.Add(1)
 	a.avatarMu.Unlock()
 	defer a.avatarWG.Done()
 
 	mirrorCtx, cancel := context.WithTimeout(ctx, syncAvatarMirrorTimeout)
 	defer cancel()
-	if err := a.mirrorAvatar(mirrorCtx, userID, urlCopy, hashCopy); err != nil {
-		if ctx.Err() == nil {
+	stopLink := context.AfterFunc(parentCtx, cancel)
+	defer stopLink()
+
+	if a.avatarMirrorSem != nil {
+		select {
+		case a.avatarMirrorSem <- struct{}{}:
+			defer func() { <-a.avatarMirrorSem }()
+		case <-mirrorCtx.Done():
+			return mirrorCtx.Err()
+		}
+	}
+
+	if err := a.mirrorAvatar(mirrorCtx, userID, profileVersion, urlCopy, hashCopy); err != nil {
+		if ctx.Err() == nil && parentCtx.Err() == nil {
 			a.logger.Warn("inline zephyrpass avatar mirror fell back to background", "module", "zephyrpass", "user_id", userID, "err", err)
 		}
 		return err
@@ -63,7 +76,7 @@ func (a *App) syncMirrorAvatar(ctx context.Context, userID int64, avatarURL, ava
 
 // scheduleAvatarMirror fetches and caches one ZephyrPass user's avatar in the
 // background so login and batch sync requests never block on remote image I/O.
-func (a *App) scheduleAvatarMirror(userID int64, avatarURL, avatarHash *string) {
+func (a *App) scheduleAvatarMirror(userID, profileVersion int64, avatarURL, avatarHash *string) {
 	if a == nil || a.zpClient == nil || a.avatar == nil {
 		return
 	}
@@ -75,7 +88,7 @@ func (a *App) scheduleAvatarMirror(userID int64, avatarURL, avatarHash *string) 
 		hashCopy = *avatarHash
 	}
 	a.avatarMu.Lock()
-	if a.closing || a.avatarCtx == nil {
+	if a.avatarClosing || a.avatarCtx == nil {
 		a.avatarMu.Unlock()
 		return
 	}
@@ -95,7 +108,7 @@ func (a *App) scheduleAvatarMirror(userID int64, avatarURL, avatarHash *string) 
 		}
 		ctx, cancel := context.WithTimeout(parentCtx, avatarMirrorTimeout)
 		defer cancel()
-		if err := a.mirrorAvatar(ctx, userID, urlCopy, hashCopy); err != nil && parentCtx.Err() == nil {
+		if err := a.mirrorAvatar(ctx, userID, profileVersion, urlCopy, hashCopy); err != nil && parentCtx.Err() == nil {
 			a.logger.Warn("zephyrpass avatar mirror failed", "module", "zephyrpass", "user_id", userID, "err", err)
 		}
 	}()
@@ -103,15 +116,15 @@ func (a *App) scheduleAvatarMirror(userID int64, avatarURL, avatarHash *string) 
 
 // mirrorAvatar fetches one avatar from ZephyrPass and commits it to local edge
 // storage, or clears the cached avatar when the remote profile removed it.
-func (a *App) mirrorAvatar(ctx context.Context, userID int64, avatarURL, avatarHash string) error {
+func (a *App) mirrorAvatar(ctx context.Context, userID, profileVersion int64, avatarURL, avatarHash string) error {
 	if avatarURL == "" || avatarHash == "" {
-		return a.avatar.ClearMirroredAvatar(ctx, userID)
+		return a.avatar.ClearMirroredAvatar(ctx, userID, profileVersion)
 	}
 	data, err := a.zpClient.FetchAvatar(ctx, avatarURL, avatarHash)
 	if err != nil {
 		return err
 	}
-	_, err = a.avatar.StoreMirroredAvatar(ctx, userID, avatarHash, data)
+	_, err = a.avatar.StoreMirroredAvatar(ctx, userID, profileVersion, avatarHash, data)
 	return err
 }
 
@@ -133,6 +146,9 @@ func (a *App) runZephyrPassSyncLoop(ctx context.Context) error {
 		if err := a.syncZephyrPassDirectory(ctx); err != nil && ctx.Err() == nil {
 			a.logger.Warn("zephyrpass initial directory sync failed", "module", "zephyrpass", "err", err)
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	ticker := time.NewTicker(interval)

@@ -14,12 +14,12 @@ import (
 
 // AvatarMirror schedules or executes edge-cache mirroring for one ZephyrPass
 // user's avatar. When avatarURL or avatarHash is nil/empty, implementations clear
-// the cached avatar.
-type AvatarMirror func(userID int64, avatarURL, avatarHash *string)
+// the cached avatar. profileVersion guards against out-of-order delayed mirrors.
+type AvatarMirror func(userID, profileVersion int64, avatarURL, avatarHash *string)
 
 // AvatarSyncMirror executes bounded-timeout synchronous edge-cache mirroring for
 // one ZephyrPass user's avatar during an explicit profile sync request.
-type AvatarSyncMirror func(ctx context.Context, userID int64, avatarURL, avatarHash *string) error
+type AvatarSyncMirror func(ctx context.Context, userID, profileVersion int64, avatarURL, avatarHash *string) error
 
 // ZephyrPassService handles ticket-based login, JIT member provisioning,
 // incremental profile sync, and periodic remote directory updates.
@@ -154,11 +154,11 @@ func avatarDiffers(cachedHash string, remoteHash *string) bool {
 }
 
 // scheduleAvatarMirror invokes the configured mirror callback when available.
-func (s *ZephyrPassService) scheduleAvatarMirror(userID int64, cachedHash string, profile zephyrpass.Profile) {
+func (s *ZephyrPassService) scheduleAvatarMirror(userID, profileVersion int64, cachedHash string, profile zephyrpass.Profile) {
 	if s.mirror == nil || !avatarDiffers(cachedHash, profile.AvatarHash) {
 		return
 	}
-	s.mirror(userID, profile.AvatarURL, profile.AvatarHash)
+	s.mirror(userID, profileVersion, profile.AvatarURL, profile.AvatarHash)
 }
 
 // Login verifies a single-use ZephyrPass ticket, provisions a new member row on
@@ -216,6 +216,7 @@ func (s *ZephyrPassService) loginExisting(
 ) (*LoginResult, error) {
 	var outUser *db.User
 	var cachedAvatarHash string
+	var allowAvatarMirror bool
 	var globalVersionBumped bool
 
 	apply := func(txCtx context.Context, txStores *store.Stores) (StateChange, AccountPublicationPreparation, error) {
@@ -244,6 +245,7 @@ func (s *ZephyrPassService) loginExisting(
 		if acct.AvatarHash.Valid {
 			cachedAvatarHash = acct.AvatarHash.String
 		}
+		allowAvatarMirror = ticket.ProfileVersion >= acct.ProfileVersion
 		var prep AccountPublicationPreparation
 		// A higher remote auth_version means the user changed/reset their global
 		// ZephyrPass password; bump local auth_version and drop prior sessions so
@@ -264,15 +266,17 @@ func (s *ZephyrPassService) loginExisting(
 		}
 		change := StateChange{UserID: userID}
 		if ticket.ProfileVersion > acct.ProfileVersion {
-			updated, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname)
-			if err != nil {
-				return StateChange{}, nil, err
+			if user.Username != username || user.Nickname != nickname {
+				updated, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname)
+				if err != nil {
+					return StateChange{}, nil, err
+				}
+				user = updated
+				change.EventType = "user.updated"
 			}
 			if err := txStores.ZephyrPass.UpdateProfileVersion(txCtx, userID, ticket.ProfileVersion); err != nil {
 				return StateChange{}, nil, err
 			}
-			user = updated
-			change.EventType = "user.updated"
 		}
 		outUser = user
 		return change, prep, nil
@@ -291,7 +295,9 @@ func (s *ZephyrPassService) loginExisting(
 		return nil, err
 	}
 	_ = s.stores.Users.TouchLastLogin(ctx, outUser.ID)
-	s.scheduleAvatarMirror(outUser.ID, cachedAvatarHash, ticket.Profile)
+	if allowAvatarMirror {
+		s.scheduleAvatarMirror(outUser.ID, ticket.ProfileVersion, cachedAvatarHash, ticket.Profile)
+	}
 	return &LoginResult{TokenPair: *pair, User: outUser}, nil
 }
 
@@ -331,6 +337,7 @@ func (s *ZephyrPassService) loginNewUser(
 
 	var outUser *db.User
 	var cachedAvatarHash string
+	var allowAvatarMirror bool
 	apply := func(txCtx context.Context, txStores *store.Stores) (StateChange, AccountPublicationPreparation, error) {
 		if existing, err := txStores.ZephyrPass.GetBySub(txCtx, ticket.Sub); err == nil {
 			// Concurrent first sign-in already created the account; log in without spending an invite.
@@ -352,6 +359,7 @@ func (s *ZephyrPassService) loginNewUser(
 			if existing.AvatarHash.Valid {
 				cachedAvatarHash = existing.AvatarHash.String
 			}
+			allowAvatarMirror = ticket.ProfileVersion >= existing.ProfileVersion
 			outUser = user
 			return StateChange{UserID: user.ID}, nil, nil
 		} else if !errors.Is(err, store.ErrNotFound) {
@@ -391,6 +399,7 @@ func (s *ZephyrPassService) loginNewUser(
 				return StateChange{}, nil, err
 			}
 		}
+		allowAvatarMirror = true
 		outUser = user
 		return StateChange{EventType: "user.created", UserID: user.ID}, nil, nil
 	}
@@ -404,7 +413,9 @@ func (s *ZephyrPassService) loginNewUser(
 		return nil, err
 	}
 	_ = s.stores.Users.TouchLastLogin(ctx, outUser.ID)
-	s.scheduleAvatarMirror(outUser.ID, cachedAvatarHash, ticket.Profile)
+	if allowAvatarMirror {
+		s.scheduleAvatarMirror(outUser.ID, ticket.ProfileVersion, cachedAvatarHash, ticket.Profile)
+	}
 	return &LoginResult{TokenPair: *pair, User: outUser}, nil
 }
 
@@ -445,6 +456,7 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 
 	var outUser *db.User
 	var cachedAvatarHash string
+	var allowAvatarMirror bool
 	var revoked bool
 
 	apply := func(txCtx context.Context, txStores *store.Stores) (StateChange, AccountPublicationPreparation, error) {
@@ -470,6 +482,7 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 		if currentAcct.AvatarHash.Valid {
 			cachedAvatarHash = currentAcct.AvatarHash.String
 		}
+		allowAvatarMirror = ticket.ProfileVersion >= currentAcct.ProfileVersion
 		if ticket.AuthVersion > currentAcct.RemoteAuthVersion {
 			if err := txStores.ZephyrPass.UpdateRemoteAuthVersion(txCtx, userID, ticket.AuthVersion); err != nil {
 				return StateChange{}, nil, err
@@ -485,15 +498,17 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 		}
 		change := StateChange{UserID: userID}
 		if ticket.ProfileVersion > currentAcct.ProfileVersion {
-			updated, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname)
-			if err != nil {
-				return StateChange{}, nil, err
+			if current.Username != username || current.Nickname != nickname {
+				updated, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname)
+				if err != nil {
+					return StateChange{}, nil, err
+				}
+				current = updated
+				change.EventType = "user.updated"
 			}
 			if err := txStores.ZephyrPass.UpdateProfileVersion(txCtx, userID, ticket.ProfileVersion); err != nil {
 				return StateChange{}, nil, err
 			}
-			current = updated
-			change.EventType = "user.updated"
 		}
 		outUser = current
 		return change, nil, nil
@@ -508,16 +523,16 @@ func (s *ZephyrPassService) SyncProfile(ctx context.Context, userID int64, rawTi
 		s.principals.Invalidate(userID)
 		return nil, ErrTokenRevoked
 	}
-	if avatarDiffers(cachedAvatarHash, ticket.Profile.AvatarHash) {
+	if allowAvatarMirror && avatarDiffers(cachedAvatarHash, ticket.Profile.AvatarHash) {
 		if s.syncMirror != nil {
-			if err := s.syncMirror(ctx, userID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash); err == nil {
+			if err := s.syncMirror(ctx, userID, ticket.ProfileVersion, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash); err == nil {
 				if refreshed, getErr := s.stores.Users.GetUserByID(ctx, userID); getErr == nil {
 					outUser = refreshed
 				}
 				return outUser, nil
 			}
 		}
-		s.scheduleAvatarMirror(userID, cachedAvatarHash, ticket.Profile)
+		s.scheduleAvatarMirror(userID, ticket.ProfileVersion, cachedAvatarHash, ticket.Profile)
 	}
 	return outUser, nil
 }
@@ -559,13 +574,19 @@ func (s *ZephyrPassService) ApplyRemoteUsers(ctx context.Context, users []zephyr
 					}
 				}
 				if profileChanged {
-					if _, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname); err != nil {
+					currentUser, err := txStores.Users.GetUserByID(txCtx, userID)
+					if err != nil {
 						return StateChange{}, nil, err
+					}
+					if currentUser.Username != username || currentUser.Nickname != nickname {
+						if _, err := txStores.Users.UpdateIdentity(txCtx, userID, username, nickname); err != nil {
+							return StateChange{}, nil, err
+						}
+						change.EventType = "user.updated"
 					}
 					if err := txStores.ZephyrPass.UpdateProfileVersion(txCtx, userID, remote.ProfileVersion); err != nil {
 						return StateChange{}, nil, err
 					}
-					change.EventType = "user.updated"
 				}
 				return change, prep, nil
 			}); err != nil {
@@ -582,10 +603,12 @@ func (s *ZephyrPassService) ApplyRemoteUsers(ctx context.Context, users []zephyr
 		if acct.AvatarHash.Valid {
 			cachedHash = acct.AvatarHash.String
 		}
-		s.scheduleAvatarMirror(acct.UserID, cachedHash, zephyrpass.Profile{
-			AvatarURL:  remote.AvatarURL,
-			AvatarHash: remote.AvatarHash,
-		})
+		if remote.ProfileVersion >= acct.ProfileVersion {
+			s.scheduleAvatarMirror(acct.UserID, remote.ProfileVersion, cachedHash, zephyrpass.Profile{
+				AvatarURL:  remote.AvatarURL,
+				AvatarHash: remote.AvatarHash,
+			})
+		}
 	}
 	return nil
 }

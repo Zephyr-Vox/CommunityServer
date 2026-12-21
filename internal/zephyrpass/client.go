@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -43,6 +44,7 @@ type Client struct {
 	clientID            string
 	clientSecret        string
 	jwksRefreshInterval time.Duration
+	transport           *http.Transport
 	httpClient          *http.Client
 	avatarClient        *http.Client
 
@@ -77,6 +79,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		clientID:            strings.TrimSpace(cfg.ClientID),
 		clientSecret:        strings.TrimSpace(cfg.ClientSecret),
 		jwksRefreshInterval: refresh,
+		transport:           transport,
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
@@ -107,12 +110,27 @@ func newPooledTransport() *http.Transport {
 		return tr
 	}
 	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 16,
 		MaxConnsPerHost:     32,
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   true,
 	}
+}
+
+// CloseIdleConnections releases idle keep-alive connections held by the
+// pooled HTTP transport during graceful server shutdown.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.transport == nil {
+		return
+	}
+	c.transport.CloseIdleConnections()
 }
 
 // Issuer returns the normalized ZephyrPass issuer URL.

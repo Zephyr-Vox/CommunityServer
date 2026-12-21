@@ -302,6 +302,10 @@ func (a *App) gracefulShutdown(srv *http.Server, supervisor *ProcessSupervisor, 
 	connectionsErr := a.ShutdownConnections(shutdownCtx)
 	voiceErr := a.stopVoice()
 	httpErr := shutdownHTTPServer(shutdownCtx, srv)
+	a.stopAvatarMirrors()
+	if a.zpClient != nil {
+		a.zpClient.CloseIdleConnections()
+	}
 	supervisor.BeginShutdown()
 	realtimeErr := a.stopRealtime(shutdownCtx)
 	workersErr := supervisor.WaitWorkers(shutdownCtx)
@@ -335,6 +339,10 @@ func (a *App) fatalShutdown(srv *http.Server, supervisor *ProcessSupervisor, cau
 	a.connections.DisconnectAll(websocket.CloseGoingAway, "server failure")
 	a.connections.ForceCloseAll()
 	httpErr := srv.Close()
+	a.stopAvatarMirrors()
+	if a.zpClient != nil {
+		a.zpClient.CloseIdleConnections()
+	}
 	supervisor.BeginShutdown()
 	fatalCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

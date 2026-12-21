@@ -272,7 +272,7 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 		}
 		m.codeHash = ""
 		if m.mirror != nil && avatarDiffers("", ticket.Profile.AvatarHash) {
-			m.mirror(result.User.ID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
+			m.mirror(result.User.ID, ticket.ProfileVersion, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
 		}
 		return *result, nil
 	}
@@ -314,7 +314,7 @@ func (m *ActivationManager) ActivateZephyrPass(ctx context.Context, idempotencyK
 	}
 	m.codeHash = ""
 	if m.mirror != nil && avatarDiffers("", ticket.Profile.AvatarHash) {
-		m.mirror(user.ID, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
+		m.mirror(user.ID, ticket.ProfileVersion, ticket.Profile.AvatarURL, ticket.Profile.AvatarHash)
 	}
 	return ActivationResult{User: user, CommandID: commandID}, nil
 }

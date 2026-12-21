@@ -82,6 +82,7 @@ type App struct {
 	dbCloseErr   error
 	serverFP     atomic.Value
 	avatarMu        sync.Mutex
+	avatarClosing   bool
 	avatarCtx       context.Context
 	avatarCancel    context.CancelFunc
 	avatarWG        sync.WaitGroup
@@ -483,19 +484,32 @@ func (a *App) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	a.avatarMu.Lock()
-	avatarCancel := a.avatarCancel
-	a.avatarMu.Unlock()
-	if avatarCancel != nil {
-		avatarCancel()
+	a.stopAvatarMirrors()
+	if a.zpClient != nil {
+		a.zpClient.CloseIdleConnections()
 	}
 	connectionsErr := a.ShutdownConnections(ctx)
-	a.avatarWG.Wait()
 	realtimeErr := a.stopRealtime(ctx)
 	if connectionsErr != nil || realtimeErr != nil {
 		return errors.Join(connectionsErr, realtimeErr)
 	}
 	return a.closeDatabase()
+}
+
+// stopAvatarMirrors blocks new avatar mirror work, cancels any in-flight inline
+// or background mirror requests, and waits for active mirror goroutines to exit.
+func (a *App) stopAvatarMirrors() {
+	if a == nil {
+		return
+	}
+	a.avatarMu.Lock()
+	a.avatarClosing = true
+	avatarCancel := a.avatarCancel
+	a.avatarMu.Unlock()
+	if avatarCancel != nil {
+		avatarCancel()
+	}
+	a.avatarWG.Wait()
 }
 
 // EnsureActivationCode makes sure a first-owner activation code exists.
