@@ -137,14 +137,16 @@ type SnapshotPresence struct {
 	Activity *PresenceActivity `json:"activity"`
 }
 
-// SnapshotUserPresence is one user's privacy-projected identity and presence.
+// SnapshotUserPresence is one user's privacy-projected identity, server roles,
+// and live presence.
 type SnapshotUserPresence struct {
-	ID         string           `json:"id"`
-	Username   string           `json:"username"`
-	Nickname   string           `json:"nickname"`
-	Avatar     *string          `json:"avatar"`
-	AvatarHash *string          `json:"avatar_hash"`
-	Presence   SnapshotPresence `json:"presence"`
+	ID             string           `json:"id"`
+	Username       string           `json:"username"`
+	Nickname       string           `json:"nickname"`
+	Avatar         *string          `json:"avatar"`
+	AvatarHash     *string          `json:"avatar_hash"`
+	ServerRoleKeys []string         `json:"server_role_keys"`
+	Presence       SnapshotPresence `json:"presence"`
 }
 
 // SnapshotRole is one role definition visible to all authenticated users,
@@ -661,13 +663,7 @@ func MemberSelfHandler(strategy func() StateSyncStrategy) echo.HandlerFunc {
 
 func snapshotStateFor(serverID string, userID int64, version *StateVersion, visibility *VisibilityResolver, nowMillis int64) SnapshotState {
 	selfUser, _ := version.User(userID)
-	serverRoles := make([]string, 0)
-	for _, binding := range version.Bindings(userID) {
-		if binding.Scope.Type == "server" {
-			serverRoles = append(serverRoles, binding.RoleKey)
-		}
-	}
-	sort.Strings(serverRoles)
+	serverRoles := serverRoleKeysFor(userID, version)
 	serverPerms := snapshotServerPermissions(serverRoles, version)
 	isOwner := slices.Contains(serverRoles, "owner")
 
@@ -951,19 +947,40 @@ func SnapshotSelfForAt(userID int64, version *StateVersion, nowMillis int64) Sna
 	return snapshotStateFor("", userID, version, NewVisibilityResolver(), nowMillis).Self
 }
 
+func serverRoleKeysFor(userID int64, version *StateVersion) []string {
+	roles := make([]string, 0)
+	if version == nil || userID <= 0 {
+		return roles
+	}
+	for _, binding := range version.Bindings(userID) {
+		if binding.Scope.Type == "server" {
+			roles = append(roles, binding.RoleKey)
+		}
+	}
+	sort.Strings(roles)
+	return roles
+}
+
 func snapshotUserPresenceFor(recipientID, subjectID int64, version *StateVersion) SnapshotUserPresence {
 	user, _ := version.User(subjectID)
-	return snapshotUserPresenceFromState(recipientID, eventSubjectState{user: user, presence: version.Presence(subjectID)})
+	return snapshotUserPresenceFromState(recipientID, eventSubjectState{
+		user:           user,
+		presence:       version.Presence(subjectID),
+		serverRoleKeys: serverRoleKeysFor(subjectID, version),
+	})
 }
 
 func snapshotUserPresenceFromState(recipientID int64, state eventSubjectState) SnapshotUserPresence {
+	roleKeys := make([]string, len(state.serverRoleKeys))
+	copy(roleKeys, state.serverRoleKeys)
 	return SnapshotUserPresence{
-		ID:         strconv.FormatInt(state.user.ID, 10),
-		Username:   state.user.Username,
-		Nickname:   state.user.Nickname,
-		Avatar:     cloneString(state.user.Avatar),
-		AvatarHash: cloneString(state.user.AvatarHash),
-		Presence:   snapshotPresenceValue(recipientID, state.user.ID, state.presence),
+		ID:             strconv.FormatInt(state.user.ID, 10),
+		Username:       state.user.Username,
+		Nickname:       state.user.Nickname,
+		Avatar:         cloneString(state.user.Avatar),
+		AvatarHash:     cloneString(state.user.AvatarHash),
+		ServerRoleKeys: roleKeys,
+		Presence:       snapshotPresenceValue(recipientID, state.user.ID, state.presence),
 	}
 }
 

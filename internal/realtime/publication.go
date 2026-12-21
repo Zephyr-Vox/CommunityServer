@@ -470,7 +470,11 @@ func (p *StatePublication) materializeEvents(templates []StateEventTemplate, bas
 		}
 		if template.SubjectUserID > 0 {
 			if user, ok := version.User(template.SubjectUserID); ok {
-				event.subjectState = &eventSubjectState{user: user, presence: version.Presence(template.SubjectUserID)}
+				event.subjectState = &eventSubjectState{
+					user:           user,
+					presence:       version.Presence(template.SubjectUserID),
+					serverRoleKeys: serverRoleKeysFor(template.SubjectUserID, version),
+				}
 			}
 			if event.EventType == "user.created" || event.EventType == "user.updated" || event.EventType == "presence.updated" {
 				if _, err := encodeEventForRecipient(serverID, event, template.SubjectUserID, version, maxCursorPlaceholder); err != nil {

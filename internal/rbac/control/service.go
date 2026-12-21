@@ -260,7 +260,7 @@ func (s *Service) UpdateRole(ctx context.Context, actorID int64, key, expectedET
 		if rank != nil {
 			newRank = *rank
 		}
-		if newRank < 0 || newRank >= 1_000_000 || (role.Key != "owner" && newRank >= authority.rank) {
+		if role.Key != "owner" && (newRank < 0 || newRank >= 1_000_000 || newRank >= authority.rank) {
 			return mutationResult{}, ErrRankProtected
 		}
 		if newDisplayName == role.DisplayName && newRank == role.Rank {

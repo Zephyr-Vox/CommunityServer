@@ -3,6 +3,7 @@ package control
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	"zephyr.vox/server/ce/internal/realtime"
 )
@@ -72,6 +73,13 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 			Scope:     scope,
 			Data:      data,
 		})
+		if change.EventType == "rbac.binding.updated" && scope.Type == "server" {
+			userEvents, err := userUpdatedTemplates(change.UserIDs, version)
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, userEvents...)
+		}
 	case "owner.transferred":
 		if change.PreviousOwnerID <= 0 || change.NewOwnerID <= 0 {
 			return nil, errors.New("rbac control: invalid owner transfer event")
@@ -97,6 +105,11 @@ func StateEventTemplates(change StateChange, version *realtime.StateVersion) ([]
 				Data:      modData,
 			})
 		}
+		userEvents, err := userUpdatedTemplates(change.UserIDs, version)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, userEvents...)
 	default:
 		return nil, errors.New("rbac control: invalid state change")
 	}
@@ -155,4 +168,29 @@ func moderationUpdatedData(scope realtime.Scope, epoch uint64) ([]byte, error) {
 		Scope:           realtime.ScopeToDTO(scope),
 		ModerationEpoch: epoch,
 	})
+}
+
+// userUpdatedTemplates emits privacy-projected user.updated broadcasts so all
+// connected members observe updated server_role_keys in real time.
+func userUpdatedTemplates(userIDs []int64, version *realtime.StateVersion) ([]realtime.StateEventTemplate, error) {
+	ids := uniqueUserIDs(userIDs)
+	events := make([]realtime.StateEventTemplate, 0, len(ids))
+	for _, userID := range ids {
+		if _, exists := version.User(userID); !exists {
+			continue
+		}
+		data, err := json.Marshal(struct {
+			UserID string `json:"user_id"`
+		}{UserID: strconv.FormatInt(userID, 10)})
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, realtime.StateEventTemplate{
+			EventType:     "user.updated",
+			Scope:         realtime.Scope{Type: "server"},
+			Data:          data,
+			SubjectUserID: userID,
+		})
+	}
+	return events, nil
 }

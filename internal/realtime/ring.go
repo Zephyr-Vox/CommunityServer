@@ -83,8 +83,9 @@ type cursorVisibilityEpoch struct {
 }
 
 type eventSubjectState struct {
-	user     User
-	presence Presence
+	user           User
+	presence       Presence
+	serverRoleKeys []string
 }
 
 // Encoded returns the canonical recipient-independent replay item JSON bytes.

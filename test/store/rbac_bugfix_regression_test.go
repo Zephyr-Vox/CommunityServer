@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 
 	"zephyr.vox/server/ce/internal/rbac/control"
@@ -166,5 +167,114 @@ func TestControlConcurrentReplayReturnsStoredResultInsteadOf500(t *testing.T) {
 	}
 	if stateCmd, err := svc.DeleteBinding(delCtx, owner.ID, binding.ID); err != nil || stateCmd.Replay == nil || stateCmd.Replay.Status != http.StatusNoContent {
 		t.Fatalf("DeleteBinding replay after delete = (state=%+v, err=%v), want 204 replay", stateCmd, err)
+	}
+}
+
+// TestOwnerCanRenameOwnerRoleAndMembersSeeServerRoleKeys verifies that:
+// 1. The current owner can update the display name of the immutable `owner` role
+//    while rank updates and non-owner edits remain rejected.
+// 2. Snapshot projections and live role-binding/ownership-transfer events expose
+//    `server_role_keys` on every user entry so regular members see higher-rank
+//    role tags without requiring `user.read`.
+func TestOwnerCanRenameOwnerRoleAndMembersSeeServerRoleKeys(t *testing.T) {
+	stores, _ := newTestEnv(t)
+	ctx := context.Background()
+	owner := mustCreateUser(t, stores, "owner")
+	admin := mustCreateUser(t, stores, "admin")
+	member := mustCreateUser(t, stores, "member")
+
+	tx, err := stores.BeginTx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stores.WithTx(tx).ActivateFirstOwner(ctx, owner.ID); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stores.Roles.InsertBinding(ctx, admin.ID, "admin", "server", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stores.Roles.InsertBinding(ctx, member.ID, "member", "server", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := realtime.NewStateStore(ctx, stores)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ring := realtime.NewStateRing()
+	publication, err := realtime.NewStatePublication(state, ring, realtime.NewVisibilityResolver(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequencer, err := realtime.NewPostCommitSequencer(publication, stores.IDGenerator(), func(err error) {
+		t.Errorf("unexpected sequencer failure: %v", err)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sequencer.Close(context.Background()) })
+
+	svc := control.NewService(stores, noOpPrincipalMutations{})
+	svc.SetStateCommandRuntime(state, sequencer)
+
+	// 1. Owner can rename the `owner` role display name.
+	newName := "Founder"
+	updated, _, err := svc.UpdateRole(ctx, owner.ID, "owner", "", &newName, nil)
+	if err != nil {
+		t.Fatalf("owner UpdateRole(owner display_name) = %v, want nil", err)
+	}
+	if updated.DisplayName != newName || updated.Rank != 1_000_000 {
+		t.Fatalf("updated owner role = %+v, want display_name=%q rank=1000000", updated, newName)
+	}
+
+	// Owner still cannot modify `owner` rank, and admin cannot rename `owner`.
+	newRank := int64(999_999)
+	if _, _, err := svc.UpdateRole(ctx, owner.ID, "owner", "", nil, &newRank); !errors.Is(err, control.ErrImmutableRole) {
+		t.Fatalf("owner UpdateRole(owner rank) = %v, want ErrImmutableRole", err)
+	}
+	otherName := "Hijacked"
+	if _, _, err := svc.UpdateRole(ctx, admin.ID, "owner", "", &otherName, nil); !errors.Is(err, control.ErrImmutableRole) {
+		t.Fatalf("admin UpdateRole(owner display_name) = %v, want ErrImmutableRole", err)
+	}
+
+	// 2. Regular member's snapshot user projection includes `server_role_keys` for higher-rank users.
+	ver := state.Current()
+	ownerProjection := realtime.SnapshotUserPresenceFor(member.ID, owner.ID, ver)
+	if !slices.Equal(ownerProjection.ServerRoleKeys, []string{"owner"}) {
+		t.Fatalf("member view of owner ServerRoleKeys = %v, want [owner]", ownerProjection.ServerRoleKeys)
+	}
+	adminProjection := realtime.SnapshotUserPresenceFor(member.ID, admin.ID, ver)
+	if !slices.Equal(adminProjection.ServerRoleKeys, []string{"admin"}) {
+		t.Fatalf("member view of admin ServerRoleKeys = %v, want [admin]", adminProjection.ServerRoleKeys)
+	}
+
+	// 3. Assigning a server-scoped role emits a `user.updated` event so all members update role tags live.
+	beforeGEID := ring.HighWater()
+	if _, _, _, err := svc.CreateBinding(ctx, owner.ID, control.BindingInput{
+		UserID: member.ID, RoleKey: "admin", ScopeType: "server",
+	}); err != nil {
+		t.Fatalf("CreateBinding(member->admin) = %v", err)
+	}
+	events, ok := ring.EventsAfter(beforeGEID)
+	if !ok {
+		t.Fatalf("ring.EventsAfter(%d) returned ok=false", beforeGEID)
+	}
+	sawUserUpdated := false
+	for _, ev := range events {
+		if ev.EventType == "user.updated" && ev.SubjectUserID == member.ID {
+			sawUserUpdated = true
+			break
+		}
+	}
+	if !sawUserUpdated {
+		t.Fatalf("expected user.updated event for member %d after server binding change; got %+v", member.ID, events)
+	}
+	memberProjection := realtime.SnapshotUserPresenceFor(owner.ID, member.ID, state.Current())
+	if !slices.Equal(memberProjection.ServerRoleKeys, []string{"admin", "member"}) {
+		t.Fatalf("updated member ServerRoleKeys = %v, want [admin member]", memberProjection.ServerRoleKeys)
 	}
 }
